@@ -59,11 +59,15 @@ CREATE TABLE IF NOT EXISTS platform_jobs.job_runs (
     attempt                 INTEGER NOT NULL DEFAULT 1,
     exit_code               INTEGER,
     artifact_uri            TEXT,
+    log_uri                 TEXT,
     summary_json            JSONB NOT NULL DEFAULT '{}'::jsonb,
     requested_by            TEXT NOT NULL DEFAULT 'system',
     started_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     finished_at             TIMESTAMPTZ
 );
+
+ALTER TABLE platform_jobs.job_runs
+    ADD COLUMN IF NOT EXISTS log_uri TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_job_runs_job_status
     ON platform_jobs.job_runs (job_id, status, started_at DESC);
@@ -125,18 +129,43 @@ CREATE TABLE IF NOT EXISTS platform_jobs.notification_outbox (
     event_type              TEXT NOT NULL,
     severity                TEXT NOT NULL,
     payload_json            JSONB NOT NULL,
-    status                  TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'deduplicated', 'suppressed_quiet_hours', 'dead_letter')),
+    status                  TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'in_flight', 'delivered', 'deduplicated', 'suppressed_quiet_hours', 'dead_letter')),
     attempts                INTEGER NOT NULL DEFAULT 0,
     next_retry_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    claimed_at              TIMESTAMPTZ,
+    lease_expires_at        TIMESTAMPTZ,
+    claimed_by              TEXT,
     last_status_code        INTEGER,
     last_error              TEXT,
     created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     delivered_at            TIMESTAMPTZ
 );
 
+ALTER TABLE platform_jobs.notification_outbox
+    ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
+ALTER TABLE platform_jobs.notification_outbox
+    ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;
+ALTER TABLE platform_jobs.notification_outbox
+    ADD COLUMN IF NOT EXISTS claimed_by TEXT;
+
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'notification_outbox_status_check'
+          AND conrelid = 'platform_jobs.notification_outbox'::regclass
+    ) THEN
+        ALTER TABLE platform_jobs.notification_outbox
+            DROP CONSTRAINT notification_outbox_status_check;
+    END IF;
+    ALTER TABLE platform_jobs.notification_outbox
+        ADD CONSTRAINT notification_outbox_status_check
+        CHECK (status IN ('pending', 'in_flight', 'delivered', 'deduplicated', 'suppressed_quiet_hours', 'dead_letter'));
+END $$;
+
 CREATE INDEX IF NOT EXISTS idx_notification_outbox_pending
-    ON platform_jobs.notification_outbox (status, next_retry_at)
-    WHERE status = 'pending';
+    ON platform_jobs.notification_outbox (status, next_retry_at, lease_expires_at)
+    WHERE status IN ('pending', 'in_flight');
 
 CREATE TABLE IF NOT EXISTS platform_jobs.notification_sinks (
     sink_name               TEXT PRIMARY KEY,

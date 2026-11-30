@@ -1156,7 +1156,7 @@ def render_portal_html(
         }});
       }}
       document.getElementById("btn-logout").addEventListener("click", async () => {{
-        await fetch("/auth/logout", {{method: "POST"}});
+        await fetch("/auth/logout", {{method: "POST", headers: apiHeaders()}});
         csrfToken = "";
         localStorage.removeItem("p15_csrf");
         clearFeedbackBanners();
@@ -1351,7 +1351,10 @@ def render_admin_html(engine_mode: str, allow_simulated_oidc: bool = False) -> s
         el.textContent = JSON.stringify(ov, null, 2);
       }}
       document.getElementById("btn-admin-logout").addEventListener("click", async () => {{
-        await fetch("/auth/logout", {{method: "POST"}});
+        const csrf = localStorage.getItem("p15_admin_csrf") || localStorage.getItem("p15_csrf") || "";
+        const hdrs = {{"Content-Type": "application/json"}};
+        if (csrf) hdrs["X-CSRF-Token"] = csrf;
+        await fetch("/auth/logout", {{method: "POST", headers: hdrs}});
         localStorage.removeItem("p15_admin_csrf");
         localStorage.removeItem("p15_csrf");
         await loadAdmin();

@@ -27,10 +27,10 @@
 #
 # Safe Execution Sequence:
 #   1. kubectl --kubeconfig=${GLOBAL_KUBECONFIG} apply -f manifests/gdc/network/pnp-intra-project-egress.yaml
-#   2. Disable DEP on project `my-gdc-project` via gdcloud / Global Project policy
+#   2. Disable DEP on project `test-project` via gdcloud / Global Project policy
 #   3. kubectl --kubeconfig=${GLOBAL_KUBECONFIG} apply -f manifests/gdc/network/pnp-cross-project.yaml
 #
-# OPA `policy/security.rego` Compliance: Zero `0.0.0.0/0` CIDRs permitted.
+# Air-Gap Security Compliance: Zero `0.0.0.0/0` CIDRs permitted.
 # ==============================================================================
 apiVersion: networking.global.gdc.goog/v1
 kind: ProjectNetworkPolicy
@@ -53,7 +53,7 @@ spec:
         - projectSelector:
             projects:
               matchNames:
-                - my-gdc-project
+                - test-project # kpt-set: ${namespace}
       ports:
         - port: 5432
           protocol: TCP
@@ -70,7 +70,7 @@ spec:
         - projectSelector:
             projects:
               matchNames:
-                - my-gdc-project
+                - test-project # kpt-set: ${namespace}
       ports:
         - port: 443
           protocol: TCP

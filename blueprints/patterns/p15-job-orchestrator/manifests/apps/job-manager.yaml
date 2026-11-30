@@ -176,6 +176,9 @@ spec:
           secret:
             secretName: dbs-certificates
             optional: true
+            items:
+              - key: dbs-pg-cert-p15-jobs-db
+                path: ca.crt
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -244,5 +247,5 @@ spec:
   ports:
     - name: metrics
       port: 9091
-      targetPort: 8080
+      targetPort: 9091
       protocol: TCP

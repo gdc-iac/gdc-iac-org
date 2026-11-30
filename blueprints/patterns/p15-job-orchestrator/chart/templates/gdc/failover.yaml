@@ -13,14 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 */ -}}
-{{- if and .Values.gdc.enabled .Values.gdc.failover.enabled }}
+{{- $gdc := .Values.gdc | default dict -}}
+{{- $failover := $gdc.failover | default dict -}}
+{{- $db := $gdc.db | default dict -}}
+{{- $dbName := $db.name | default "p15-jobs-db" -}}
+{{- if and $gdc.enabled $failover.enabled }}
 apiVersion: fleet.dbadmin.gdc.goog/v1
 kind: Failover
 metadata:
-  name: trigger-failover-{{ .Values.gdc.db.name }}
+  name: trigger-failover-{{ $dbName }}
   namespace: {{ include "p15-job-orchestrator.namespace" . }}
   labels:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 spec:
-  dbclusterRef: {{ .Values.gdc.db.name }}
+  dbclusterRef: {{ $dbName }}
 {{- end }}

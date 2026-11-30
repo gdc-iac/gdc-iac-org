@@ -50,6 +50,8 @@ def execute_enforce_resource_policy(
     mutator: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Detect missing mandatory labels/TTL annotations and execute bounded 3-tier enforcement."""
+    if enforcement_mode == "auto-remediate":
+        enforcement_mode = "enforce"
     if enforcement_mode not in ("audit", "dry-run", "hitl-approval", "enforce"):
         raise ValueError(f"Invalid enforcement_mode: {enforcement_mode!r}")
 

@@ -120,7 +120,7 @@ Conflating *orchestrator recovery* with *autonomous cluster mutation* is one of 
 
 ## 6. Security Baseline & DEP `ProjectNetworkPolicy` Ordering
 
-- **Data Exfiltration Protection (`DEP`) Ordering (`CRITICAL`):** On GDC-ag, disabling DEP on a project removes the implicit intra-project egress rule. Always apply **`manifests/gdc/network/pnp-intra-project-egress.yaml` FIRST** on `GLOBAL_KUBECONFIG`, verify `Ready`, and only then apply explicit `projectSelector`-based cross-project rules (`manifests/gdc/network/pnp-cross-project.yaml` — zero `0.0.0.0/0` CIDRs, enforced by `policy/security.rego`).
+- **Data Exfiltration Protection (`DEP`) Ordering (`CRITICAL`):** On GDC-ag, disabling DEP on a project removes the implicit intra-project egress rule. Always apply **`manifests/gdc/network/pnp-intra-project-egress.yaml` FIRST** on `GLOBAL_KUBECONFIG`, verify `Ready`, and only then apply explicit `projectSelector`-based cross-project rules (`manifests/gdc/network/pnp-cross-project.yaml` — zero `0.0.0.0/0` CIDRs).
 - **Pod Security `Restricted` & Zero Arbitrary `PodSpec` (`REQ-SEC-001`, `REQ-SEC-005`):** All control-plane and worker pods enforce `runAsNonRoot: true`, `runAsUser: 65532`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, and `seccompProfile: RuntimeDefault`. `:8080` rejects raw `podSpec`, `command`, `volumes`, or `:latest` tags—callers select only PA-approved templates and Harbor-allowlisted images.
 - **Dual-Port Keycloak OIDC (`p12-keycloak`):** RS256 JWKS validation + Authorization Code with PKCE (`S256`), separate HMAC-signed `HttpOnly`/`Secure` cookies (`jobs_user_session` on `:8080` vs. `jobs_admin_session` on `:8081`), CSRF tokens, and `ALLOW_SIMULATED_OIDC="false"` in all GDC-ag manifests and Helm defaults.
 - **Anti-ClickOps GitOps Guard (`REQ-SCH-003`):** Automatically detects Argo CD (`argocd.argoproj.io/tracking-id`) and Flux (`kustomize.toolkit.fluxcd.io/name`, `helm.toolkit.fluxcd.io/name`) annotations, locking UI mutations to read-only and generating ready-to-commit YAML / GitLab Merge Request payloads.
@@ -132,11 +132,13 @@ Conflating *orchestrator recovery* with *autonomous cluster mutation* is one of 
 ### 7.1 Air-Gap Bundle Packaging & Sovereign Harbor Mirroring
 
 ```bash
-# 1. On connected build workstation: run verification & Trivy gates, then create offline bundle
-./p15-job-orchestrator/test/verify.sh
+# 1. On connected build workstation: run Helm lint/unittests & Trivy gates, then create offline bundle
+helm lint ./p15-job-orchestrator/chart
+helm unittest ./p15-job-orchestrator/chart
+trivy fs --scanners vuln,secret,misconfig --severity HIGH,CRITICAL ./p15-job-orchestrator
 ./p15-job-orchestrator/scripts/package-for-gdc.sh
 
-# 2. Inside GDC-ag enclave: push images to Managed Harbor and render target coordinates
+# 2. Inside GDC-ag enclave: verify SHA-256 checksums, unpack safely, and push images to Managed Harbor
 export TARGET_REGISTRY="harbor.gdc.local/blueprint-images"
 export PROJECT_ID="platform-jobs"
 ./p15-job-orchestrator/scripts/unpack-for-gdc.sh
@@ -145,15 +147,18 @@ export PROJECT_ID="platform-jobs"
 ### 7.2 Stage 2 (`2-resources`): Global Network Policies & Zonal Persistence
 
 ```bash
-# 1. GLOBAL_KUBECONFIG: Apply intra-project egress FIRST (before any DEP toggle), then cross-project PNP & IAM
+# 1. GLOBAL_KUBECONFIG: Apply intra-project egress FIRST and verify Ready BEFORE any DEP toggle
 kubectl --kubeconfig="${GLOBAL_KUBECONFIG}" apply -f p15-job-orchestrator/manifests/gdc/network/pnp-intra-project-egress.yaml
+kubectl --kubeconfig="${GLOBAL_KUBECONFIG}" wait --for=condition=Ready \
+  projectnetworkpolicy/allow-p15-intra-project-egress -n platform-jobs --timeout=120s
 kubectl --kubeconfig="${GLOBAL_KUBECONFIG}" apply -f p15-job-orchestrator/manifests/gdc/network/pnp-cross-project.yaml
 kubectl --kubeconfig="${GLOBAL_KUBECONFIG}" apply -f p15-job-orchestrator/manifests/gdc/iam/permissions.yaml
 
 # 2. Configure project/registry coordinates across raw KRM manifests (if deploying via kubectl / Argo CD / Flux)
 ./configure-blueprints.sh -p platform-jobs -r harbor.gdc.local/blueprint-images -n platform-jobs -d p15-job-orchestrator
 
-# 3. MANAGEMENT_KUBECONFIG: Provision PostgreSQL 15 HA DBCluster, 400d Retention Bucket & Observability CRDs
+# 3. MANAGEMENT_KUBECONFIG: Provision PostgreSQL 15 HA DBCluster (explicit postgres.yaml — never apply Day-2 failover.yaml on Day 0),
+#    400d Retention Bucket & Observability CRDs
 kubectl --kubeconfig="${MANAGEMENT_KUBECONFIG}" apply -f p15-job-orchestrator/manifests/gdc/db/postgres.yaml
 kubectl --kubeconfig="${MANAGEMENT_KUBECONFIG}" apply -f p15-job-orchestrator/manifests/gdc/storage/bucket.yaml
 kubectl --kubeconfig="${MANAGEMENT_KUBECONFIG}" apply -f p15-job-orchestrator/manifests/gdc/monitoring/monitoring-target.yaml
@@ -164,7 +169,7 @@ kubectl --kubeconfig="${MANAGEMENT_KUBECONFIG}" apply -f p15-job-orchestrator/ma
 
 ### 7.3 Stage 5 (`5-workload-factory`): Deploy Control Plane & Workers via Helm (`Issue #54`)
 
-`p15-job-orchestrator/chart/` follows the Issue #54 wrapper contract (`gdc.enabled: false`, `apps.enabled: true`, `gdc.failover.enabled: false` by default so Stage 5 Helm releases never collide with Stage 2 Zonal CRDs or trigger an unintended `DBCluster` `Failover`):
+`p15-job-orchestrator/chart/` follows the Issue #54 wrapper contract (`gdc.enabled: false`, `apps.enabled: true`, `gdc.failover.enabled: false` by default, with separate `gdc.global.enabled` and `gdc.zonal.enabled` toggles for Stage 1/2 Global vs. Zonal APIs so Stage 5 Helm releases never collide with Stage 2 CRDs or trigger an unintended `DBCluster` `Failover`):
 
 ```bash
 # Option A: Standard Cluster with Profile A (Argo DAG Engine)

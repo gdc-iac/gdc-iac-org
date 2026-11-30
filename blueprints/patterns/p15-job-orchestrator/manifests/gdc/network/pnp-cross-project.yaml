@@ -17,7 +17,7 @@
 # Apply ONLY AFTER `pnp-intra-project-egress.yaml` is active and DEP has been disabled.
 #
 # Authorises explicit least-privilege Cross-Project communication using `projectSelector`
-# (ZERO `0.0.0.0/0` CIDRs per `policy/security.rego`):
+# (ZERO `0.0.0.0/0` CIDRs):
 #   1. Egress to & scrape ingress from `platform-obs` (`cortex-proxy` metrics & alerting)
 #   2. Egress to `p12-keycloak` (Keycloak OIDC RS256 JWKS & token verification)
 # ==============================================================================

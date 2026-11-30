@@ -21,11 +21,12 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import os
 import re
 import secrets
 import socket
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from urllib.parse import urlparse
 
 import jwt
@@ -84,7 +85,7 @@ _IMAGE_TAG_OR_DIGEST_RE = re.compile(
 
 @dataclass(frozen=True)
 class AuthPrincipal:
-    """Verified OIDC caller identity and authorised namespace boundaries."""
+    """Verified OIDC caller identity and per-namespace read/write boundaries."""
 
     subject: str
     email: str
@@ -92,15 +93,37 @@ class AuthPrincipal:
     roles: tuple[str, ...] = field(default_factory=tuple)
     allowed_namespaces: tuple[str, ...] = field(default_factory=tuple)
     can_mutate: bool = True
+    writable_namespaces: tuple[str, ...] = field(default_factory=tuple)
+    viewer_namespaces: tuple[str, ...] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        if self.is_pa_admin:
+            if not self.writable_namespaces:
+                object.__setattr__(self, "writable_namespaces", ("*",))
+            if not self.allowed_namespaces:
+                object.__setattr__(self, "allowed_namespaces", ("*",))
+            return
+        # Backwards compatibility when constructed directly without explicit writable_namespaces
+        if not self.writable_namespaces and not self.viewer_namespaces and self.allowed_namespaces:
+            if self.can_mutate:
+                object.__setattr__(self, "writable_namespaces", self.allowed_namespaces)
+            else:
+                object.__setattr__(self, "viewer_namespaces", self.allowed_namespaces)
 
     @property
     def is_pa_admin(self) -> bool:
         return self.persona == "PA" and "pa-job-admin" in self.roles
 
     def check_namespace_access(self, namespace: str, require_write: bool = False) -> None:
-        if require_write and not self.can_mutate:
-            raise AuthorizationError(f"Principal '{self.subject}' has viewer-only access")
         if self.is_pa_admin:
+            return
+        if require_write:
+            if not self.can_mutate or (
+                "*" not in self.writable_namespaces and namespace not in self.writable_namespaces
+            ):
+                raise AuthorizationError(
+                    f"Principal '{self.subject}' does not have operator write access for namespace '{namespace}'"
+                )
             return
         if "*" not in self.allowed_namespaces and namespace not in self.allowed_namespaces:
             raise AuthorizationError(
@@ -143,6 +166,8 @@ def derive_principal_from_claims(claims: dict[str, Any], default_namespace: str)
             roles=roles,
             allowed_namespaces=("*",),
             can_mutate=True,
+            writable_namespaces=("*",),
+            viewer_namespaces=(),
         )
 
     operator_ns: list[str] = []
@@ -161,6 +186,8 @@ def derive_principal_from_claims(claims: dict[str, Any], default_namespace: str)
         elif r == "job-viewer":
             viewer_ns.append(default_namespace)
 
+    writable = tuple(sorted(set(operator_ns)))
+    viewer_only = tuple(sorted(set(viewer_ns) - set(writable)))
     allowed = tuple(sorted(set(operator_ns + viewer_ns)))
     if not allowed:
         raise AuthorizationError(f"Principal '{subject}' has no assigned GDC job roles")
@@ -170,26 +197,37 @@ def derive_principal_from_claims(claims: dict[str, Any], default_namespace: str)
         persona="AO",
         roles=roles,
         allowed_namespaces=allowed,
-        can_mutate=bool(operator_ns),
+        can_mutate=bool(writable),
+        writable_namespaces=writable,
+        viewer_namespaces=viewer_only,
     )
 
 
 class OIDCAuthenticator:
-    """Verifies RS256 Keycloak JWTs via JWKS and issues dual-port HMAC-SHA256 session cookies."""
+    """Verifies RS256 Keycloak JWTs via JWKS and issues dual-port HMAC-SHA256 session & PKCE cookies."""
 
     USER_COOKIE_NAME = "jobs_user_session"
     ADMIN_COOKIE_NAME = "jobs_admin_session"
+    USER_PKCE_COOKIE_NAME = "jobs_user_pkce"
+    ADMIN_PKCE_COOKIE_NAME = "jobs_admin_pkce"
 
     def __init__(
         self,
         config: ControlPlaneConfig,
         jwks_provider: Callable[[], dict[str, Any]] | None = None,
         public_key_pem: str | bytes | None = None,
+        token_exchanger: Callable[[str, str, str, str], dict[str, Any]] | None = None,
     ) -> None:
         self.config = config
         self._jwks_provider = jwks_provider
         self._public_key_pem = public_key_pem
+        self._token_exchanger = token_exchanger
         self._cached_jwks: tuple[float, jwt.PyJWKSet] | None = None
+
+    def _ca_verify(self) -> str | bool:
+        if self.config.ca_bundle_path and os.path.exists(self.config.ca_bundle_path):
+            return self.config.ca_bundle_path
+        return True
 
     def _resolve_signing_key(self, token: str) -> Any:
         if self._public_key_pem is not None:
@@ -201,12 +239,9 @@ class OIDCAuthenticator:
             else:
                 import httpx
 
-                ca: str | bool = (
-                    self.config.ca_bundle_path
-                    if self.config.ca_bundle_path and __import__("os").path.exists(self.config.ca_bundle_path)
-                    else True
-                )
-                with httpx.Client(timeout=5.0, follow_redirects=False, trust_env=False, verify=ca) as client:
+                with httpx.Client(
+                    timeout=5.0, follow_redirects=False, trust_env=False, verify=self._ca_verify()
+                ) as client:
                     resp = client.get(self.config.oidc_jwks_url)
                     resp.raise_for_status()
                     jwks_dict = resp.json()
@@ -222,7 +257,23 @@ class OIDCAuthenticator:
                 return jwk_key.key
         raise AuthenticationError(f"Unknown JWKS key ID: {kid!r}")
 
-    def verify_bearer_token(self, token: str, require_admin_surface: bool = False) -> AuthPrincipal:
+    def _expected_audiences(self, require_admin_surface: bool) -> list[str]:
+        surface_client = (
+            self.config.oidc_admin_client_id if require_admin_surface else self.config.oidc_client_id
+        )
+        audiences = [surface_client]
+        for extra in self.config.oidc_audience:
+            if extra and extra not in audiences:
+                audiences.append(extra)
+        return audiences
+
+    def verify_bearer_token(
+        self,
+        token: str,
+        require_admin_surface: bool = False,
+        expected_nonce: str | None = None,
+    ) -> AuthPrincipal:
+        expected_audiences = self._expected_audiences(require_admin_surface)
         try:
             key = self._resolve_signing_key(token)
             claims = jwt.decode(
@@ -230,18 +281,156 @@ class OIDCAuthenticator:
                 key=key,
                 algorithms=["RS256"],
                 issuer=self.config.oidc_issuer,
-                options={"verify_aud": False},
+                audience=expected_audiences,
+                options={"verify_aud": True, "require": ["exp", "iss", "sub"]},
                 leeway=60,
             )
         except AuthenticationError:
             raise
         except Exception as exc:
-            raise AuthenticationError("Invalid or expired OIDC JWT") from exc
+            raise AuthenticationError("Invalid, expired, or wrong-audience OIDC JWT") from exc
+
+        azp = claims.get("azp")
+        if azp is not None and str(azp) not in expected_audiences:
+            raise AuthenticationError(f"OIDC token azp {azp!r} is not authorised for this surface")
+        if expected_nonce is not None:
+            got_nonce = str(claims.get("nonce") or "")
+            if not got_nonce or not hmac.compare_digest(got_nonce, expected_nonce):
+                raise AuthenticationError("OIDC ID token nonce mismatch")
 
         principal = derive_principal_from_claims(claims, self.config.namespace)
         if require_admin_surface and not principal.is_pa_admin:
             raise AuthorizationError("Port 8081 PA Admin Console requires role 'pa-job-admin'")
         return principal
+
+    def verify_id_token_nonce(
+        self,
+        id_token: str,
+        expected_nonce: str,
+        require_admin_surface: bool = False,
+    ) -> dict[str, Any]:
+        """Verify RS256 signature, issuer, audience, expiry, and `nonce` of an OIDC `id_token`."""
+        expected_audiences = self._expected_audiences(require_admin_surface)
+        try:
+            key = self._resolve_signing_key(id_token)
+            claims = jwt.decode(
+                id_token,
+                key=key,
+                algorithms=["RS256"],
+                issuer=self.config.oidc_issuer,
+                audience=expected_audiences,
+                options={"verify_aud": True, "require": ["exp", "iss", "sub"]},
+                leeway=60,
+            )
+        except AuthenticationError:
+            raise
+        except Exception as exc:
+            raise AuthenticationError("Invalid, expired, or wrong-audience OIDC ID token") from exc
+        got_nonce = str(claims.get("nonce") or "")
+        if not expected_nonce or not got_nonce or not hmac.compare_digest(got_nonce, expected_nonce):
+            raise AuthenticationError("OIDC ID token nonce mismatch")
+        return claims
+
+    def exchange_authorization_code(
+        self,
+        code: str,
+        code_verifier: str,
+        redirect_uri: str,
+        admin_surface: bool = False,
+    ) -> dict[str, Any]:
+        """Exchange an OIDC Authorization Code + PKCE `code_verifier` at Keycloak's token endpoint."""
+        client_id = (
+            self.config.oidc_admin_client_id if admin_surface else self.config.oidc_client_id
+        )
+        if self._token_exchanger is not None:
+            return self._token_exchanger(code, code_verifier, redirect_uri, client_id)
+
+        import httpx
+
+        token_url = self.config.oidc_token_url or (
+            f"{self.config.oidc_issuer.rstrip('/')}/protocol/openid-connect/token"
+        )
+        with httpx.Client(
+            timeout=5.0, follow_redirects=False, trust_env=False, verify=self._ca_verify()
+        ) as client:
+            resp = client.post(
+                token_url,
+                data={
+                    "grant_type": "authorization_code",
+                    "client_id": client_id,
+                    "code": code,
+                    "code_verifier": code_verifier,
+                    "redirect_uri": redirect_uri,
+                },
+                headers={"Accept": "application/json"},
+            )
+        if resp.status_code >= 400:
+            raise AuthenticationError(f"OIDC token exchange failed (HTTP {resp.status_code})")
+        data = resp.json()
+        if not isinstance(data, dict) or not (data.get("id_token") or data.get("access_token")):
+            raise AuthenticationError("OIDC token endpoint response missing tokens")
+        return data
+
+    def issue_pkce_state_cookie(
+        self,
+        code_verifier: str,
+        state: str,
+        nonce: str,
+        redirect_uri: str,
+        admin_surface: bool = False,
+        ttl_seconds: int = 300,
+    ) -> tuple[str, str]:
+        """Mint a short-lived HMAC-signed cookie binding PKCE `code_verifier`, `state`, and `nonce`."""
+        secret = (
+            self.config.admin_cookie_secret if admin_surface else self.config.user_cookie_secret
+        )
+        cookie_name = self.ADMIN_PKCE_COOKIE_NAME if admin_surface else self.USER_PKCE_COOKIE_NAME
+        payload = {
+            "v": code_verifier,
+            "st": state,
+            "n": nonce,
+            "ru": redirect_uri,
+            "surface": "admin" if admin_surface else "portal",
+            "exp": int(time.time()) + ttl_seconds,
+        }
+        raw_b64 = (
+            base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        sig = hmac.new(secret.encode("utf-8"), f"pkce:{raw_b64}".encode("ascii"), hashlib.sha256).hexdigest()
+        return cookie_name, f"{raw_b64}.{sig}"
+
+    def verify_pkce_state_cookie(
+        self, cookie_value: str, expected_state: str, admin_surface: bool = False
+    ) -> dict[str, Any]:
+        """Verify HMAC signature, TTL, surface, and OIDC `state` inside the PKCE transaction cookie."""
+        if not cookie_value or "." not in cookie_value:
+            raise AuthenticationError("Missing or malformed OIDC PKCE state cookie")
+        raw_b64, got_sig = cookie_value.rsplit(".", 1)
+        secret = (
+            self.config.admin_cookie_secret if admin_surface else self.config.user_cookie_secret
+        )
+        exp_sig = hmac.new(
+            secret.encode("utf-8"), f"pkce:{raw_b64}".encode("ascii"), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(got_sig, exp_sig):
+            raise AuthenticationError("OIDC PKCE state cookie signature invalid")
+
+        pad = "=" * (-len(raw_b64) % 4)
+        try:
+            payload = json.loads(base64.urlsafe_b64decode(raw_b64 + pad).decode("utf-8"))
+        except Exception as exc:
+            raise AuthenticationError("Corrupted OIDC PKCE state payload") from exc
+
+        if int(payload.get("exp", 0)) < int(time.time()):
+            raise AuthenticationError("OIDC login state expired; restart login")
+        expected_surface = "admin" if admin_surface else "portal"
+        if payload.get("surface") != expected_surface:
+            raise AuthenticationError("Cross-port OIDC PKCE state mismatch")
+        if not expected_state or not hmac.compare_digest(str(payload.get("st", "")), expected_state):
+            raise AuthenticationError("OIDC state mismatch (possible CSRF)")
+        return payload
 
     def issue_session_cookie(
         self, principal: AuthPrincipal, admin_surface: bool = False, ttl_seconds: int = 28800
@@ -260,6 +449,8 @@ class OIDCAuthenticator:
             "persona": principal.persona,
             "roles": list(principal.roles),
             "ns": list(principal.allowed_namespaces),
+            "wns": list(principal.writable_namespaces),
+            "vns": list(principal.viewer_namespaces),
             "mut": principal.can_mutate,
             "surface": "admin" if admin_surface else "portal",
             "csrf": csrf_nonce,
@@ -314,6 +505,8 @@ class OIDCAuthenticator:
             roles=tuple(payload.get("roles", [])),
             allowed_namespaces=tuple(payload.get("ns", [])),
             can_mutate=bool(payload.get("mut", True)),
+            writable_namespaces=tuple(payload.get("wns", [])),
+            viewer_namespaces=tuple(payload.get("vns", [])),
         )
         if admin_surface and not principal.is_pa_admin:
             raise AuthorizationError("Port 8081 PA Admin Console requires role 'pa-job-admin'")
@@ -329,13 +522,15 @@ class OIDCAuthenticator:
 
         return principal
 
-    def format_set_cookie_header(self, cookie_name: str, cookie_value: str, max_age: int = 28800) -> str:
+    def format_set_cookie_header(
+        self, cookie_name: str, cookie_value: str, max_age: int = 28800, same_site: str = "Lax"
+    ) -> str:
         attrs = [
             f"{cookie_name}={cookie_value}",
             "Path=/",
             f"Max-Age={max_age}",
             "HttpOnly",
-            "SameSite=Lax",
+            f"SameSite={same_site}",
         ]
         if self.config.cookie_secure:
             attrs.append("Secure")
@@ -405,7 +600,7 @@ def validate_notification_target(
         raise SecurityValidationError("Credentials embedded in notification URLs are forbidden; use Secret refs")
 
     if sink_type == "smtp-relay":
-        allowed_schemes = {"smtps", "smtp"} if allow_http_emulation else {"smtps", "smtp"}
+        allowed_schemes = {"smtps", "smtp"}
     else:
         allowed_schemes = {"https", "http"} if allow_http_emulation else {"https"}
 
@@ -435,7 +630,11 @@ def validate_notification_target(
 
     # Pre-connect DNS resolution check to prevent DNS rebinding to loopback / 169.254.169.254
     res_fn = resolver or socket.getaddrinfo
-    port = parsed.port or (587 if sink_type == "smtp-relay" else (443 if parsed.scheme == "https" else 80))
+    port = parsed.port or (
+        465
+        if (sink_type == "smtp-relay" and parsed.scheme.lower() == "smtps")
+        else (587 if sink_type == "smtp-relay" else (443 if parsed.scheme.lower() == "https" else 80))
+    )
     try:
         infos = res_fn(hostname, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:

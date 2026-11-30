@@ -95,7 +95,7 @@ metadata:
   labels:
     app.kubernetes.io/part-of: p15-job-orchestrator
 data:
-  PROJECT_ID: "my-gdc-project"
+  PROJECT_ID: "test-project"
   NAMESPACE: "test-project"
   ENGINE_MODE: "argo"
   GITOPS_MODE: "direct-apply"

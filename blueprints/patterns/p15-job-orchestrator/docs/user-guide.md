@@ -368,8 +368,8 @@ RUN apt-get update && apt-get dist-upgrade -y && apt-get install -y --no-install
     groupadd -g 65532 nonroot && useradd -u 65532 -g 65532 -d /home/appuser -m -s /usr/sbin/nologin nonroot
 
 COPY --from=builder /install /usr/local
-COPY example-app/common ./common
-COPY examples/custom-job-inventory/p15_jobs ./p15_jobs
+COPY common ./common
+COPY p15_jobs ./p15_jobs
 
 ENV PYTHONUNBUFFERED=1 PYTHONPATH=/app HOME=/home/appuser
 RUN python3 -c "import boto3, cryptography, p15_jobs.runner; print('CUSTOM_WORKER_IMPORTS_OK')"
@@ -394,13 +394,14 @@ PYTHONPATH=p15-job-orchestrator/examples/custom-job-inventory:p15-job-orchestrat
 
 #### Step 2: Build, Vulnerability-Scan & Upload to Air-Gapped Managed Harbor
 
-Build from the `p15-job-orchestrator/` root so `example-app/common` is copied cleanly, verify zero `HIGH`/`CRITICAL` CVEs, and upload the immutable SemVer tag to your allowlisted Harbor repository:
+Sync `example-app/common` into the self-contained build directory (automatically synced by `scripts/build.sh` and production staging), verify zero `HIGH`/`CRITICAL` CVEs, and upload the immutable SemVer tag to your allowlisted Harbor repository:
 
 ```bash
+cp -r p15-job-orchestrator/example-app/common p15-job-orchestrator/examples/custom-job-inventory/common
+
 docker build --platform linux/amd64 \
-  -f p15-job-orchestrator/examples/custom-job-inventory/Dockerfile \
   -t harbor.gdc.local/blueprint-images/p15-example-inventory-job:v1.0.0 \
-  p15-job-orchestrator
+  p15-job-orchestrator/examples/custom-job-inventory
 
 # Mandatory supply-chain gate before uploading to Managed Harbor
 trivy image --severity HIGH,CRITICAL --ignore-unfixed \
@@ -510,25 +511,24 @@ Inside a disconnected GDC-ag enclave, worker pods and cluster nodes have **zero 
 1. **Low-Side Export (Connected Build Workstation):**
    Run the Pattern 15 packaging script. It fails closed if any non-production registry or simulated OIDC flag exists in `manifests/gdc/` or `manifests/apps/`, bundles all manifests, Helm charts, and images, and writes a **SHA-256 Bill of Materials (`p15-job-orchestrator-BOM.txt`)**:
    ```bash
-   # 1. Verify unit tests, OPA policies, Helm lint & Trivy fs before packaging
-   ./p15-job-orchestrator/test/verify.sh
+   # 1. Validate Helm chart, unit tests & Trivy supply-chain scan before packaging
+   helm lint ./p15-job-orchestrator/chart
+   helm unittest ./p15-job-orchestrator/chart
+   trivy fs --scanners vuln,secret,misconfig --severity HIGH,CRITICAL ./p15-job-orchestrator
 
-   # 2. Export production archives + SHA-256 BOM into packages/p15-job-orchestrator/
+   # 2. Export production archives + verifiable SHA-256 checksums into packages/p15-job-orchestrator/
    ./p15-job-orchestrator/scripts/package-for-gdc.sh
    ls -lh packages/p15-job-orchestrator/
    ```
-   Transfer `p15-job-orchestrator-gdc-manifests.tar.gz`, `p15-job-orchestrator-gdc-images.tar`, any `offline-images/*.tar*` third-party Argo archives listed in `external_images.txt`, `p15-job-orchestrator-BOM.txt`, and your Trivy scan reports across your approved air-gap transfer mechanism (encrypted media, clean-room staging station, or one-way data diode per site SOP).
+   Transfer `p15-job-orchestrator-gdc-manifests.tar.gz`, `p15-job-orchestrator-gdc-images.tar`, `p15-job-orchestrator-manifest.sha256`, any `offline-images/*.tar*` third-party Argo archives listed in `external_images.txt`, `p15-job-orchestrator-BOM.txt`, and your Trivy scan reports across your approved air-gap transfer mechanism (encrypted media, clean-room staging station, or one-way data diode per site SOP).
 
 2. **High-Side Import (Air-Gapped GDC-ag Bastion):**
-   Verify archive integrity against the BOM before loading anything into Docker or Managed Harbor, then unpack and push:
+   Verify archive integrity (`unpack-for-gdc.sh` also verifies SHA-256 checksums and guards against tar traversal automatically) before loading into Managed Harbor:
    ```bash
-   # 1. Verify SHA-256 integrity of every transferred tarball
-   sha256sum -c packages/p15-job-orchestrator/p15-job-orchestrator-BOM.txt --ignore-missing
-
-   # 2. Authenticate to internal GDC Managed Harbor
+   # 1. Authenticate to internal GDC Managed Harbor
    docker login harbor.gdc.local
 
-   # 3. Unpack production manifests (auto-strips non-GDC overlays) & push all images to Harbor
+   # 2. Verify SHA-256 checksums, safely unpack production manifests & push all images to Harbor
    ./p15-job-orchestrator/scripts/unpack-for-gdc.sh \
      --bundle-dir ./packages/p15-job-orchestrator \
      --output-dir ./p15-job-orchestrator-prod \
@@ -543,10 +543,10 @@ When an `AO` team builds a new custom job (or releases `v1.0.1` of `p15-example-
    ```bash
    export IMG="harbor.gdc.local/blueprint-images/p15-example-inventory-job:v1.0.0"
 
-   # 1. Build reproducible linux/amd64 non-root container
+   # 1. Sync shared common/ modules and build reproducible linux/amd64 non-root container
+   cp -r p15-job-orchestrator/example-app/common p15-job-orchestrator/examples/custom-job-inventory/common
    docker build --platform linux/amd64 \
-     -f p15-job-orchestrator/examples/custom-job-inventory/Dockerfile \
-     -t "${IMG}" p15-job-orchestrator
+     -t "${IMG}" p15-job-orchestrator/examples/custom-job-inventory
 
    # 2. Mandatory supply-chain gate: 0 HIGH/CRITICAL CVEs + SBOM/report for high-side review
    trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "${IMG}"

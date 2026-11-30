@@ -21,14 +21,26 @@ from typing import Any
 
 _OBJECT_KEY_RE = re.compile(r"^[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)*$")
 
-_PEM_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-    re.MULTILINE,
-)
+_PEM_BEGIN_MARKER = "-----BEGIN "
+_PEM_HEADER_SUFFIX = "PRIVATE KEY-----"
+_PEM_END_PREFIX = "-----END "
+
 _AUTH_SCHEME_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+_BARE_JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+)
+_URI_CREDS_RE = re.compile(
+    r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@\"']+:[^/\s@\"']+)@"
+)
+_QUOTED_SECRET_RE = re.compile(
+    r'(?i)(["\']?[A-Za-z0-9_.-]*(?:password|passwd|secret|client_secret|api_key|apikey|'
+    r'access_token|refresh_token|auth_token|private_key|cookie_secret|hmac_secret|'
+    r'secret_access_key)["\']?\s*[:=]\s*)(["\'])([^"\'\r\n]+)\2'
+)
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|secret|client_secret|api_key|apikey|access_token|refresh_token|"
-    r"aws_secret_access_key|secret_access_key|smtp_password|hmac_secret)\s*([:=])\s*([^\s,\"'&]+)"
+    r"(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|secret|client_secret|api_key|apikey|"
+    r"access_token|refresh_token|auth_token|aws_secret_access_key|secret_access_key|"
+    r"smtp_password|hmac_secret|cookie_secret))\s*([:=])\s*([^\s,\"'&;}\]]+)"
 )
 _JSON_SECRET_KEY_RE = re.compile(
     r"(?i)(password|passwd|secret|token|api_key|apikey|private_key|cookie_secret)"
@@ -54,12 +66,48 @@ _SAFE_ENV_ALLOWLIST = {
 }
 
 
+def _redact_pem_blocks_linear(text: str) -> str:
+    """Redact PEM private key blocks in O(N) linear time (no regex backtracking on unclosed headers)."""
+    if _PEM_BEGIN_MARKER not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        start = text.find(_PEM_BEGIN_MARKER, pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        line_end = text.find("\n", start)
+        header_end = length if line_end == -1 else line_end
+        header_line = text[start:header_end].strip()
+        if not header_line.endswith(_PEM_HEADER_SUFFIX):
+            out.append(text[pos : start + len(_PEM_BEGIN_MARKER)])
+            pos = start + len(_PEM_BEGIN_MARKER)
+            continue
+        label = header_line[len(_PEM_BEGIN_MARKER) : -len("-----")]
+        end_marker = f"{_PEM_END_PREFIX}{label}-----"
+        end_idx = text.find(end_marker, header_end)
+        if end_idx == -1:
+            # Unclosed PEM private key header: scrub through end of text safely in O(N)
+            out.append(text[pos:start])
+            out.append("[REDACTED_PRIVATE_KEY]")
+            break
+        out.append(text[pos:start])
+        out.append("[REDACTED_PRIVATE_KEY]")
+        pos = end_idx + len(end_marker)
+    return "".join(out)
+
+
 def redact_secrets(text: str) -> str:
-    """Scrub credentials, bearer tokens, and private keys prior to 400-day Bucket archival."""
+    """Scrub credentials, bearer tokens, URI creds, bare JWTs, and PEM keys before Bucket archival."""
     if not text:
         return text
-    scrubbed = _PEM_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    scrubbed = _redact_pem_blocks_linear(text)
     scrubbed = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED_TOKEN]", scrubbed)
+    scrubbed = _BARE_JWT_RE.sub("[REDACTED_JWT]", scrubbed)
+    scrubbed = _URI_CREDS_RE.sub(r"\1[REDACTED_CREDENTIALS]@", scrubbed)
+    scrubbed = _QUOTED_SECRET_RE.sub(r"\1\2[REDACTED_SECRET]\2", scrubbed)
     scrubbed = _KV_SECRET_RE.sub(r"\1\2[REDACTED_SECRET]", scrubbed)
     scrubbed = _AWS_KEY_ID_RE.sub("[REDACTED_ACCESS_KEY_ID]", scrubbed)
     return scrubbed

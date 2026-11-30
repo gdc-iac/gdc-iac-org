@@ -17,23 +17,43 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PATTERN_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-REPO_ROOT="$(cd "${PATTERN_DIR}/.." && pwd)"
-PACKAGE_DIR="${REPO_ROOT}/packages/p15-job-orchestrator"
+
+# Auto-detect promoted/staged (`blueprints/patterns/p15-job-orchestrator` -> `../../common-scripts/package-for-gdc.sh`)
+# vs development (`p15-job-orchestrator` -> `../scripts/package-for-gdc.sh`) repository layouts.
+if [[ -x "${PATTERN_DIR}/../../common-scripts/package-for-gdc.sh" ]]; then
+  PROD_ROOT="$(cd "${PATTERN_DIR}/../.." && pwd)"
+  PACKAGER_SCRIPT="${PROD_ROOT}/common-scripts/package-for-gdc.sh"
+elif [[ -x "${PATTERN_DIR}/../scripts/package-for-gdc.sh" ]]; then
+  PROD_ROOT="$(cd "${PATTERN_DIR}/.." && pwd)"
+  PACKAGER_SCRIPT="${PROD_ROOT}/scripts/package-for-gdc.sh"
+else
+  echo "[ERROR] Unable to locate root package-for-gdc.sh (checked ../../common-scripts and ../scripts)." >&2
+  exit 1
+fi
+
+PACKAGE_DIR="${PROD_ROOT}/packages/p15-job-orchestrator"
 BOM_FILE="${PACKAGE_DIR}/p15-job-orchestrator-BOM.txt"
+SHA_MANIFEST="${PACKAGE_DIR}/p15-job-orchestrator-manifest.sha256"
 
 echo "================================================================================"
 echo " Packaging Pattern 15 (p15-job-orchestrator) for Air-Gapped GDC-ag Transfer"
+echo " Packager : ${PACKAGER_SCRIPT}"
+echo " Output   : ${PACKAGE_DIR}"
 echo "================================================================================"
 
-# 1. Sync shared `example-app/common` modules into service contexts if present
+# 1. Sync shared `example-app/common` modules into all Dockerfile build contexts
 if [[ -d "${PATTERN_DIR}/example-app/common" ]]; then
-  for ctx in "job-manager" "jobs" "mock-notifier"; do
-    if [[ -d "${PATTERN_DIR}/example-app/${ctx}" ]]; then
-      rm -rf "${PATTERN_DIR}/example-app/${ctx}/common"
-      cp -r "${PATTERN_DIR}/example-app/common" "${PATTERN_DIR}/example-app/${ctx}/common"
+  for ctx in \
+    "${PATTERN_DIR}/example-app/job-manager" \
+    "${PATTERN_DIR}/example-app/jobs" \
+    "${PATTERN_DIR}/example-app/mock-notifier" \
+    "${PATTERN_DIR}/examples/custom-job-inventory"; do
+    if [[ -d "${ctx}" ]]; then
+      rm -rf "${ctx}/common"
+      cp -r "${PATTERN_DIR}/example-app/common" "${ctx}/common"
     fi
   done
-  echo "[OK] Synchronized example-app/common into container build contexts."
+  echo "[OK] Synchronized example-app/common into all container build contexts."
 fi
 
 # 2. Fail closed if GCP Artifact Registry (`pkg.dev`) or simulated OIDC leaked into production manifests
@@ -49,31 +69,40 @@ if grep -rn 'ALLOW_SIMULATED_OIDC: *"true"' "${PATTERN_DIR}/manifests/gdc/" "${P
 fi
 echo "[OK] Verified zero pkg.dev and zero ALLOW_SIMULATED_OIDC=\"true\" in manifests/gdc/ & manifests/apps/."
 
-# 3. Delegate bundle creation to root `scripts/package-for-gdc.sh`
-cd "${REPO_ROOT}"
+# 3. Delegate bundle creation to the resolved root packager (forwarding any CLI flags such as --skip-images)
+cd "${PROD_ROOT}"
 mkdir -p "${PACKAGE_DIR}"
-"${REPO_ROOT}/scripts/package-for-gdc.sh" "p15-job-orchestrator"
+"${PACKAGER_SCRIPT}" "$@" "p15-job-orchestrator"
 
-# 4. Generate SHA-256 Bill of Materials (`packages/p15-job-orchestrator/p15-job-orchestrator-BOM.txt`)
-#    explicitly excluding `manifests/gcp/` (which is strictly for GKE Stepping-Stone emulation).
+# 4. Generate verifiable relative SHA-256 checksum manifest (`sha256sum -c`) & human-readable BOM
+(
+  cd "${PACKAGE_DIR}"
+  : > "${SHA_MANIFEST}"
+  for archive in p15-job-orchestrator-gdc-*.tar p15-job-orchestrator-gdc-*.tar.gz; do
+    [[ -f "${archive}" ]] || continue
+    sha256sum "${archive}" >> "${SHA_MANIFEST}"
+  done
+)
+
 {
   echo "# Pattern 15 (p15-job-orchestrator) Air-Gap Bill of Materials (SHA-256)"
   echo "# Generated UTC: $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
   echo "# Production Scope: manifests/gdc/, manifests/apps/, chart/, external_images.txt"
-  echo "# Note: manifests/gcp/ is strictly for GCP/GKE Stepping-Stone emulation and MUST NOT be applied on GDC-ag."
   echo ""
   echo "## Packaged Transfer Archives"
-  find "packages/p15-job-orchestrator" -maxdepth 1 -type f \( -name "*.tar" -o -name "*.tar.gz" \) | sort | xargs -r sha256sum
+  cat "${SHA_MANIFEST}"
   echo ""
   echo "## Production Manifests, Helm Chart & 3P Image Pin List"
-  find "p15-job-orchestrator/manifests/gdc" "p15-job-orchestrator/manifests/apps" \
-       "p15-job-orchestrator/external_images.txt" \
-       $( [[ -d "p15-job-orchestrator/chart" ]] && echo "p15-job-orchestrator/chart" ) \
-       -type f 2>/dev/null | sort | xargs -r sha256sum
+  (
+    cd "${PATTERN_DIR}"
+    find "manifests/gdc" "manifests/apps" "external_images.txt" \
+         $( [[ -d "chart" ]] && echo "chart" ) \
+         -type f 2>/dev/null | sort | xargs -r sha256sum
+  )
 } > "${BOM_FILE}"
 
 echo "================================================================================"
+echo "[OK] Generated SHA-256 checksum manifest: ${SHA_MANIFEST}"
 echo "[OK] Generated SHA-256 Bill of Materials: ${BOM_FILE}"
-echo "[NOTE] On the air-gapped GDC-ag enclave, deploy ONLY manifests/gdc/, manifests/apps/,"
-echo "       or chart/ (NEVER apply manifests/gcp/, which is GKE Stepping-Stone only)."
+echo "[NOTE] Verify integrity on the air-gapped enclave via ./scripts/unpack-for-gdc.sh"
 echo "================================================================================"

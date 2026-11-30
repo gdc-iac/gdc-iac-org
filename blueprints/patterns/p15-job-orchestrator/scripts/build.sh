@@ -106,12 +106,15 @@ echo " Push to Remote  : $([[ "${NO_PUSH}" == "true" ]] && echo "No" || echo "Ye
 echo "=================================================================="
 
 # Stage shared `example-app/common` package into each service build context before `docker build`
-for ctx in "job-manager" "jobs" "mock-notifier"; do
-  target_ctx="${PATTERN_DIR}/example-app/${ctx}"
+for target_ctx in \
+  "${PATTERN_DIR}/example-app/job-manager" \
+  "${PATTERN_DIR}/example-app/jobs" \
+  "${PATTERN_DIR}/example-app/mock-notifier" \
+  "${PATTERN_DIR}/examples/custom-job-inventory"; do
   if [[ -d "${target_ctx}" ]]; then
     rm -rf "${target_ctx}/common"
     cp -r "${PATTERN_DIR}/example-app/common" "${target_ctx}/common"
-    echo "Staged example-app/common -> example-app/${ctx}/common"
+    echo "Staged example-app/common -> ${target_ctx#${PATTERN_DIR}/}/common"
   fi
 done
 

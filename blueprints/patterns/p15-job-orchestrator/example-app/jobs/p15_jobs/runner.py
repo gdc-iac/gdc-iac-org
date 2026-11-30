@@ -37,6 +37,36 @@ from .monitor_hygiene import execute_monitor_platform_hygiene
 DEFAULT_RESULT_PATH = Path("/tmp/job-out/result.json")
 
 
+def _resolve_shard_key(shard_key: str) -> str:
+    """Resolve Profile B Indexed Job `JOB_COMPLETION_INDEX` against `SHARD_KEYS_JSON` cleanly."""
+    raw = (shard_key or "all").strip()
+    if raw == "indexed":
+        raw_list = os.getenv("SHARD_KEYS_JSON", "").strip()
+        raw_idx = os.getenv("JOB_COMPLETION_INDEX", "0").strip()
+        try:
+            shards = json.loads(raw_list) if raw_list else ["all"]
+            idx = int(raw_idx)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid Indexed Job shard configuration: {exc}") from exc
+        if not isinstance(shards, list) or not shards or idx < 0 or idx >= len(shards):
+            raise ValueError(
+                f"JOB_COMPLETION_INDEX={raw_idx!r} out of bounds for SHARD_KEYS_JSON={raw_list!r}"
+            )
+        raw = str(shards[idx]).strip()
+    if "," in raw or not raw:
+        raise ValueError(
+            f"Invalid --shard-key {raw!r}: must be a single shard identifier (use Kubernetes Indexed Jobs for multi-shard fan-out)"
+        )
+    return raw
+
+
+def _normalize_enforcement_mode(mode: str) -> str:
+    norm = (mode or "audit").strip().lower()
+    if norm == "auto-remediate":
+        return "enforce"
+    return norm
+
+
 def run_worker_contract(
     mode: str,
     job_id: str,
@@ -56,6 +86,8 @@ def run_worker_contract(
     w_end = window_end.strip() or now.strftime("%Y-%m-%dT%H:%M:%SZ")
     w_start = window_start.strip() or (now - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
     ns = namespace or os.getenv("NAMESPACE", "test-project")
+    resolved_shard = _resolve_shard_key(shard_key)
+    resolved_enforcement = _normalize_enforcement_mode(enforcement_mode)
 
     store = storage or DualModeStorageAdapter(bucket_name=sink_uri or os.getenv("BUCKET_NAME", "p15-jobs-ledger"))
 
@@ -65,7 +97,7 @@ def run_worker_contract(
             run_id=run_id,
             window_start=w_start,
             window_end=w_end,
-            shard_key=shard_key,
+            shard_key=resolved_shard,
             storage=store,
         )
     elif mode == "monitor-platform-hygiene":
@@ -81,7 +113,7 @@ def run_worker_contract(
             run_id=run_id,
             window_start=w_start,
             window_end=w_end,
-            enforcement_mode=enforcement_mode,
+            enforcement_mode=resolved_enforcement,
             storage=store,
         )
     else:
@@ -117,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--enforcement-mode",
         default="audit",
-        choices=["audit", "dry-run", "hitl-approval", "enforce"],
+        choices=["audit", "dry-run", "hitl-approval", "enforce", "auto-remediate"],
     )
     parser.add_argument("--output-file", default=str(DEFAULT_RESULT_PATH))
 

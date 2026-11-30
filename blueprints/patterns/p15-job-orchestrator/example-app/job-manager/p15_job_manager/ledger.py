@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS job_runs (
     attempt                 INTEGER NOT NULL DEFAULT 1,
     exit_code               INTEGER,
     artifact_uri            TEXT,
+    log_uri                 TEXT,
     summary_json            TEXT NOT NULL DEFAULT '{}',
     requested_by            TEXT NOT NULL DEFAULT 'system',
     started_at              TEXT NOT NULL,
@@ -139,6 +140,9 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
     status                  TEXT NOT NULL DEFAULT 'pending',
     attempts                INTEGER NOT NULL DEFAULT 0,
     next_retry_at           TEXT NOT NULL,
+    claimed_at              TEXT,
+    lease_expires_at        TEXT,
+    claimed_by              TEXT,
     last_status_code        INTEGER,
     last_error              TEXT,
     created_at              TEXT NOT NULL,
@@ -295,7 +299,25 @@ class LedgerStore:
             self._sqlite_conn.row_factory = sqlite3.Row
             with self._lock:
                 self._sqlite_conn.executescript(_SQLITE_SCHEMA)
+                self._ensure_sqlite_columns()
                 self._sqlite_conn.commit()
+
+    def _ensure_sqlite_columns(self) -> None:
+        """Idempotently add newly introduced columns to pre-existing local SQLite databases."""
+        assert self._sqlite_conn is not None
+        migrations = (
+            ("job_runs", "log_uri", "TEXT"),
+            ("notification_outbox", "claimed_at", "TEXT"),
+            ("notification_outbox", "lease_expires_at", "TEXT"),
+            ("notification_outbox", "claimed_by", "TEXT"),
+        )
+        for table, col, col_type in migrations:
+            cols = {
+                row["name"]
+                for row in self._sqlite_conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if col not in cols:
+                self._sqlite_conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}")
 
     @contextmanager
     def _borrow_pg_conn(self) -> Iterator[Any]:
@@ -498,20 +520,27 @@ class LedgerStore:
         job_class: str | None = None,
     ) -> list[dict[str, Any]]:
         tbl = self._table("job_definitions")
-        rows = self._exec(f"SELECT * FROM {tbl} ORDER BY job_id ASC", fetch="all")
-        out = [self._hydrate_job(r) for r in rows]
-        filtered: list[dict[str, Any]] = []
-        for item in out:
-            if not item:
-                continue
-            if allowed_namespaces and "*" not in allowed_namespaces and item["namespace"] not in allowed_namespaces:
-                continue
-            if persona and item["persona"] != persona:
-                continue
-            if job_class and item["job_class"] != job_class:
-                continue
-            filtered.append(item)
-        return filtered
+        clauses: list[str] = []
+        params: list[Any] = []
+        if allowed_namespaces is not None and "*" not in allowed_namespaces:
+            if not allowed_namespaces:
+                return []
+            placeholders = ", ".join(["?"] * len(allowed_namespaces))
+            clauses.append(f"namespace IN ({placeholders})")
+            params.extend(allowed_namespaces)
+        if persona:
+            clauses.append("persona = ?")
+            params.append(persona)
+        if job_class:
+            clauses.append("job_class = ?")
+            params.append(job_class)
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._exec(
+            f"SELECT * FROM {tbl}{where_sql} ORDER BY job_id ASC",
+            tuple(params),
+            fetch="all",
+        )
+        return [h for r in rows if (h := self._hydrate_job(r)) is not None]
 
     def delete_job_definition(self, job_id: str) -> bool:
         existing = self.get_job_definition(job_id)
@@ -545,6 +574,7 @@ class LedgerStore:
             int(run.get("attempt", 1)),
             run.get("exit_code"),
             run.get("artifact_uri"),
+            run.get("log_uri"),
             json.dumps(run.get("summary_json", {})),
             run.get("requested_by", "system"),
             started,
@@ -554,13 +584,14 @@ class LedgerStore:
         INSERT INTO {tbl} (
             run_id, job_id, namespace, engine_mode, engine_ref, trigger_type,
             window_start, window_end, shard_key, status, attempt, exit_code,
-            artifact_uri, summary_json, requested_by, started_at, finished_at
-        ) VALUES ({",".join(["?"] * 17)})
+            artifact_uri, log_uri, summary_json, requested_by, started_at, finished_at
+        ) VALUES ({",".join(["?"] * 18)})
         ON CONFLICT (run_id) DO UPDATE SET
             status = EXCLUDED.status,
             attempt = EXCLUDED.attempt,
             exit_code = EXCLUDED.exit_code,
             artifact_uri = COALESCE(EXCLUDED.artifact_uri, {tbl}.artifact_uri),
+            log_uri = COALESCE(EXCLUDED.log_uri, {tbl}.log_uri),
             summary_json = EXCLUDED.summary_json,
             finished_at = COALESCE(EXCLUDED.finished_at, {tbl}.finished_at)
         """
@@ -591,22 +622,28 @@ class LedgerStore:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         tbl = self._table("job_runs")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if job_id:
+            clauses.append("job_id = ?")
+            params.append(job_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if allowed_namespaces is not None and "*" not in allowed_namespaces:
+            if not allowed_namespaces:
+                return []
+            placeholders = ", ".join(["?"] * len(allowed_namespaces))
+            clauses.append(f"namespace IN ({placeholders})")
+            params.extend(allowed_namespaces)
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
         rows = self._exec(
-            f"SELECT * FROM {tbl} ORDER BY started_at DESC LIMIT ?", (int(limit),), fetch="all"
+            f"SELECT * FROM {tbl}{where_sql} ORDER BY started_at DESC LIMIT ?",
+            tuple(params),
+            fetch="all",
         )
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            item = self._hydrate_run(r)
-            if not item:
-                continue
-            if job_id and item["job_id"] != job_id:
-                continue
-            if status and item["status"] != status:
-                continue
-            if allowed_namespaces and "*" not in allowed_namespaces and item["namespace"] not in allowed_namespaces:
-                continue
-            out.append(item)
-        return out
+        return [item for r in rows if (item := self._hydrate_run(r)) is not None]
 
     def advance_watermark(
         self, job_id: str, shard_key: str, window_end_utc: str, object_uri: str | None = None
@@ -705,7 +742,26 @@ class LedgerStore:
         target_ref: tuple[str, str, str] | None = None,
     ) -> list[dict[str, Any]]:
         tbl = self._table("enforcement_findings")
-        rows = self._exec(f"SELECT * FROM {tbl} ORDER BY created_at DESC", fetch="all")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if target_ref:
+            clauses.append("target_kind = ? AND target_namespace = ? AND target_name = ?")
+            params.extend(target_ref)
+        if allowed_namespaces is not None and "*" not in allowed_namespaces:
+            if not allowed_namespaces:
+                return []
+            placeholders = ", ".join(["?"] * len(allowed_namespaces))
+            clauses.append(f"namespace IN ({placeholders})")
+            params.extend(allowed_namespaces)
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._exec(
+            f"SELECT * FROM {tbl}{where_sql} ORDER BY created_at DESC",
+            tuple(params),
+            fetch="all",
+        )
         out: list[dict[str, Any]] = []
         for r in rows:
             item = dict(r)
@@ -713,16 +769,6 @@ class LedgerStore:
             for col in ("remediated_at", "created_at"):
                 if isinstance(item.get(col), datetime):
                     item[col] = normalize_utc_iso(item[col])
-            if status and item["status"] != status:
-                continue
-            if target_ref and (
-                item["target_kind"],
-                item["target_namespace"],
-                item["target_name"],
-            ) != target_ref:
-                continue
-            if allowed_namespaces and "*" not in allowed_namespaces and item["namespace"] not in allowed_namespaces:
-                continue
             out.append(item)
         return out
 
@@ -771,13 +817,15 @@ class LedgerStore:
 
     def list_approvals(self, job_id: str | None = None) -> list[dict[str, Any]]:
         tbl = self._table("remediation_approvals")
-        rows = self._exec(f"SELECT * FROM {tbl} ORDER BY decided_at DESC", fetch="all")
-        return [
-            hydrated
-            for r in rows
-            if (hydrated := self._hydrate_approval(r)) is not None
-            and (not job_id or hydrated["job_id"] == job_id)
-        ]
+        if job_id:
+            rows = self._exec(
+                f"SELECT * FROM {tbl} WHERE job_id = ? ORDER BY decided_at DESC",
+                (job_id,),
+                fetch="all",
+            )
+        else:
+            rows = self._exec(f"SELECT * FROM {tbl} ORDER BY decided_at DESC", fetch="all")
+        return [hydrated for r in rows if (hydrated := self._hydrate_approval(r)) is not None]
 
     # -------------------------------------------------------------------------
     # Transactional Notification Outbox (`SELECT ... FOR UPDATE SKIP LOCKED`)
@@ -833,30 +881,65 @@ class LedgerStore:
         assert res is not None
         return res
 
-    def claim_pending_outbox_batch(self, limit: int = 25, now_utc: datetime | None = None) -> list[dict[str, Any]]:
-        """Claim due `pending` outbox items using `FOR UPDATE SKIP LOCKED` on PostgreSQL."""
-        now_str = normalize_utc_iso(now_utc or _utc_now_iso())
+    def claim_pending_outbox_batch(
+        self,
+        limit: int = 25,
+        now_utc: datetime | None = None,
+        lease_seconds: int = 60,
+        claimed_by: str = "p15-job-manager",
+    ) -> list[dict[str, Any]]:
+        """Atomically claim due `pending` (or lease-expired `in_flight`) outbox rows into `in_flight`."""
+        now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        now_str = normalize_utc_iso(now_dt)
+        lease_exp_str = normalize_utc_iso(now_dt + timedelta(seconds=max(5, int(lease_seconds))))
         tbl = self._table("notification_outbox")
+
         if self.backend == "postgres":
             from psycopg2.extras import RealDictCursor  # type: ignore
 
             with self._borrow_pg_conn() as conn:
                 with conn.cursor(cursor_factory=RealDictCursor) as cur:
                     cur.execute(
-                        f"SELECT * FROM {tbl} WHERE status = 'pending' AND next_retry_at <= %s "
-                        "ORDER BY created_at ASC LIMIT %s FOR UPDATE SKIP LOCKED",
-                        (now_str, int(limit)),
+                        f"WITH due AS ("
+                        f"  SELECT outbox_id FROM {tbl} "
+                        f"  WHERE (status = 'pending' AND next_retry_at <= %s) "
+                        f"     OR (status = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= %s) "
+                        f"  ORDER BY created_at ASC LIMIT %s FOR UPDATE SKIP LOCKED"
+                        f") "
+                        f"UPDATE {tbl} AS o "
+                        f"SET status = 'in_flight', claimed_at = %s, lease_expires_at = %s, claimed_by = %s "
+                        f"FROM due WHERE o.outbox_id = due.outbox_id "
+                        f"RETURNING o.*",
+                        (now_str, now_str, int(limit), now_str, lease_exp_str, claimed_by),
                     )
                     rows = [self._hydrate_outbox(dict(r)) for r in cur.fetchall()]
                 conn.commit()
                 return [r for r in rows if r is not None]
 
-        rows = self._exec(
-            f"SELECT * FROM {tbl} WHERE status = 'pending' AND next_retry_at <= ? "
-            "ORDER BY created_at ASC LIMIT ?",
-            (now_str, int(limit)),
-            fetch="all",
-        )
+        assert self._sqlite_conn is not None
+        with self._lock:
+            cur = self._sqlite_conn.execute(
+                f"SELECT outbox_id FROM {tbl} "
+                "WHERE (status = 'pending' AND next_retry_at <= ?) "
+                "   OR (status = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?) "
+                "ORDER BY created_at ASC LIMIT ?",
+                (now_str, now_str, int(limit)),
+            )
+            ids = [str(r["outbox_id"]) for r in cur.fetchall()]
+            if not ids:
+                return []
+            placeholders = ", ".join(["?"] * len(ids))
+            self._sqlite_conn.execute(
+                f"UPDATE {tbl} SET status = 'in_flight', claimed_at = ?, lease_expires_at = ?, claimed_by = ? "
+                f"WHERE outbox_id IN ({placeholders})",
+                (now_str, lease_exp_str, claimed_by, *ids),
+            )
+            self._sqlite_conn.commit()
+            rows_cur = self._sqlite_conn.execute(
+                f"SELECT * FROM {tbl} WHERE outbox_id IN ({placeholders}) ORDER BY created_at ASC",
+                tuple(ids),
+            )
+            rows = [dict(r) for r in rows_cur.fetchall()]
         return [h for r in rows if (h := self._hydrate_outbox(r)) is not None]
 
     def update_outbox_item(
@@ -872,6 +955,7 @@ class LedgerStore:
         tbl = self._table("notification_outbox")
         self._exec(
             f"UPDATE {tbl} SET status = ?, attempts = ?, next_retry_at = COALESCE(?, next_retry_at), "
+            "claimed_at = NULL, lease_expires_at = NULL, claimed_by = NULL, "
             "last_status_code = ?, last_error = ?, delivered_at = COALESCE(?, delivered_at) "
             "WHERE outbox_id = ?",
             (
@@ -890,7 +974,7 @@ class LedgerStore:
             return None
         out = dict(row)
         out["payload_json"] = _json_loads_safe(out.get("payload_json"), {})
-        for col in ("next_retry_at", "created_at", "delivered_at"):
+        for col in ("next_retry_at", "claimed_at", "lease_expires_at", "created_at", "delivered_at"):
             if isinstance(out.get(col), datetime):
                 out[col] = normalize_utc_iso(out[col])
         return out
@@ -908,20 +992,25 @@ class LedgerStore:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         tbl = self._table("notification_outbox")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if allowed_namespaces is not None and "*" not in allowed_namespaces:
+            if not allowed_namespaces:
+                return []
+            placeholders = ", ".join(["?"] * len(allowed_namespaces))
+            clauses.append(f"namespace IN ({placeholders})")
+            params.extend(allowed_namespaces)
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
         rows = self._exec(
-            f"SELECT * FROM {tbl} ORDER BY created_at DESC LIMIT ?", (int(limit),), fetch="all"
+            f"SELECT * FROM {tbl}{where_sql} ORDER BY created_at DESC LIMIT ?",
+            tuple(params),
+            fetch="all",
         )
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            item = self._hydrate_outbox(r)
-            if not item:
-                continue
-            if status and item["status"] != status:
-                continue
-            if allowed_namespaces and "*" not in allowed_namespaces and item["namespace"] not in allowed_namespaces:
-                continue
-            out.append(item)
-        return out
+        return [item for r in rows if (item := self._hydrate_outbox(r)) is not None]
 
     # -------------------------------------------------------------------------
     # Persisted Notification Sinks (HA-shared across replicas; never store raw secrets)
@@ -954,10 +1043,11 @@ class LedgerStore:
         now = _utc_now_iso()
         tbl = self._table("notification_sinks")
         # Persist only non-secret configuration and *_env references (never raw credentials)
+        secret_keys = ("hmac_secret", "smtp_password", "auth_token", "bearer_token", "password")
         persistable = {
             k: v
             for k, v in sink_cfg.items()
-            if k not in ("name", "namespace", "type", "url", "enabled", "hmac_secret", "smtp_password")
+            if k not in ("name", "namespace", "type", "url", "enabled", *secret_keys)
         }
         enabled_val: Any = (
             bool(sink_cfg.get("enabled", True))
@@ -1016,8 +1106,9 @@ class LedgerStore:
             if allowed_namespaces and "*" not in allowed_namespaces and ns != "*" and ns not in allowed_namespaces:
                 continue
             pub = dict(s)
-            pub.pop("hmac_secret", None)
-            pub.pop("smtp_password", None)
+            for secret_key in ("hmac_secret", "smtp_password", "auth_token", "bearer_token", "password"):
+                pub.pop(secret_key, None)
             pub["has_hmac_secret"] = bool(s.get("hmac_secret") or s.get("hmac_secret_env"))
+            pub["has_smtp_password"] = bool(s.get("smtp_password") or s.get("smtp_password_env"))
             out.append(pub)
         return sorted(out, key=lambda item: item["name"])

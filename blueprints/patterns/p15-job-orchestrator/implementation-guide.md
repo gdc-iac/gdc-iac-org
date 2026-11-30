@@ -35,7 +35,7 @@ Disconnected sovereign organisations operating on **Google Distributed Cloud Air
 ### **1.1 GDC-ag Endpoint, Port & Persona Matrix**
 
 > [!NOTE]
-> Identity roles (`pa-job-admin`, `ao-job-operator-<project>`, and `job-viewer-<project>`) are provisioned in your organisation's production **Keycloak (`p12-keycloak`)** realm (`ALLOW_SIMULATED_OIDC: "false"` in [`p15-job-orchestrator/chart/values.yaml`](../../p15-job-orchestrator/chart/values.yaml)). See [`docs/operations/keycloak_integration_guide.md`](../operations/keycloak_integration_guide.md) for production realm configuration.
+> Identity roles (`pa-job-admin`, `ao-job-operator-<project>`, and `job-viewer-<project>`) are provisioned in your organisation's production **Keycloak (`p12-keycloak`)** realm (`ALLOW_SIMULATED_OIDC: "false"` in [`p15-job-orchestrator/chart/values.yaml`](./chart/values.yaml)). See [`docs/operations/keycloak_integration_guide.md`](../../docs/operations/keycloak_integration_guide.md) for production realm configuration.
 
 | GDC-ag Endpoint / Plane | Port | Target Service / API | Persona & Cookie Scope | Purpose |
 | :--- | :---: | :--- | :--- | :--- |
@@ -124,12 +124,12 @@ kubectl --kubeconfig="${MANAGEMENT_KUBECONFIG}" apply -f p15-job-orchestrator/ma
 ### **5.1 Build, Scan & Export Air-Gap Bundle (Connected Build Host)**
 
 ```bash
-# 1. Execute offline unit tests, schema/Rego validation, and Trivy supply-chain scans
-./p15-job-orchestrator/test/verify.sh
-./p15-job-orchestrator/test/validate.sh
+# 1. Execute Helm chart lint, unit tests, and Trivy supply-chain scans
+helm lint ./p15-job-orchestrator/chart
+helm unittest ./p15-job-orchestrator/chart
 trivy fs --scanners vuln,secret,misconfig --severity HIGH,CRITICAL ./p15-job-orchestrator
 
-# 2. Build linux/amd64 images and export offline air-gap tarball
+# 2. Build linux/amd64 images and export offline air-gap tarball + SHA-256 checksums
 ./p15-job-orchestrator/scripts/package-for-gdc.sh
 ```
 
@@ -197,9 +197,9 @@ helm upgrade --install p15-job-orchestrator ./p15-job-orchestrator/chart \
 
 ## **7. Air-Gapped Notification Summary & Post-Deployment Verification**
 
-Pattern 15 combines two air-gap-native notification channels (documented end-to-end in [`p15-job-orchestrator/docs/notification-integrations.md`](../../p15-job-orchestrator/docs/notification-integrations.md)):
+Pattern 15 combines two air-gap-native notification channels (documented end-to-end in [`p15-job-orchestrator/docs/notification-integrations.md`](./docs/notification-integrations.md)):
 - **Path 1 (External Dead-Man's-Switch):** GDC `MonitoringRule` (`absent(gdc_job_last_success_timestamp_seconds)`) + `ObservabilityPipeline` (`alertmanager.yml` with internal PKI CA) fires even if `p15-job-manager` is completely down.
-- **Path 2 (Transactional Outbox & `NotificationSinkAdapter` SDK):** Dispatches `X-P15-Signature-256` HMAC-signed `JobNotificationEvent` payloads with `15m` deduplication, token-bucket burst limits, and quiet hours to PA-allowlisted `generic-webhook`, `smtp-relay`, `chat-webhook`, and `itsm-webhook` receivers (where ServiceNow is supported as one illustrative ITSM webhook example alongside Jira Service Management, BMC Remedy, or custom ticketing webhooks via declarative JSON `fieldMap`).
+- **Path 2 (Transactional Outbox & `NotificationSinkAdapter` SDK):** Dispatches `X-P15-Signature-256` HMAC-signed `JobNotificationEvent` payloads with `15m` deduplication, token-bucket burst limits, and quiet hours to PA-allowlisted `generic-webhook`, `smtp-relay`, `chat-webhook`, and `itsm-webhook` receivers (where ServiceNow is supported as one illustrative ITSM webhook example alongside Jira Service Management, BMC Remedy, or custom ticketing webhooks via declarative JSON `field_mapping`).
 
 ### **Post-Deployment Smoke Check**
 

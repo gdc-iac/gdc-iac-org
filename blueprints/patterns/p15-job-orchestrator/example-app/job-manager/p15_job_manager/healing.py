@@ -137,6 +137,7 @@ class SelfHealingAndEnforcementEngine:
         exit_code: int,
         summary: dict[str, Any] | None = None,
         artifact_uri: str | None = None,
+        log_uri: str | None = None,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         """Update run status, retry transient errors, or open circuit breaker after M failures."""
@@ -155,6 +156,7 @@ class SelfHealingAndEnforcementEngine:
                     "status": "Succeeded",
                     "exit_code": 0,
                     "artifact_uri": artifact_uri or run.get("artifact_uri"),
+                    "log_uri": log_uri or run.get("log_uri"),
                     "summary_json": summary or {},
                     "finished_at": now_iso,
                 }
@@ -201,6 +203,7 @@ class SelfHealingAndEnforcementEngine:
                     "status": "Running",
                     "attempt": attempt + 1,
                     "exit_code": exit_code,
+                    "log_uri": log_uri or run.get("log_uri"),
                     "summary_json": {"retry_reason": reason, "backoff_seconds": backoff_secs},
                 }
             )
@@ -219,6 +222,7 @@ class SelfHealingAndEnforcementEngine:
                 "status": "Failed",
                 "exit_code": exit_code,
                 "artifact_uri": artifact_uri or run.get("artifact_uri"),
+                "log_uri": log_uri or run.get("log_uri"),
                 "summary_json": {**(summary or {}), "failure_reason": reason},
                 "finished_at": now_iso,
             }

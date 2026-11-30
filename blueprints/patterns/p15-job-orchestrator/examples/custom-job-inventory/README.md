@@ -59,15 +59,16 @@ PYTHONPATH=p15-job-orchestrator/examples/custom-job-inventory:p15-job-orchestrat
 
 ## Build, Scan & Register
 
-Build from the `p15-job-orchestrator/` root so `example-app/common` is copied into the image:
+Sync `example-app/common` into the self-contained build directory (automatically performed by `scripts/build.sh` and production staging), then build directly from `examples/custom-job-inventory`:
 
 ```bash
 export REGISTRY_HOST="harbor.gdc.local/blueprint-images"
 
+cp -r p15-job-orchestrator/example-app/common p15-job-orchestrator/examples/custom-job-inventory/common
+
 docker build --platform linux/amd64 \
-  -f p15-job-orchestrator/examples/custom-job-inventory/Dockerfile \
   -t "${REGISTRY_HOST}/p15-example-inventory-job:v1.0.0" \
-  p15-job-orchestrator
+  p15-job-orchestrator/examples/custom-job-inventory
 
 trivy image --severity HIGH,CRITICAL --ignore-unfixed \
   "${REGISTRY_HOST}/p15-example-inventory-job:v1.0.0"

@@ -17,18 +17,22 @@ templates:
   - templates/gdc/resources.yaml
   - templates/gdc/failover.yaml
 tests:
-  - it: should render Profile A (argo HA) workloads by default with internal Harbor images and PSS Restricted
+  - it: should render Profile A (argo HA) workloads with ClusterWorkflowTemplate, --executor-image, imagePullSecrets, dbs-pg-cert key, and workflowtaskresults RBAC
     set:
       global:
         namespace: custom-jobs-ns
         projectId: custom-jobs-proj
         registry: harbor.corp.local/blueprints
+        imagePullSecrets:
+          - name: harbor-creds
         commonLabels:
           environment: sovereign-prod
+      database:
+        host: p15-jobs-db-primary.custom-jobs-ns.svc.cluster.local:5432
     template: templates/apps/workloads.yaml
     asserts:
       - hasDocuments:
-          count: 36
+          count: 39
       - isKind:
           of: ResourceQuota
         documentIndex: 0
@@ -36,6 +40,10 @@ tests:
           path: metadata.labels.environment
           value: sovereign-prod
         documentIndex: 0
+      - equal:
+          path: imagePullSecrets[0].name
+          value: harbor-creds
+        documentIndex: 3
       - isKind:
           of: Deployment
         documentIndex: 11
@@ -47,26 +55,84 @@ tests:
           path: spec.template.spec.securityContext.runAsNonRoot
           value: true
         documentIndex: 11
+      - equal:
+          path: spec.template.spec.imagePullSecrets[0].name
+          value: harbor-creds
+        documentIndex: 11
+      - equal:
+          path: spec.template.spec.volumes[3].secret.items[0].key
+          value: dbs-pg-cert-p15-jobs-db
+        documentIndex: 11
+      - isKind:
+          of: Service
+        documentIndex: 15
+      - equal:
+          path: spec.ports[0].targetPort
+          value: 9091
+        documentIndex: 15
+      - isKind:
+          of: NetworkPolicy
+        documentIndex: 20
+      - equal:
+          path: spec.ingress[1].ports[0].port
+          value: 8081
+        documentIndex: 20
+      - isNotEmpty:
+          path: spec.ingress[1].from
+        documentIndex: 20
+      - isKind:
+          of: Role
+        documentIndex: 28
+      - equal:
+          path: metadata.name
+          value: p15-pa-watcher-ns-role
+        documentIndex: 28
+      - equal:
+          path: rules[0].resources[0]
+          value: workflowtaskresults
+        documentIndex: 28
       - isKind:
           of: ConfigMap
-        documentIndex: 30
+        documentIndex: 32
+      - isNull:
+          path: data.executorImage
+        documentIndex: 32
       - matchRegex:
           path: data.workflowDefaults
           pattern: "OnWorkflowSuccess"
-        documentIndex: 30
+        documentIndex: 32
+      - matchRegex:
+          path: data.artifactRepository
+          pattern: "caSecret:"
+        documentIndex: 32
+      - matchRegex:
+          path: data.persistence
+          pattern: "host: p15-jobs-db-primary\\.custom-jobs-ns\\.svc\\.cluster\\.local\\n"
+        documentIndex: 32
       - isKind:
           of: Deployment
-        documentIndex: 31
+        documentIndex: 33
       - equal:
           path: spec.replicas
           value: 2
-        documentIndex: 31
+        documentIndex: 33
       - matchRegex:
           path: spec.template.spec.containers[0].image
           pattern: "^harbor\\.corp\\.local/blueprints/workflow-controller:v3\\.6\\.2$"
-        documentIndex: 31
+        documentIndex: 33
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--executor-image=harbor.corp.local/blueprints/argoexec:v3.6.2"
+        documentIndex: 33
+      - isKind:
+          of: ClusterWorkflowTemplate
+        documentIndex: 38
+      - equal:
+          path: metadata.name
+          value: gdc-standard-job-runner-v1
+        documentIndex: 38
 
-  - it: should render Profile B (k8s-native) with zero ClusterRoles and native K8s CronJobs
+  - it: should render Profile B (k8s-native) with PriorityClasses, zero ClusterRoles, and native K8s CronJobs
     set:
       engine:
         mode: k8s-native
@@ -76,33 +142,54 @@ tests:
     template: templates/apps/workloads.yaml
     asserts:
       - hasDocuments:
-          count: 24
+          count: 27
+      - isKind:
+          of: PriorityClass
+        documentIndex: 21
+      - isKind:
+          of: PriorityClass
+        documentIndex: 22
+      - isKind:
+          of: PriorityClass
+        documentIndex: 23
       - isKind:
           of: CronJob
-        documentIndex: 21
+        documentIndex: 24
       - equal:
           path: spec.jobTemplate.spec.ttlSecondsAfterFinished
           value: 86400
-        documentIndex: 21
+        documentIndex: 24
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.priorityClassName
+          value: p15-batch-low
+        documentIndex: 24
 
-  - it: should switch Argo artifactRepository to GCS, strip gs:// prefix, annotate Workload Identity SAs, and allow egress port 8085 on GKE Stepping-Stone
+  - it: should support declarative notifications.sinks, allowedHosts array/CSV, and conditional Kafka egress
     set:
-      storage:
-        s3Endpoint: ""
-        bucketName: gs://p15-jobs-ledger-my-proj
-        gcpServiceAccount: p15-jobs-sa@my-proj.iam.gserviceaccount.com
-      database:
-        host: postgres-svc.test-project.svc.cluster.local
+      events:
+        kafka:
+          enabled: true
+      notifications:
+        allowedHosts:
+          - webhooks.gdc.local
+          - smtp.gdc.local
+        sinks:
+          - name: secops-webhook
+            type: generic-webhook
+            url: https://webhooks.gdc.local/events
     template: templates/apps/workloads.yaml
     asserts:
+      - isKind:
+          of: ConfigMap
+        documentIndex: 9
       - equal:
-          path: metadata.annotations["iam.gke.io/gcp-service-account"]
-          value: p15-jobs-sa@my-proj.iam.gserviceaccount.com
-        documentIndex: 3
-      - equal:
-          path: metadata.annotations["iam.gke.io/gcp-service-account"]
-          value: p15-jobs-sa@my-proj.iam.gserviceaccount.com
-        documentIndex: 4
+          path: data.ALLOWED_NOTIFICATION_HOSTS
+          value: "webhooks.gdc.local,smtp.gdc.local"
+        documentIndex: 9
+      - matchRegex:
+          path: data.BOOTSTRAP_NOTIFICATION_SINKS_JSON
+          pattern: "secops-webhook"
+        documentIndex: 9
       - isKind:
           of: NetworkPolicy
         documentIndex: 20
@@ -110,19 +197,24 @@ tests:
           path: spec.egress[0].ports
           content:
             protocol: TCP
-            port: 8085
+            port: 9092
         documentIndex: 20
+
+  - it: should not panic when optional nested maps are explicitly set to null
+    set:
+      gdc:
+        db: null
+      gateway:
+        internalLoadBalancer: null
+      engine:
+        argo: null
+    template: templates/apps/workloads.yaml
+    asserts:
+      - hasDocuments:
+          count: 39
       - isKind:
-          of: ConfigMap
-        documentIndex: 30
-      - matchRegex:
-          path: data.artifactRepository
-          pattern: "bucket: p15-jobs-ledger-my-proj"
-        documentIndex: 30
-      - matchRegex:
-          path: data.persistence
-          pattern: "host: postgres-svc\\.test-project\\.svc\\.cluster\\.local"
-        documentIndex: 30
+          of: Deployment
+        documentIndex: 33
 
   - it: should not render User Cluster workloads when apps.enabled is false
     set:
@@ -133,51 +225,87 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: should not render Stage 2 GDC Zonal resources by default (gdc.enabled is false)
+  - it: should not render Stage 2 GDC resources by default (gdc.enabled is false)
     template: templates/gdc/resources.yaml
     asserts:
       - hasDocuments:
           count: 0
 
-  - it: should render Stage 2 DBCluster HA with auto-failover and PNP when gdc.enabled is true
+  - it: should split Global API (*.global.gdc.goog) resources cleanly when gdc.zonal.enabled is false
     set:
       gdc:
         enabled: true
+        global:
+          enabled: true
+        zonal:
+          enabled: false
       global:
         namespace: pa-jobs-ns
         projectId: pa-jobs-proj
     template: templates/gdc/resources.yaml
     asserts:
       - hasDocuments:
-          count: 7
-      - isKind:
-          of: DBCluster
-        documentIndex: 1
-      - equal:
-          path: spec.availability.enableHighAvailability
-          value: true
-        documentIndex: 1
-      - equal:
-          path: spec.availability.enableAutoFailover
-          value: true
-        documentIndex: 1
+          count: 4
       - isKind:
           of: ProjectServiceAccount
-        documentIndex: 2
+        documentIndex: 0
       - isAPIVersion:
           of: resourcemanager.global.gdc.goog/v1
-        documentIndex: 2
+        documentIndex: 0
       - isKind:
           of: ProjectNetworkPolicy
-        documentIndex: 4
-      - equal:
-          path: spec.subject.subjectType
-          value: UserWorkload
-        documentIndex: 4
+        documentIndex: 2
       - equal:
           path: spec.egress[0].to[0].projectSelector.projects.matchNames[0]
           value: pa-jobs-proj
-        documentIndex: 4
+        documentIndex: 2
+
+  - it: should render Zonal DBCluster (isDeleted=false), BackupPlan, Bucket, and Alertmanager ConfigMap cleanly when gdc.global.enabled is false
+    set:
+      gdc:
+        enabled: true
+        global:
+          enabled: false
+        zonal:
+          enabled: true
+        db:
+          createSecret: false
+      global:
+        namespace: pa-jobs-ns
+        projectId: pa-jobs-proj
+    template: templates/gdc/resources.yaml
+    asserts:
+      - hasDocuments:
+          count: 4
+      - isKind:
+          of: DBCluster
+        documentIndex: 0
+      - equal:
+          path: spec.isDeleted
+          value: false
+        documentIndex: 0
+      - equal:
+          path: spec.availability.enableHighAvailability
+          value: true
+        documentIndex: 0
+      - equal:
+          path: spec.availability.enableAutoFailover
+          value: true
+        documentIndex: 0
+      - isKind:
+          of: BackupPlan
+        documentIndex: 1
+      - equal:
+          path: spec.dbclusterRef
+          value: p15-jobs-db
+        documentIndex: 1
+      - isKind:
+          of: Bucket
+        documentIndex: 2
+      - equal:
+          path: spec.bucketPolicy.lockingPolicy.defaultObjectRetentionDays
+          value: 400
+        documentIndex: 2
 
   - it: should render DBCluster manual Failover CR only when gdc.enabled and gdc.failover.enabled are true
     set:

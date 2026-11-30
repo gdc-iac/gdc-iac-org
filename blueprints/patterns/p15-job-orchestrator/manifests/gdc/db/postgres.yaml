@@ -36,8 +36,9 @@ metadata:
   namespace: test-project # kpt-set: ${namespace}
   labels:
     app.kubernetes.io/part-of: p15-job-orchestrator
-    project: my-gdc-project
+    project: test-project
 spec:
+  isDeleted: false
   availability:
     enableHighAvailability: true
     enableAutoFailover: true

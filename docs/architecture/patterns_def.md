@@ -1478,30 +1478,39 @@ Use Case: Providing a unified, air-gapped job scheduling, execution, self-healin
 **Design & Resilience Strategy:**
 1. **Dual-Profile Execution Engine (Argo Workflows HA + K8s-Native Fallback):** Compiles job definitions into either Argo `ClusterWorkflowTemplate`/`CronWorkflow` manifests (Profile A, default for multi-step DAGs and dependency fan-out) or standard Kubernetes `batch/v1` `CronJob`/`Job` manifests (Profile B, minimal footprint) with strict `podFailurePolicy` (`restartPolicy: Never`) so non-retryable configuration errors (`exitCode: 2`) abort immediately.
 2. **Two-Layer Self-Healing & Four-Eyes HITL Governance:** Layer 1 automatically retries transient failures with bounded exponential backoff, reaps zombie pods, and trips a circuit breaker on repeated failure loops; Layer 2 requires Four-Eyes Human-in-the-Loop (`HITL`) approval with TOCTOU conflict protection (`HTTP 409`), GitOps tug-of-war detection (`argocd.argoproj.io/tracking-id`, `kustomize.toolkit.fluxcd.io/name`, `helm.toolkit.fluxcd.io/name`), and pre-action snapshot rollback.
-3. **Dual-Port Sovereign Isolation & OIDC RBAC:** Isolates the AO Job Portal (`https://jobs.gdc.local`, Port `8080`, `job_ao_user`) from the PA Admin Console (`https://admin.jobs.gdc.local`, Port `8081`, `job_pa_admin`) with Keycloak RS256 OIDC JWT verification, distinct session cookies, and explicit Port `8080` `/admin/*` `HTTP 403` enforcement.
-4. **PostgreSQL Ledger, S3 Audit Archival & Outbox Notifications:** Persists job definitions, execution runs, HITL approvals, notification sinks (`*_env` secret references only), and a deduplicated transactional notification outbox (`HMAC-SHA256` webhooks, ITSM, chat, SMTP, and custom adapters) in GDC Managed PostgreSQL (`DBCluster` on GDC-ag `v1.16.2+` with opt-in `enableHighAvailability: true` and automatic failover `enableAutoFailover: true` triggering after `3×30s` detection with `~2+ min` typical total RTO; [Configure high availability](https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/gdcag/application/ao-user/db-configure-ha#about-high-availability)), while archiving redacted stdout/stderr logs and JSON result summaries (`s3://.../jobs/{ns}/{job}/{YYYY}/{MM}/{run}/`) to GDC Object Storage (`Bucket`) with WAL survival across unplanned failovers and planned maintenance windows.
+3. **Dual-Port Sovereign Isolation & OIDC RBAC:** Isolates the AO Job Portal (`https://jobs.gdc.local`, Port `8080`, `ao-job-operator-<ns>` / `job-viewer-<ns>`) from the PA Admin Console (`https://admin.jobs.gdc.local`, Port `8081`, `pa-job-admin`) with Keycloak RS256 OIDC JWT verification (including `aud`/`azp` and PKCE `S256` `state`/`nonce` validation), distinct session cookies, and explicit Port `8080` `/admin/*` `HTTP 403` enforcement.
+4. **PostgreSQL Ledger, S3 Audit Archival & Outbox Notifications:** Persists job definitions, execution runs (with immutable `log_uri`), HITL approvals, notification sinks (`*_env` secret references only), and a deduplicated transactional notification outbox (`FOR UPDATE SKIP LOCKED` with durable `in_flight` leases, `HMAC-SHA256` webhooks, ITSM, chat, SMTP, and custom adapters) in GDC Managed PostgreSQL (`DBCluster` on GDC-ag `v1.16.2+` with opt-in `enableHighAvailability: true` and automatic failover `enableAutoFailover: true` triggering after `3×30s` detection with `~2+ min` typical total RTO; [Configure high availability](https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/gdcag/application/ao-user/db-configure-ha#about-high-availability)), while archiving redacted stdout/stderr logs and JSON result summaries (`s3://.../jobs/{ns}/{job}/{YYYY}/{MM}/{run}/`) to GDC Object Storage (`Bucket`) with WAL survival across unplanned failovers and planned maintenance windows.
 5. **Hardened Non-Root Workloads & Custom Worker Contract:** Runs all images as non-root `65532:65532` with `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `RuntimeDefault` seccomp, explicit `ProjectNetworkPolicy` egress boundaries (zero `0.0.0.0/0`), and a documented custom worker SDK example (`examples/custom-job-inventory/`).
 
 ### **Required IAM & RBAC Permissions**
-* **GDC IAM Role:** `project-iam-admin` / `project-database-admin` / `project-bucket-admin` (Stage 2 Org Admin CRDs) and `cluster-developer` / `namespace-admin` (Stage 5 User Cluster workloads)
-* **Kubernetes RBAC:** ServiceAccount `p15-job-manager-sa` with least-privilege `Role` for `cronjobs`, `jobs`, `pods`, `pods/log`, `leases`, `cronworkflows`, and `workflows`, plus read-only `ClusterRole` for `clusterworkflowtemplates`.
+* **GDC IAM Role:** `project-iam-admin` / `project-db-admin` / `project-bucket-admin` (Stage 2 Org Admin CRDs) and `cluster-developer` / `namespace-admin` (Stage 5 User Cluster workloads)
+* **Kubernetes RBAC:** ServiceAccount `p15-job-manager-sa` with least-privilege `Role` for `cronjobs`, `jobs`, `pods`, `pods/log`, `leases`, `cronworkflows`, and `workflows`, plus read-only `ClusterRole` for `clusterworkflowtemplates` and namespace-scoped `workflowtaskresults` RBAC for `p15-pa-watcher-sa`.
 
 ### **Deployment Command Sequence (Production / Default)**
 
 ```bash
-# 1. Stage 2 (Org Admin Cluster): Provision GDC Managed PostgreSQL, Object Storage Bucket, IAM, Network & Observability CRDs
-kubectl apply -f p15-job-orchestrator/manifests/gdc/db/
-kubectl apply -f p15-job-orchestrator/manifests/gdc/storage/
-kubectl apply -f p15-job-orchestrator/manifests/gdc/iam/
-kubectl apply -f p15-job-orchestrator/manifests/gdc/network/
-kubectl apply -f p15-job-orchestrator/manifests/gdc/monitoring/
+# 1A. Stage 2 (Global API — GLOBAL_KUBECONFIG): Apply intra-project egress FIRST and wait for Ready BEFORE disabling DEP or applying cross-project rules
+kubectl --kubeconfig="${GLOBAL_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/manifests/gdc/network/pnp-intra-project-egress.yaml
+kubectl --kubeconfig="${GLOBAL_KUBECONFIG}" wait --for=condition=Ready \
+  projectnetworkpolicy/allow-p15-intra-project-egress -n <target-gdc-project-id> --timeout=120s
+# (Disable project DEP here if required, then apply cross-project PNP and IAM)
+kubectl --kubeconfig="${GLOBAL_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/manifests/gdc/network/pnp-cross-project.yaml
+kubectl --kubeconfig="${GLOBAL_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/manifests/gdc/iam/permissions.yaml
+
+# 1B. Stage 2 (Zonal Management API — MANAGEMENT_KUBECONFIG): Provision PostgreSQL HA DBCluster (apply postgres.yaml explicitly — NEVER apply Day-2 failover.yaml on Day 0), Bucket & Observability CRDs
+kubectl --kubeconfig="${MANAGEMENT_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/manifests/gdc/db/postgres.yaml
+kubectl --kubeconfig="${MANAGEMENT_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/manifests/gdc/storage/bucket.yaml
+kubectl --kubeconfig="${MANAGEMENT_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/manifests/gdc/monitoring/
 
 # 2. Stage 5 (User Cluster — Helm Wrapper Chart, Default Profile A: Argo Workflows HA)
 helm upgrade --install p15-job-orchestrator ./blueprints/patterns/p15-job-orchestrator/chart \
+  --kubeconfig="${USER_CLUSTER_KUBECONFIG}" \
   --namespace <target-namespace> \
   --set global.projectId=<target-gdc-project-id> \
   --set global.namespace=<target-namespace> \
   --set global.registry=harbor.gdc.local/blueprint-images \
+  --set gdc.enabled=false \
+  --set apps.enabled=true \
   --set auth.oidcIssuer=https://keycloak.gdc.local/realms/gdc-jobs-realm \
   --set gateway.portalDomain=jobs.gdc.local \
   --set gateway.adminDomain=admin.jobs.gdc.local

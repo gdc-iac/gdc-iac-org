@@ -174,6 +174,100 @@ class DualProfileEngineCompiler:
         }
 
         if mode == "argo":
+            workflow_spec: dict[str, Any] = {
+                "serviceAccountName": sa_name,
+                "parallelism": min(int(job.get("parallelism", 5)), 10),
+                "activeDeadlineSeconds": int(job.get("active_deadline_secs", 900)),
+                "ttlStrategy": {
+                    "secondsAfterSuccess": 86400,
+                    "secondsAfterFailure": 259200,
+                    "secondsAfterCompletion": 259200,
+                },
+                "podGC": {"strategy": "OnWorkflowSuccess"},
+                "archiveLogs": True,
+                "securityContext": _restricted_pod_security_context(),
+                "volumes": _argo_worker_volumes(),
+                "arguments": {
+                    "parameters": [
+                        {"name": "worker_image", "value": job["worker_image"]},
+                        {"name": "mode", "value": job["worker_mode"]},
+                        {"name": "job_id", "value": job["job_id"]},
+                        {"name": "sink_uri", "value": sink_uri},
+                        {"name": "enforcement_mode", "value": job.get("enforcement_mode", "audit")},
+                    ]
+                },
+                "onExit": "notify-job-manager",
+                "entrypoint": "standard-runner",
+                "templates": [
+                    {
+                        "name": "standard-runner",
+                        "steps": [
+                            [
+                                {
+                                    "name": "execute-worker",
+                                    "templateRef": {
+                                        "name": job.get("template_name", "gdc-standard-job-runner-v1"),
+                                        "template": "run-worker",
+                                        "clusterScope": True,
+                                    },
+                                    "arguments": {
+                                        "parameters": [
+                                            {"name": "worker_image", "value": job["worker_image"]},
+                                            {"name": "mode", "value": job["worker_mode"]},
+                                            {"name": "job_id", "value": job["job_id"]},
+                                            {"name": "sink_uri", "value": sink_uri},
+                                            {
+                                                "name": "enforcement_mode",
+                                                "value": job.get("enforcement_mode", "audit"),
+                                            },
+                                        ]
+                                    },
+                                }
+                            ],
+                            [
+                                {
+                                    "name": "drain-wal-to-postgres",
+                                    "continueOn": {"failed": True},
+                                    "templateRef": {
+                                        "name": job.get("template_name", "gdc-standard-job-runner-v1"),
+                                        "template": "drain-wal",
+                                        "clusterScope": True,
+                                    },
+                                }
+                            ],
+                        ],
+                    },
+                    {
+                        "name": "notify-job-manager",
+                        "http": {
+                            "url": f"http://p15-job-portal.{self.config.namespace}.svc.cluster.local:8080/api/v1/webhooks/argo-onexit",
+                            "method": "POST",
+                            "headers": [
+                                {"name": "Content-Type", "value": "application/json"},
+                                {
+                                    "name": "X-P15-Webhook-Secret",
+                                    "valueFrom": {
+                                        "secretKeyRef": {
+                                            "name": "p15-session-and-webhook-secrets",
+                                            "key": "WEBHOOK_HMAC_SECRET",
+                                        }
+                                    },
+                                },
+                            ],
+                            "body": json.dumps(
+                                {
+                                    "run_id": "{{workflow.name}}",
+                                    "job_id": job["job_id"],
+                                    "namespace": "{{workflow.namespace}}",
+                                    "phase": "{{workflow.status}}",
+                                }
+                            ),
+                        },
+                    },
+                ],
+            }
+            if self.config.enable_priority_classes:
+                workflow_spec["priorityClassName"] = priority_class
             return {
                 "apiVersion": "argoproj.io/v1alpha1",
                 "kind": "CronWorkflow",
@@ -191,79 +285,7 @@ class DualProfileEngineCompiler:
                     "startingDeadlineSeconds": int(job.get("starting_deadline_secs", 300)),
                     "successfulJobsHistoryLimit": 3,
                     "failedJobsHistoryLimit": 3,
-                    "workflowSpec": {
-                        "serviceAccountName": sa_name,
-                        "priorityClassName": priority_class,
-                        "parallelism": min(int(job.get("parallelism", 5)), 10),
-                        "activeDeadlineSeconds": int(job.get("active_deadline_secs", 900)),
-                        "ttlStrategy": {
-                            "secondsAfterSuccess": 86400,
-                            "secondsAfterFailure": 259200,
-                            "secondsAfterCompletion": 259200,
-                        },
-                        "podGC": {"strategy": "OnWorkflowSuccess"},
-                        "archiveLogs": True,
-                        "securityContext": _restricted_pod_security_context(),
-                        "volumes": _argo_worker_volumes(),
-                        "arguments": {
-                            "parameters": [
-                                {"name": "worker_image", "value": job["worker_image"]},
-                                {"name": "mode", "value": job["worker_mode"]},
-                                {"name": "job_id", "value": job["job_id"]},
-                                {"name": "sink_uri", "value": sink_uri},
-                                {"name": "enforcement_mode", "value": job.get("enforcement_mode", "audit")},
-                            ]
-                        },
-                        "onExit": "notify-job-manager",
-                        "entrypoint": "standard-runner",
-                        "templates": [
-                            {
-                                "name": "standard-runner",
-                                "steps": [
-                                    [
-                                        {
-                                            "name": "execute-worker",
-                                            "templateRef": {
-                                                "name": job.get("template_name", "gdc-standard-job-runner-v1"),
-                                                "template": "run-worker",
-                                                "clusterScope": True,
-                                            },
-                                            "arguments": {
-                                                "parameters": [
-                                                    {"name": "worker_image", "value": job["worker_image"]},
-                                                    {"name": "mode", "value": job["worker_mode"]},
-                                                    {"name": "job_id", "value": job["job_id"]},
-                                                    {"name": "sink_uri", "value": sink_uri},
-                                                    {
-                                                        "name": "enforcement_mode",
-                                                        "value": job.get("enforcement_mode", "audit"),
-                                                    },
-                                                ]
-                                            },
-                                        }
-                                    ],
-                                    [
-                                        {
-                                            "name": "drain-wal-to-postgres",
-                                            "continueOn": {"failed": True},
-                                            "templateRef": {
-                                                "name": job.get("template_name", "gdc-standard-job-runner-v1"),
-                                                "template": "drain-wal",
-                                                "clusterScope": True,
-                                            },
-                                        }
-                                    ],
-                                ],
-                            },
-                            {
-                                "name": "notify-job-manager",
-                                "http": {
-                                    "url": f"http://p15-job-portal.{self.config.namespace}.svc.cluster.local:8080/api/v1/webhooks/argo-onexit",
-                                    "method": "POST",
-                                },
-                            },
-                        ],
-                    },
+                    "workflowSpec": workflow_spec,
                 },
             }
 
@@ -276,6 +298,55 @@ class DualProfileEngineCompiler:
             shard_key="all",
             sink_uri=sink_uri,
         )
+        pod_spec: dict[str, Any] = {
+            "serviceAccountName": sa_name,
+            # Kubernetes requires restartPolicy: Never whenever podFailurePolicy is specified
+            # (transient exit!=2 pods still retry up to backoffLimit: 4 as fresh pods).
+            "restartPolicy": "Never",
+            "securityContext": _restricted_pod_security_context(),
+            "containers": [
+                {
+                    "name": "worker",
+                    "image": job["worker_image"],
+                    "command": cli[:3],
+                    "args": cli[3:],
+                    "securityContext": _restricted_container_security_context(),
+                    "env": [
+                        {
+                            "name": "POD_NAME",
+                            "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}},
+                        },
+                        {"name": "NAMESPACE", "value": job["namespace"]},
+                        {"name": "S3_ENDPOINT", "value": self.config.s3_endpoint},
+                        {"name": "BUCKET_NAME", "value": self.config.bucket_name},
+                        {"name": "AWS_CA_BUNDLE", "value": "/etc/gdc-certs/ca.crt"},
+                    ],
+                    "envFrom": [
+                        {"configMapRef": {"name": "p15-job-manager-config", "optional": True}},
+                        {"secretRef": {"name": "p15-s3-credentials", "optional": True}},
+                    ],
+                    "resources": {
+                        "requests": {"cpu": "100m", "memory": "128Mi"},
+                        "limits": {"cpu": "500m", "memory": "512Mi"},
+                    },
+                    "volumeMounts": [
+                        {"name": "tmp", "mountPath": "/tmp"},
+                        {"name": "appuser-home", "mountPath": "/home/appuser"},
+                        {"name": "gdc-ca", "mountPath": "/etc/gdc-certs", "readOnly": True},
+                    ],
+                }
+            ],
+            "volumes": [
+                {"name": "tmp", "emptyDir": {}},
+                {"name": "appuser-home", "emptyDir": {}},
+                {
+                    "name": "gdc-ca",
+                    "secret": {"secretName": "gdc-ca-bundle", "optional": True},
+                },
+            ],
+        }
+        if self.config.enable_priority_classes:
+            pod_spec["priorityClassName"] = priority_class
         return {
             "apiVersion": "batch/v1",
             "kind": "CronJob",
@@ -312,55 +383,7 @@ class DualProfileEngineCompiler:
                         },
                         "template": {
                             "metadata": {"labels": labels},
-                            "spec": {
-                                "serviceAccountName": sa_name,
-                                "priorityClassName": priority_class,
-                                # Kubernetes requires restartPolicy: Never whenever podFailurePolicy is specified
-                                # (transient exit!=2 pods still retry up to backoffLimit: 4 as fresh pods).
-                                "restartPolicy": "Never",
-                                "securityContext": _restricted_pod_security_context(),
-                                "containers": [
-                                    {
-                                        "name": "worker",
-                                        "image": job["worker_image"],
-                                        "command": cli[:3],
-                                        "args": cli[3:],
-                                        "securityContext": _restricted_container_security_context(),
-                                        "env": [
-                                            {
-                                                "name": "POD_NAME",
-                                                "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}},
-                                            },
-                                            {"name": "NAMESPACE", "value": job["namespace"]},
-                                            {"name": "S3_ENDPOINT", "value": self.config.s3_endpoint},
-                                            {"name": "BUCKET_NAME", "value": self.config.bucket_name},
-                                            {"name": "AWS_CA_BUNDLE", "value": "/etc/gdc-certs/ca.crt"},
-                                        ],
-                                        "envFrom": [
-                                            {"configMapRef": {"name": "p15-job-manager-config", "optional": True}},
-                                            {"configMapRef": {"name": "p15-job-manager-gcp-config", "optional": True}},
-                                            {"secretRef": {"name": "p15-s3-credentials", "optional": True}},
-                                        ],
-                                        "resources": {
-                                            "requests": {"cpu": "100m", "memory": "128Mi"},
-                                            "limits": {"cpu": "500m", "memory": "512Mi"},
-                                        },
-                                        "volumeMounts": [
-                                            {"name": "tmp", "mountPath": "/tmp"},
-                                            {"name": "appuser-home", "mountPath": "/home/appuser"},
-                                            {"name": "gdc-ca", "mountPath": "/etc/gdc-certs", "readOnly": True},
-                                        ],
-                                    }
-                                ],
-                                "volumes": [
-                                    {"name": "tmp", "emptyDir": {}},
-                                    {"name": "appuser-home", "emptyDir": {}},
-                                    {
-                                        "name": "gdc-ca",
-                                        "secret": {"secretName": "gdc-ca-bundle", "optional": True},
-                                    },
-                                ],
-                            },
+                            "spec": pod_spec,
                         },
                     }
                 },
@@ -390,148 +413,161 @@ class DualProfileEngineCompiler:
         }
 
         if mode == "argo":
+            run_wf_spec: dict[str, Any] = {
+                "serviceAccountName": sa_name,
+                "parallelism": min(int(job.get("parallelism", 5)), 10),
+                "activeDeadlineSeconds": int(job.get("active_deadline_secs", 900)),
+                "ttlStrategy": {
+                    "secondsAfterSuccess": 86400,
+                    "secondsAfterFailure": 259200,
+                    "secondsAfterCompletion": 259200,
+                },
+                "podGC": {"strategy": "OnWorkflowSuccess"},
+                "securityContext": _restricted_pod_security_context(),
+                "volumes": _argo_worker_volumes(),
+                "arguments": {
+                    "parameters": [
+                        {"name": "worker_image", "value": job["worker_image"]},
+                        {"name": "mode", "value": job["worker_mode"]},
+                        {"name": "job_id", "value": job["job_id"]},
+                        {"name": "sink_uri", "value": sink_uri},
+                        {"name": "enforcement_mode", "value": job.get("enforcement_mode", "audit")},
+                    ]
+                },
+                "entrypoint": "sharded-dag",
+                "templates": [
+                    {
+                        "name": "sharded-dag",
+                        "dag": {
+                            "tasks": [
+                                {
+                                    "name": "fan-out-shards",
+                                    "templateRef": {
+                                        "name": job.get("template_name", "gdc-standard-job-runner-v1"),
+                                        "template": "run-worker",
+                                        "clusterScope": True,
+                                    },
+                                    "arguments": {
+                                        "parameters": [
+                                            {"name": "worker_image", "value": job["worker_image"]},
+                                            {"name": "mode", "value": job["worker_mode"]},
+                                            {"name": "job_id", "value": job["job_id"]},
+                                            {"name": "sink_uri", "value": sink_uri},
+                                            {
+                                                "name": "enforcement_mode",
+                                                "value": job.get("enforcement_mode", "audit"),
+                                            },
+                                            {"name": "shard_key", "value": "{{item}}"},
+                                            {"name": "window_start", "value": window_start},
+                                            {"name": "window_end", "value": window_end},
+                                        ]
+                                    },
+                                    "withParam": json.dumps(shards),
+                                },
+                                {
+                                    "name": "fan-in-reconcile",
+                                    "dependencies": ["fan-out-shards"],
+                                    "continueOn": {"failed": True},
+                                    "templateRef": {
+                                        "name": job.get("template_name", "gdc-standard-job-runner-v1"),
+                                        "template": "drain-wal",
+                                        "clusterScope": True,
+                                    },
+                                },
+                            ]
+                        },
+                    }
+                ],
+            }
+            if self.config.enable_priority_classes:
+                run_wf_spec["priorityClassName"] = priority_class
             return {
                 "apiVersion": "argoproj.io/v1alpha1",
                 "kind": "Workflow",
                 "metadata": {"name": run_id, "namespace": job["namespace"], "labels": labels},
-                "spec": {
-                    "serviceAccountName": sa_name,
-                    "priorityClassName": priority_class,
-                    "parallelism": min(int(job.get("parallelism", 5)), 10),
-                    "activeDeadlineSeconds": int(job.get("active_deadline_secs", 900)),
-                    "ttlStrategy": {
-                        "secondsAfterSuccess": 86400,
-                        "secondsAfterFailure": 259200,
-                        "secondsAfterCompletion": 259200,
-                    },
-                    "podGC": {"strategy": "OnWorkflowSuccess"},
-                    "securityContext": _restricted_pod_security_context(),
-                    "volumes": _argo_worker_volumes(),
-                    "arguments": {
-                        "parameters": [
-                            {"name": "worker_image", "value": job["worker_image"]},
-                            {"name": "mode", "value": job["worker_mode"]},
-                            {"name": "job_id", "value": job["job_id"]},
-                            {"name": "sink_uri", "value": sink_uri},
-                            {"name": "enforcement_mode", "value": job.get("enforcement_mode", "audit")},
-                        ]
-                    },
-                    "entrypoint": "sharded-dag",
-                    "templates": [
-                        {
-                            "name": "sharded-dag",
-                            "dag": {
-                                "tasks": [
-                                    {
-                                        "name": "fan-out-shards",
-                                        "templateRef": {
-                                            "name": job.get("template_name", "gdc-standard-job-runner-v1"),
-                                            "template": "run-worker",
-                                            "clusterScope": True,
-                                        },
-                                        "arguments": {
-                                            "parameters": [
-                                                {"name": "worker_image", "value": job["worker_image"]},
-                                                {"name": "mode", "value": job["worker_mode"]},
-                                                {"name": "job_id", "value": job["job_id"]},
-                                                {"name": "sink_uri", "value": sink_uri},
-                                                {
-                                                    "name": "enforcement_mode",
-                                                    "value": job.get("enforcement_mode", "audit"),
-                                                },
-                                                {"name": "shard_key", "value": "{{item}}"},
-                                                {"name": "window_start", "value": window_start},
-                                                {"name": "window_end", "value": window_end},
-                                            ]
-                                        },
-                                        "withParam": json.dumps(shards),
-                                    },
-                                    {
-                                        "name": "fan-in-reconcile",
-                                        "dependencies": ["fan-out-shards"],
-                                        "continueOn": {"failed": True},
-                                        "templateRef": {
-                                            "name": job.get("template_name", "gdc-standard-job-runner-v1"),
-                                            "template": "drain-wal",
-                                            "clusterScope": True,
-                                        },
-                                    },
-                                ]
-                            },
-                        }
-                    ],
-                },
+                "spec": run_wf_spec,
             }
 
+        is_multi_shard = len(shards) > 1
         cli = _worker_cli_args(
             job,
             run_id=run_id,
             window_start=window_start,
             window_end=window_end,
-            shard_key=",".join(shards),
+            shard_key="indexed" if is_multi_shard else shards[0],
             sink_uri=sink_uri,
         )
+        worker_env: list[dict[str, Any]] = [
+            {
+                "name": "POD_NAME",
+                "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}},
+            },
+            {"name": "NAMESPACE", "value": job["namespace"]},
+            {"name": "S3_ENDPOINT", "value": self.config.s3_endpoint},
+            {"name": "BUCKET_NAME", "value": self.config.bucket_name},
+            {"name": "AWS_CA_BUNDLE", "value": "/etc/gdc-certs/ca.crt"},
+        ]
+        if is_multi_shard:
+            worker_env.append({"name": "SHARD_KEYS_JSON", "value": json.dumps(shards)})
+
+        run_pod_spec: dict[str, Any] = {
+            "serviceAccountName": sa_name,
+            "restartPolicy": "OnFailure",
+            "securityContext": _restricted_pod_security_context(),
+            "containers": [
+                {
+                    "name": "worker",
+                    "image": job["worker_image"],
+                    "command": cli[:3],
+                    "args": cli[3:],
+                    "securityContext": _restricted_container_security_context(),
+                    "env": worker_env,
+                    "envFrom": [
+                        {"configMapRef": {"name": "p15-job-manager-config", "optional": True}},
+                        {"secretRef": {"name": "p15-s3-credentials", "optional": True}},
+                    ],
+                    "resources": {
+                        "requests": {"cpu": "100m", "memory": "128Mi"},
+                        "limits": {"cpu": "500m", "memory": "512Mi"},
+                    },
+                    "volumeMounts": [
+                        {"name": "tmp", "mountPath": "/tmp"},
+                        {"name": "appuser-home", "mountPath": "/home/appuser"},
+                        {"name": "gdc-ca", "mountPath": "/etc/gdc-certs", "readOnly": True},
+                    ],
+                }
+            ],
+            "volumes": [
+                {"name": "tmp", "emptyDir": {}},
+                {"name": "appuser-home", "emptyDir": {}},
+                {
+                    "name": "gdc-ca",
+                    "secret": {"secretName": "gdc-ca-bundle", "optional": True},
+                },
+            ],
+        }
+        if self.config.enable_priority_classes:
+            run_pod_spec["priorityClassName"] = priority_class
+
+        job_spec: dict[str, Any] = {
+            "ttlSecondsAfterFinished": 86400,
+            "backoffLimit": 4,
+            "parallelism": min(len(shards), int(job.get("parallelism", 5))),
+            "completions": len(shards),
+            "activeDeadlineSeconds": int(job.get("active_deadline_secs", 900)),
+            "template": {
+                "metadata": {"labels": labels},
+                "spec": run_pod_spec,
+            },
+        }
+        if is_multi_shard:
+            job_spec["completionMode"] = "Indexed"
+
         return {
             "apiVersion": "batch/v1",
             "kind": "Job",
             "metadata": {"name": run_id, "namespace": job["namespace"], "labels": labels},
-            "spec": {
-                "ttlSecondsAfterFinished": 86400,
-                "backoffLimit": 4,
-                "parallelism": min(len(shards), int(job.get("parallelism", 5))),
-                "completions": len(shards),
-                "activeDeadlineSeconds": int(job.get("active_deadline_secs", 900)),
-                "template": {
-                    "metadata": {"labels": labels},
-                    "spec": {
-                        "serviceAccountName": sa_name,
-                        "priorityClassName": priority_class,
-                        "restartPolicy": "OnFailure",
-                        "securityContext": _restricted_pod_security_context(),
-                        "containers": [
-                            {
-                                "name": "worker",
-                                "image": job["worker_image"],
-                                "command": cli[:3],
-                                "args": cli[3:],
-                                "securityContext": _restricted_container_security_context(),
-                                "env": [
-                                    {
-                                        "name": "POD_NAME",
-                                        "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}},
-                                    },
-                                    {"name": "NAMESPACE", "value": job["namespace"]},
-                                    {"name": "S3_ENDPOINT", "value": self.config.s3_endpoint},
-                                    {"name": "BUCKET_NAME", "value": self.config.bucket_name},
-                                    {"name": "AWS_CA_BUNDLE", "value": "/etc/gdc-certs/ca.crt"},
-                                ],
-                                "envFrom": [
-                                    {"configMapRef": {"name": "p15-job-manager-config", "optional": True}},
-                                    {"configMapRef": {"name": "p15-job-manager-gcp-config", "optional": True}},
-                                    {"secretRef": {"name": "p15-s3-credentials", "optional": True}},
-                                ],
-                                "resources": {
-                                    "requests": {"cpu": "100m", "memory": "128Mi"},
-                                    "limits": {"cpu": "500m", "memory": "512Mi"},
-                                },
-                                "volumeMounts": [
-                                    {"name": "tmp", "mountPath": "/tmp"},
-                                    {"name": "appuser-home", "mountPath": "/home/appuser"},
-                                    {"name": "gdc-ca", "mountPath": "/etc/gdc-certs", "readOnly": True},
-                                ],
-                            }
-                        ],
-                        "volumes": [
-                            {"name": "tmp", "emptyDir": {}},
-                            {"name": "appuser-home", "emptyDir": {}},
-                            {
-                                "name": "gdc-ca",
-                                "secret": {"secretName": "gdc-ca-bundle", "optional": True},
-                            },
-                        ],
-                    },
-                },
-            },
+            "spec": job_spec,
         }
 
     def reconcile_schedule(self, job: dict[str, Any]) -> dict[str, Any]:

@@ -12,17 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Build from the `p15-job-orchestrator/` root so `example-app/common` is shared cleanly:
+# Self-contained build context (compatible with `common-scripts/build-images.sh`):
+#   cp -r ../../example-app/common ./common   # (automatically synced by scripts/build.sh & stage_production_assets.py)
 #   docker build --platform linux/amd64 \
-#     -f p15-job-orchestrator/examples/custom-job-inventory/Dockerfile \
 #     -t "${REGISTRY_HOST}/p15-example-inventory-job:v1.0.0" \
-#     p15-job-orchestrator
+#     examples/custom-job-inventory
 
 FROM python:3.11-slim AS builder
 
 WORKDIR /build
 RUN apt-get update && apt-get dist-upgrade -y && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY examples/custom-job-inventory/requirements.txt ./
+COPY requirements.txt ./
 RUN pip install --no-cache-dir --upgrade "pip>=25.1" "setuptools>=78.1.1" "wheel>=0.45.1" && \
     pip install --no-cache-dir --prefix=/install -r requirements.txt
 
@@ -44,8 +44,8 @@ RUN apt-get update && apt-get dist-upgrade -y && \
     useradd -u 65532 -g 65532 -d /home/appuser -m -s /usr/sbin/nologin nonroot
 
 COPY --from=builder /install /usr/local
-COPY example-app/common ./common
-COPY examples/custom-job-inventory/p15_jobs ./p15_jobs
+COPY common ./common
+COPY p15_jobs ./p15_jobs
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \

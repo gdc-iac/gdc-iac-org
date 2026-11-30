@@ -23,7 +23,10 @@ import hashlib
 import hmac
 import json
 import os
+from pathlib import Path
+import re
 import smtplib
+import ssl
 import threading
 import time
 from typing import Any, Callable
@@ -36,10 +39,62 @@ from .config import ControlPlaneConfig
 from .cron_utils import normalize_utc_iso
 from .ledger import LedgerStore
 from .metrics import MetricsRegistry
-from .security import SecurityValidationError, validate_notification_target
+from .security import AuthPrincipal, AuthorizationError, SecurityValidationError, validate_notification_target
 
 BACKOFF_SCHEDULE_SECONDS = (30, 120, 600, 1800)
 MAX_OUTBOX_ATTEMPTS = len(BACKOFF_SCHEDULE_SECONDS)
+
+ALLOWED_SINK_SECRET_ENV_PREFIXES = ("P15_SINK_", "P15_NOTIFY_")
+ALLOWED_SINK_SECRET_ENV_EXACT = frozenset({"WEBHOOK_HMAC_SECRET"})
+ALLOWED_CA_BUNDLE_ROOTS = (
+    Path("/etc/gdc-certs"),
+    Path("/etc/p15-tls"),
+    Path("/etc/ssl/certs"),
+)
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_SENSITIVE_SINK_FIELDS = frozenset(
+    {"hmac_secret", "smtp_password", "auth_token", "bearer_token", "password"}
+)
+
+
+def validate_sink_secret_env_ref(env_name: str, field_name: str) -> str:
+    """Restrict tenant-supplied `*_env` refs to explicitly allowlisted notification secret vars."""
+    cleaned = str(env_name or "").strip()
+    if not cleaned:
+        return ""
+    if not _ENV_VAR_NAME_RE.match(cleaned):
+        raise SecurityValidationError(f"Invalid environment variable name for '{field_name}': {cleaned!r}")
+    if cleaned in ALLOWED_SINK_SECRET_ENV_EXACT or cleaned.startswith(ALLOWED_SINK_SECRET_ENV_PREFIXES):
+        return cleaned
+    raise SecurityValidationError(
+        f"Disallowed secret env reference {cleaned!r} in '{field_name}'; "
+        f"must be 'WEBHOOK_HMAC_SECRET' or start with {ALLOWED_SINK_SECRET_ENV_PREFIXES}"
+    )
+
+
+def validate_sink_ca_bundle(ca_bundle: str) -> str:
+    """Restrict custom sink `ca_bundle` paths strictly to allowlisted TLS mount directories."""
+    cleaned = str(ca_bundle or "").strip()
+    if not cleaned:
+        return ""
+    if "\x00" in cleaned or not cleaned.startswith("/"):
+        raise SecurityValidationError(f"Invalid ca_bundle path: {cleaned!r}")
+    resolved = Path(cleaned).resolve()
+    for root in ALLOWED_CA_BUNDLE_ROOTS:
+        root_res = root.resolve()
+        if resolved == root_res or root_res in resolved.parents:
+            return str(resolved)
+    raise SecurityValidationError(
+        f"Disallowed ca_bundle path {cleaned!r}; must reside under {[str(r) for r in ALLOWED_CA_BUNDLE_ROOTS]}"
+    )
+
+
+def sanitize_sink_public(sink_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return a public sink representation with all raw secret fields stripped."""
+    pub = {k: v for k, v in sink_cfg.items() if k not in _SENSITIVE_SINK_FIELDS}
+    pub["has_hmac_secret"] = bool(sink_cfg.get("hmac_secret") or sink_cfg.get("hmac_secret_env"))
+    pub["has_smtp_password"] = bool(sink_cfg.get("smtp_password") or sink_cfg.get("smtp_password_env"))
+    return pub
 
 SUPPORTED_EVENT_TYPES = frozenset(
     {
@@ -139,15 +194,28 @@ class NotificationSinkAdapter(ABC):
         return {"sink": self.sink_config.get("name"), "type": self.sink_config.get("type"), "ok": True}
 
     def _ca_verify(self) -> str | bool:
-        ca = self.sink_config.get("ca_bundle") or self.cp_config.ca_bundle_path
+        raw_ca = self.sink_config.get("ca_bundle")
+        if isinstance(raw_ca, str) and raw_ca.strip():
+            safe_ca = validate_sink_ca_bundle(raw_ca)
+            return safe_ca if os.path.exists(safe_ca) else True
+        ca = self.cp_config.ca_bundle_path
         if isinstance(ca, str) and ca and os.path.exists(ca):
             return ca
         return True
 
+    def _ssl_context(self) -> ssl.SSLContext:
+        verify = self._ca_verify()
+        if isinstance(verify, str):
+            return ssl.create_default_context(cafile=verify)
+        return ssl.create_default_context()
+
     def _resolve_secret(self, key: str, default: str = "") -> str:
         env_ref = self.sink_config.get(f"{key}_env")
-        if env_ref and os.getenv(str(env_ref)):
-            return str(os.getenv(str(env_ref)))
+        if env_ref:
+            safe_ref = validate_sink_secret_env_ref(str(env_ref), f"{key}_env")
+            val = os.getenv(safe_ref)
+            if val:
+                return val
         return str(self.sink_config.get(key, default))
 
 
@@ -359,15 +427,24 @@ class SmtpRelayAdapter(NotificationSinkAdapter):
             self._mail_sender(msg, host, port)
             return 250, "smtp_delivered"
 
+        ssl_ctx = self._ssl_context()
         try:
-            with smtplib.SMTP(host=host, port=port, timeout=5) as smtp:
-                if self.sink_config.get("starttls", True):
-                    smtp.starttls()
-                user = self._resolve_secret("smtp_username")
-                pwd = self._resolve_secret("smtp_password")
-                if user and pwd:
-                    smtp.login(user, pwd)
-                smtp.send_message(msg)
+            if parsed.scheme.lower() == "smtps":
+                with smtplib.SMTP_SSL(host=host, port=port, timeout=5, context=ssl_ctx) as smtp:
+                    user = self._resolve_secret("smtp_username")
+                    pwd = self._resolve_secret("smtp_password")
+                    if user and pwd:
+                        smtp.login(user, pwd)
+                    smtp.send_message(msg)
+            else:
+                with smtplib.SMTP(host=host, port=port, timeout=5) as smtp:
+                    if self.sink_config.get("starttls", True):
+                        smtp.starttls(context=ssl_ctx)
+                    user = self._resolve_secret("smtp_username")
+                    pwd = self._resolve_secret("smtp_password")
+                    if user and pwd:
+                        smtp.login(user, pwd)
+                    smtp.send_message(msg)
         except (smtplib.SMTPException, OSError) as exc:
             raise NotificationDeliveryError(f"SMTP relay delivery error: {type(exc).__name__}: {exc}") from exc
         return 250, "smtp_delivered"
@@ -442,10 +519,35 @@ class NotificationRouter:
         extra = self._adapter_kwargs.get(sink_type, {})
         return adapter_cls(sink_cfg, self.config, **extra)
 
-    def register_sink(self, sink_cfg: dict[str, Any]) -> dict[str, Any]:
+    def register_sink(
+        self, sink_cfg: dict[str, Any], principal: AuthPrincipal | None = None
+    ) -> dict[str, Any]:
         name = str(sink_cfg.get("name") or "").strip()
         if not name:
             raise SecurityValidationError("Sink 'name' is required")
+        target_ns = str(sink_cfg.get("namespace") or self.config.namespace).strip()
+        existing = self.ledger.get_sink(name)
+        if existing is not None:
+            existing_ns = str(existing.get("namespace") or "*")
+            if principal is not None:
+                if existing_ns == "*" and not principal.is_pa_admin:
+                    raise AuthorizationError(
+                        f"Only PA Admins may modify platform-scoped sink '{name}'"
+                    )
+                if existing_ns != "*":
+                    principal.check_namespace_access(existing_ns, require_write=True)
+                if existing_ns != target_ns and not principal.is_pa_admin:
+                    raise AuthorizationError(
+                        f"Sink '{name}' belongs to namespace '{existing_ns}' and cannot be reassigned to '{target_ns}'"
+                    )
+
+        # Validate all *_env references and optional ca_bundle path against strict allowlists
+        for key, val in sink_cfg.items():
+            if str(key).endswith("_env") and val:
+                validate_sink_secret_env_ref(str(val), str(key))
+        if sink_cfg.get("ca_bundle"):
+            validate_sink_ca_bundle(str(sink_cfg["ca_bundle"]))
+
         events = sink_cfg.get("events") or ["OnFailure", "OnSLAExceeded", "OnCircuitBreakerOpen"]
         unknown_ev = [e for e in events if e not in SUPPORTED_EVENT_TYPES]
         if unknown_ev:
@@ -454,7 +556,9 @@ class NotificationRouter:
         adapter.validate_config()
         sink_type = str(sink_cfg["type"]).strip().lower()
         hmac_secret = str(sink_cfg.get("hmac_secret") or "")
-        hmac_secret_env = str(sink_cfg.get("hmac_secret_env") or "")
+        hmac_secret_env = validate_sink_secret_env_ref(
+            str(sink_cfg.get("hmac_secret_env") or ""), "hmac_secret_env"
+        )
         if (
             sink_type in ("generic-webhook", "chat-webhook", "itsm-webhook")
             and not hmac_secret
@@ -465,7 +569,7 @@ class NotificationRouter:
         stored = {
             **sink_cfg,
             "name": name,
-            "namespace": str(sink_cfg.get("namespace") or self.config.namespace),
+            "namespace": target_ns,
             "type": sink_type,
             "url": str(sink_cfg.get("url") or "internal://portal-feed"),
             "events": list(events),
@@ -479,12 +583,11 @@ class NotificationRouter:
             "hmac_secret_env": hmac_secret_env,
             "enabled": bool(sink_cfg.get("enabled", True)),
         }
+        if stored.get("ca_bundle"):
+            stored["ca_bundle"] = validate_sink_ca_bundle(str(stored["ca_bundle"]))
         self.ledger.upsert_sink(stored)
-        # Return sanitized public representation (never echo raw hmac_secret!)
-        pub = dict(stored)
-        pub.pop("hmac_secret", None)
-        pub["has_hmac_secret"] = bool(stored.get("hmac_secret") or stored.get("hmac_secret_env"))
-        return pub
+        # Return sanitized public representation (never echo hmac_secret, smtp_password, or auth tokens!)
+        return sanitize_sink_public(stored)
 
     def test_sink(self, sink_name: str, actor: str = "operator") -> dict[str, Any]:
         """Execute `[Send Test Notification]` (`REQ-NOTIF-004`) returning status and latency."""

@@ -15,12 +15,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import hmac
 from http.cookies import SimpleCookie
 import json
 from pathlib import Path
 import re
+import secrets
 import sys
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -81,6 +84,7 @@ class HTTPResponseEnvelope:
     status_code: int
     body: bytes
     headers: dict[str, str]
+    extra_set_cookies: list[str] = field(default_factory=list)
 
     def json(self) -> Any:
         return json.loads(self.body.decode("utf-8"))
@@ -91,7 +95,7 @@ class HTTPResponseEnvelope:
 
 
 class ControlPlaneHub:
-    """Shared domain coordinator backing Port `:8080` (Portal/API) and Port `:8081` (PA Admin)."""
+    """Shared domain coordinator backing Port `:8080` (Portal/API), `:8081` (PA Admin) & `:9091` (Metrics)."""
 
     def __init__(
         self,
@@ -131,10 +135,50 @@ class ControlPlaneHub:
         self.notifier = NotificationRouter(
             self.config, self.ledger, self.metrics, adapter_kwargs=adapter_kwargs
         )
+        self._bootstrap_declarative_sinks()
+
+        inspector = (
+            self.k8s.inspect_target
+            if (self.k8s is not None and hasattr(self.k8s, "inspect_target"))
+            else None
+        )
+        mutator = (
+            self.k8s.mutate_target
+            if (self.k8s is not None and hasattr(self.k8s, "mutate_target"))
+            else None
+        )
         self.healing = SelfHealingAndEnforcementEngine(
-            self.config, self.ledger, self.storage, self.metrics, self.notifier
+            self.config,
+            self.ledger,
+            self.storage,
+            self.metrics,
+            self.notifier,
+            target_inspector=inspector,
+            target_mutator=mutator,
         )
         self.leader = leader or LeaseElector(namespace=self.config.namespace)
+
+    def _bootstrap_declarative_sinks(self) -> None:
+        """Load declarative Helm `notifications.sinks` JSON into the ledger at startup."""
+        raw = (self.config.bootstrap_notification_sinks_json or "").strip()
+        if not raw:
+            return
+        try:
+            sinks = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write(f"[p15-notify] Warning: invalid BOOTSTRAP_NOTIFICATION_SINKS_JSON: {exc}\n")
+            return
+        if not isinstance(sinks, list):
+            return
+        for item in sinks:
+            if not isinstance(item, dict):
+                continue
+            try:
+                self.notifier.register_sink({**item, "namespace": item.get("namespace") or self.config.namespace})
+            except Exception as exc:
+                sys.stderr.write(
+                    f"[p15-notify] Warning: skipped bootstrap sink {item.get('name')!r}: {exc}\n"
+                )
 
     def _extract_bucket_key(self, uri: str) -> str:
         """Convert `gs://<bucket>/<key>` or `s3://<bucket>/<key>` into a relative storage key."""
@@ -173,10 +217,16 @@ class ControlPlaneHub:
             except Exception as exc:
                 sys.stderr.write(f"[p15-k8s] Log fetch failed for {run_id}: {exc}\n")
 
+            log_uri: str | None = None
             if pod_logs:
                 try:
-                    log_key = build_job_artifact_key(ns, job_id, run_id, "stdout.log")
-                    self.storage.put_text(log_key, pod_logs, redact=True)
+                    started_dt = (
+                        datetime.fromisoformat(str(run["started_at"]).replace("Z", "+00:00"))
+                        if run.get("started_at")
+                        else now_utc
+                    )
+                    log_key = build_job_artifact_key(ns, job_id, run_id, "stdout.log", ts=started_dt)
+                    log_uri = self.storage.put_text(log_key, pod_logs, redact=True)
                 except Exception as exc:
                     sys.stderr.write(f"[p15-k8s] Log archive failed for {run_id}: {exc}\n")
 
@@ -200,6 +250,7 @@ class ControlPlaneHub:
                 exit_code=exit_code,
                 summary=summary_doc,
                 artifact_uri=artifact_uri or None,
+                log_uri=log_uri,
                 now_utc=now_utc,
             )
             if exit_code == 0 and run.get("window_end"):
@@ -236,6 +287,30 @@ class ControlPlaneHub:
         ran, result = self.leader.run_if_leader(_work)
         return {"is_leader": ran, "result": result}
 
+    def _enforce_same_origin(self, norm_headers: dict[str, str]) -> None:
+        """Reject cross-origin state-changing requests unless explicitly allowlisted in CORS."""
+        origin = norm_headers.get("origin", "").strip()
+        if not origin:
+            return
+        req_host = norm_headers.get("host", "").strip().lower()
+        fwd_host = norm_headers.get("x-forwarded-host", "").split(",")[0].strip().lower()
+        origin_netloc = urlparse(origin).netloc.lower()
+        same_origin = bool(origin_netloc and origin_netloc in {h for h in (req_host, fwd_host) if h})
+        if not same_origin and origin not in self.config.cors_allowed_origins:
+            raise SecurityValidationError(f"Cross-origin mutation blocked for Origin {origin!r}")
+
+    def _resolve_oidc_redirect_uri(self, req_headers: dict[str, str], admin_surface: bool) -> str:
+        if self.config.oidc_redirect_uri:
+            return self.config.oidc_redirect_uri
+        norm = {k.lower(): v for k, v in req_headers.items()}
+        proto = norm.get("x-forwarded-proto", "https" if self.config.cookie_secure else "http").split(",")[0].strip()
+        host = (
+            norm.get("x-forwarded-host", "").split(",")[0].strip()
+            or norm.get("host", "").strip()
+            or ("localhost:8081" if admin_surface else "localhost:8080")
+        )
+        return f"{proto}://{host}/auth/oidc/callback"
+
     def _authenticate(
         self,
         method: str,
@@ -260,13 +335,8 @@ class ControlPlaneHub:
         morsel = jar.get(cookie_name)
         if morsel is not None:
             mutating = method.upper() in ("POST", "PUT", "PATCH", "DELETE")
-            origin = norm_headers.get("origin")
-            req_host = norm_headers.get("host", "").strip().lower()
-            fwd_host = norm_headers.get("x-forwarded-host", "").split(",")[0].strip().lower()
-            origin_netloc = urlparse(origin).netloc.lower() if origin else ""
-            same_origin = bool(origin_netloc and origin_netloc in {h for h in (req_host, fwd_host) if h})
-            if mutating and origin and not same_origin and origin not in self.config.cors_allowed_origins:
-                raise SecurityValidationError(f"Cross-origin mutation blocked for Origin {origin!r}")
+            if mutating:
+                self._enforce_same_origin(norm_headers)
             return self.auth.verify_session_cookie(
                 morsel.value,
                 admin_surface=admin_surface,
@@ -291,6 +361,7 @@ class ControlPlaneHub:
         payload: Any,
         req_headers: dict[str, str],
         extra_headers: dict[str, str] | None = None,
+        extra_set_cookies: list[str] | None = None,
     ) -> HTTPResponseEnvelope:
         hdrs = dict(DEFAULT_SECURITY_HEADERS)
         hdrs["Content-Type"] = "application/json; charset=utf-8"
@@ -301,11 +372,12 @@ class ControlPlaneHub:
             status_code=status_code,
             body=json.dumps(payload, sort_keys=True, default=str).encode("utf-8"),
             headers=hdrs,
+            extra_set_cookies=list(extra_set_cookies or []),
         )
 
     def handle_http(
         self,
-        surface: str,  # "portal" (:8080) or "admin" (:8081)
+        surface: str,  # "portal" (:8080), "admin" (:8081), or "metrics" (:9091)
         method: str,
         raw_path: str,
         headers: dict[str, str] | None = None,
@@ -324,6 +396,20 @@ class ControlPlaneHub:
             return self._json_response(204, {}, req_headers)
 
         try:
+            # Dedicated Prometheus metrics surface (:9091): expose ONLY /metrics and /healthz
+            if surface == "metrics":
+                if path == "/metrics" and method_u == "GET":
+                    hdrs = dict(DEFAULT_SECURITY_HEADERS)
+                    hdrs["Content-Type"] = "text/plain; version=0.0.4; charset=utf-8"
+                    return HTTPResponseEnvelope(
+                        200, self.metrics.render_prometheus().encode("utf-8"), hdrs
+                    )
+                if path == "/healthz" and method_u == "GET":
+                    return self._json_response(200, {"status": "ok", "surface": "metrics"}, req_headers)
+                return self._json_response(
+                    404, {"error": "Route not exposed on metrics port :9091"}, req_headers
+                )
+
             # Unauthenticated operational health & Prometheus scrapes
             if path == "/healthz" and method_u == "GET":
                 return self._json_response(
@@ -379,9 +465,12 @@ class ControlPlaneHub:
                 hdrs["Content-Type"] = "text/html; charset=utf-8"
                 return HTTPResponseEnvelope(200, html_doc.encode("utf-8"), hdrs)
 
-            # OIDC PKCE Login Initiator
+            # OIDC PKCE Login Initiator (binds code_verifier, state, nonce, redirect_uri in HttpOnly cookie)
             if path == "/auth/oidc/login" and method_u == "GET":
-                _, challenge = generate_pkce_pair()
+                verifier, challenge = generate_pkce_pair()
+                state = secrets.token_urlsafe(24)
+                nonce = secrets.token_urlsafe(24)
+                redirect_uri = self._resolve_oidc_redirect_uri(req_headers, is_admin_surface)
                 client_id = (
                     self.config.oidc_admin_client_id
                     if is_admin_surface
@@ -392,18 +481,122 @@ class ControlPlaneHub:
                         "client_id": client_id,
                         "response_type": "code",
                         "scope": "openid profile email",
+                        "redirect_uri": redirect_uri,
+                        "state": state,
+                        "nonce": nonce,
                         "code_challenge": challenge,
                         "code_challenge_method": "S256",
                     }
+                )
+                pkce_name, pkce_val = self.auth.issue_pkce_state_cookie(
+                    code_verifier=verifier,
+                    state=state,
+                    nonce=nonce,
+                    redirect_uri=redirect_uri,
+                    admin_surface=is_admin_surface,
+                )
+                pkce_cookie = self.auth.format_set_cookie_header(
+                    pkce_name, pkce_val, max_age=600, same_site="Lax"
                 )
                 return self._json_response(
                     200,
                     {
                         "authorize_url": f"{self.config.oidc_issuer}/protocol/openid-connect/auth?{params}",
                         "pkce_method": "S256",
+                        "state": state,
+                        "redirect_uri": redirect_uri,
                     },
                     req_headers,
+                    extra_headers={"Set-Cookie": pkce_cookie},
                 )
+
+            # OIDC PKCE Authorization Code Callback (`GET /auth/oidc/callback?code=...&state=...`)
+            if path == "/auth/oidc/callback" and method_u == "GET":
+                code = query.get("code", "").strip()
+                state = query.get("state", "").strip()
+                if not code or not state:
+                    raise AuthenticationError("OIDC callback requires both 'code' and 'state' parameters")
+                norm_hdrs = {k.lower(): v for k, v in req_headers.items()}
+                jar = SimpleCookie()
+                if norm_hdrs.get("cookie"):
+                    jar.load(norm_hdrs["cookie"])
+                pkce_cookie_name = (
+                    OIDCAuthenticator.ADMIN_PKCE_COOKIE_NAME
+                    if is_admin_surface
+                    else OIDCAuthenticator.USER_PKCE_COOKIE_NAME
+                )
+                pkce_morsel = jar.get(pkce_cookie_name)
+                if pkce_morsel is None:
+                    raise AuthenticationError("Missing PKCE state cookie; restart OIDC sign-in")
+                pkce_data = self.auth.verify_pkce_state_cookie(
+                    pkce_morsel.value, expected_state=state, admin_surface=is_admin_surface
+                )
+                token_resp = self.auth.exchange_authorization_code(
+                    code=code,
+                    code_verifier=str(pkce_data["v"]),
+                    redirect_uri=str(pkce_data["ru"]),
+                    admin_surface=is_admin_surface,
+                )
+                id_token = str(token_resp.get("id_token") or "").strip()
+                access_token = str(token_resp.get("access_token") or "").strip()
+                expected_nonce = str(pkce_data["n"])
+                if id_token:
+                    try:
+                        principal = self.auth.verify_bearer_token(
+                            id_token,
+                            require_admin_surface=is_admin_surface,
+                            expected_nonce=expected_nonce,
+                        )
+                    except AuthorizationError:
+                        # Keycloak often places realm/client roles in access_token while nonce lives in id_token
+                        if not access_token:
+                            raise
+                        # Validate id_token signature, audience, expiry & nonce first
+                        self.auth.verify_id_token_nonce(
+                            id_token,
+                            expected_nonce=expected_nonce,
+                            require_admin_surface=is_admin_surface,
+                        )
+                        principal = self.auth.verify_bearer_token(
+                            access_token, require_admin_surface=is_admin_surface
+                        )
+                elif access_token:
+                    principal = self.auth.verify_bearer_token(
+                        access_token, require_admin_surface=is_admin_surface
+                    )
+                else:
+                    raise AuthenticationError("OIDC token endpoint returned neither id_token nor access_token")
+
+                c_name, c_val, csrf = self.auth.issue_session_cookie(
+                    principal, admin_surface=is_admin_surface
+                )
+                session_cookie = self.auth.format_set_cookie_header(c_name, c_val)
+                clear_pkce = self.auth.format_set_cookie_header(
+                    pkce_cookie_name, "", max_age=0, same_site="Lax"
+                )
+                accept = norm_hdrs.get("accept", "")
+                if "application/json" in accept and "text/html" not in accept:
+                    return self._json_response(
+                        200,
+                        {
+                            "authenticated": True,
+                            "principal": principal.subject,
+                            "persona": principal.persona,
+                            "roles": list(principal.roles),
+                            "allowed_namespaces": list(principal.allowed_namespaces),
+                            "writable_namespaces": list(principal.writable_namespaces),
+                            "viewer_namespaces": list(principal.viewer_namespaces),
+                            "can_mutate": principal.can_mutate,
+                            "csrf_token": csrf,
+                        },
+                        req_headers,
+                        extra_headers={"Set-Cookie": session_cookie},
+                        extra_set_cookies=[clear_pkce],
+                    )
+                hdrs = dict(DEFAULT_SECURITY_HEADERS)
+                hdrs["Location"] = "/"
+                hdrs["Set-Cookie"] = session_cookie
+                return HTTPResponseEnvelope(302, b"", hdrs, extra_set_cookies=[clear_pkce])
 
             # Stateless OIDC Session Exchange: trade a verified Keycloak RS256 JWT
             # (supplied via `Authorization: Bearer <jwt>` OR JSON body `{"token": "<jwt>"}` so
@@ -411,11 +604,17 @@ class ControlPlaneHub:
             # the Authorization header) for a surface-bound HttpOnly session cookie + CSRF token.
             if path == "/auth/oidc/session" and method_u == "POST":
                 norm_hdrs = {k.lower(): v for k, v in req_headers.items()}
+                self._enforce_same_origin(norm_hdrs)
                 authz = norm_hdrs.get("authorization", "")
                 raw_jwt = ""
                 if authz.lower().startswith("bearer "):
                     raw_jwt = authz[7:].strip()
                 elif body:
+                    ctype = norm_hdrs.get("content-type", "").split(";", 1)[0].strip().lower()
+                    if ctype != "application/json":
+                        raise SecurityValidationError(
+                            "POST /auth/oidc/session JSON token exchange requires Content-Type: application/json"
+                        )
                     try:
                         parsed_body = json.loads(body.decode("utf-8") or "{}")
                         if isinstance(parsed_body, dict):
@@ -444,6 +643,8 @@ class ControlPlaneHub:
                         "persona": principal.persona,
                         "roles": list(principal.roles),
                         "allowed_namespaces": list(principal.allowed_namespaces),
+                        "writable_namespaces": list(principal.writable_namespaces),
+                        "viewer_namespaces": list(principal.viewer_namespaces),
                         "can_mutate": principal.can_mutate,
                         "csrf_token": csrf,
                     },
@@ -464,17 +665,27 @@ class ControlPlaneHub:
                         "persona": principal.persona,
                         "roles": list(principal.roles),
                         "allowed_namespaces": list(principal.allowed_namespaces),
+                        "writable_namespaces": list(principal.writable_namespaces),
+                        "viewer_namespaces": list(principal.viewer_namespaces),
                         "can_mutate": principal.can_mutate,
                     },
                     req_headers,
                 )
 
             if path == "/auth/logout" and method_u == "POST":
+                norm_hdrs = {k.lower(): v for k, v in req_headers.items()}
+                self._enforce_same_origin(norm_hdrs)
                 c_name = (
                     OIDCAuthenticator.ADMIN_COOKIE_NAME
                     if is_admin_surface
                     else OIDCAuthenticator.USER_COOKIE_NAME
                 )
+                jar = SimpleCookie()
+                if norm_hdrs.get("cookie"):
+                    jar.load(norm_hdrs["cookie"])
+                if jar.get(c_name) is not None:
+                    # Require valid X-CSRF-Token when terminating an active cookie session
+                    self._authenticate(method_u, req_headers, admin_surface=is_admin_surface)
                 clear_cookie = self.auth.format_set_cookie_header(c_name, "", max_age=0)
                 return self._json_response(
                     200,
@@ -528,6 +739,10 @@ class ControlPlaneHub:
                     extra_headers={"Set-Cookie": set_cookie},
                 )
 
+            # Internal Argo Workflows `onExit` completion webhook (`POST /api/v1/webhooks/argo-onexit`)
+            if path == "/api/v1/webhooks/argo-onexit" and method_u == "POST" and not is_admin_surface:
+                return self._handle_argo_onexit_webhook(body, req_headers)
+
             # Enforce dual-port surface boundary before route dispatch
             if is_admin_surface:
                 if not path.startswith("/admin/v1/"):
@@ -576,6 +791,86 @@ class ControlPlaneHub:
                 {"error": "Internal control-plane error", "correlation_id": correlation_id},
                 req_headers,
             )
+
+    # -------------------------------------------------------------------------
+    # Internal Argo Workflows `onExit` Webhook (`POST /api/v1/webhooks/argo-onexit`)
+    # -------------------------------------------------------------------------
+    def _handle_argo_onexit_webhook(
+        self,
+        body: bytes,
+        req_headers: dict[str, str],
+    ) -> HTTPResponseEnvelope:
+        norm_hdrs = {k.lower(): v for k, v in req_headers.items()}
+        provided_secret = norm_hdrs.get("x-p15-webhook-secret", "").strip()
+        expected_secret = (self.config.argo_webhook_secret or "").strip()
+        if provided_secret:
+            if not expected_secret or not hmac.compare_digest(provided_secret, expected_secret):
+                raise AuthenticationError("Invalid X-P15-Webhook-Secret header")
+        else:
+            # Fallback to standard Bearer OIDC JWT authentication when secret header is not supplied
+            principal = self._authenticate("POST", req_headers, admin_surface=False)
+            if not principal.can_mutate:
+                raise AuthorizationError("Argo onExit webhook caller lacks mutation privileges")
+
+        payload = json.loads(body.decode("utf-8") or "{}") if body else {}
+        run_id = str(payload.get("run_id") or payload.get("workflow_name") or "").strip()
+        job_id = str(payload.get("job_id") or "").strip()
+        ns = str(payload.get("namespace") or self.config.namespace).strip()
+        if not run_id:
+            raise SecurityValidationError("Argo onExit payload requires 'run_id' or 'workflow_name'")
+
+        run = self.ledger.get_job_run(run_id)
+        if run is None:
+            if not job_id:
+                raise KeyError(f"Run '{run_id}' not found and no 'job_id' supplied")
+            job = self.ledger.get_job_definition(job_id)
+            if not job:
+                raise KeyError(f"Schedule '{job_id}' not found")
+            now_iso = normalize_utc_iso(datetime.now(timezone.utc))
+            run = self.ledger.upsert_job_run(
+                {
+                    "run_id": run_id,
+                    "job_id": job_id,
+                    "namespace": job["namespace"] or ns,
+                    "engine_mode": "argo",
+                    "engine_ref": f"Workflow/{run_id}",
+                    "trigger_type": "schedule",
+                    "window_start": str(payload.get("window_start") or now_iso),
+                    "window_end": str(payload.get("window_end") or now_iso),
+                    "shard_key": str(payload.get("shard_key") or "all"),
+                    "status": "Running",
+                    "requested_by": "argo-cronworkflow",
+                }
+            )
+        else:
+            job_id = run["job_id"]
+
+        phase = str(payload.get("phase") or payload.get("status") or "").strip().lower()
+        if payload.get("exit_code") is not None:
+            exit_code = int(payload["exit_code"])
+        elif phase == "succeeded":
+            exit_code = 0
+        else:
+            exit_code = 1
+
+        log_uri = payload.get("log_uri")
+        artifact_uri = payload.get("artifact_uri")
+        outcome = self.healing.record_run_outcome(
+            job_id=job_id,
+            run_id=run_id,
+            exit_code=exit_code,
+            summary=payload.get("summary") or {"argo_phase": phase or ("succeeded" if exit_code == 0 else "failed")},
+            artifact_uri=str(artifact_uri) if artifact_uri else None,
+            log_uri=str(log_uri) if log_uri else None,
+        )
+        if exit_code == 0 and run.get("window_end"):
+            self.ledger.advance_watermark(
+                job_id,
+                run.get("shard_key", "all"),
+                str(run["window_end"]),
+                object_uri=str(artifact_uri) if artifact_uri else None,
+            )
+        return self._json_response(200, {"received": True, **outcome}, req_headers)
 
     # -------------------------------------------------------------------------
     # Port `:8081` PA Platform Admin Routes
@@ -688,9 +983,14 @@ class ControlPlaneHub:
             return self._json_response(200, {"items": items}, req_headers)
 
         if path == "/api/v1/schedules" and method == "POST":
-            ns = str(payload.get("namespace") or (
-                self.config.namespace if principal.is_pa_admin else principal.allowed_namespaces[0]
-            ))
+            default_ns = (
+                self.config.namespace
+                if principal.is_pa_admin
+                else (principal.writable_namespaces[0] if principal.writable_namespaces else "")
+            )
+            ns = str(payload.get("namespace") or default_ns)
+            if not ns:
+                raise AuthorizationError(f"Principal '{principal.subject}' has no writable namespaces")
             principal.check_namespace_access(ns, require_write=True)
             req_persona = str(payload.get("persona") or principal.persona).upper()
             if req_persona == "PA" and not principal.is_pa_admin:
@@ -860,28 +1160,54 @@ class ControlPlaneHub:
                     end_iso=str(payload["window_end"]),
                     step_seconds=int(payload.get("step_seconds", 900)),
                 )
+                shards = payload.get("shards") or [str(payload.get("shard_key", "all"))]
                 created_runs = []
+                dispatch_results = []
                 for idx, (ws, we) in enumerate(windows, 1):
                     run_id = f"{job_id}-bf-{idx:03d}-{uuid.uuid4().hex[:6]}"
-                    self.engine.compile_run_manifest(job, run_id=run_id, window_start=ws, window_end=we)
-                    created_runs.append(
-                        self.ledger.upsert_job_run(
-                            {
-                                "run_id": run_id,
-                                "job_id": job_id,
-                                "namespace": job["namespace"],
-                                "engine_mode": self.config.engine_mode,
-                                "engine_ref": run_id,
-                                "trigger_type": "backfill",
-                                "window_start": ws,
-                                "window_end": we,
-                                "shard_key": str(payload.get("shard_key", "all")),
-                                "status": "Running",
-                                "requested_by": principal.subject,
-                            }
-                        )
+                    manifest = self.engine.compile_run_manifest(
+                        job, run_id=run_id, window_start=ws, window_end=we, shard_keys=shards
                     )
-                return self._json_response(201, {"backfill_runs": created_runs}, req_headers)
+                    submitted = False
+                    cluster_error = ""
+                    if self.k8s is not None and payload.get("dispatch_to_cluster", True):
+                        try:
+                            self.k8s.apply_manifest(manifest)
+                            submitted = True
+                        except Exception as exc:
+                            cluster_error = str(exc)
+                            sys.stderr.write(
+                                f"[p15-k8s] Warning: backfill dispatch {manifest['kind']}/{run_id} failed: {exc}\n"
+                            )
+                    run_row = self.ledger.upsert_job_run(
+                        {
+                            "run_id": run_id,
+                            "job_id": job_id,
+                            "namespace": job["namespace"],
+                            "engine_mode": self.config.engine_mode,
+                            "engine_ref": f"{manifest['kind']}/{run_id}",
+                            "trigger_type": "backfill",
+                            "window_start": ws,
+                            "window_end": we,
+                            "shard_key": ",".join(shards),
+                            "status": "Running",
+                            "requested_by": principal.subject,
+                        }
+                    )
+                    created_runs.append(run_row)
+                    dispatch_results.append(
+                        {
+                            "run_id": run_id,
+                            "manifest_kind": manifest["kind"],
+                            "submitted_to_cluster": submitted,
+                            **({"cluster_error": cluster_error} if cluster_error else {}),
+                        }
+                    )
+                return self._json_response(
+                    201,
+                    {"backfill_runs": created_runs, "dispatch": dispatch_results},
+                    req_headers,
+                )
 
         # Runs & Archived Log Retrieval (`Content-Disposition: attachment` + `nosniff`)
         if path == "/api/v1/runs" and method == "GET":
@@ -895,14 +1221,34 @@ class ControlPlaneHub:
         m_run_log = re.match(r"^/api/v1/runs/([A-Za-z0-9._-]+)/logs$", path)
         if m_run_log and method == "GET":
             run_id = m_run_log.group(1)
+            if "key" in query:
+                raise SecurityValidationError(
+                    "Arbitrary 'key' query parameter is forbidden; logs are resolved strictly from persisted run metadata"
+                )
             run = self.ledger.get_job_run(run_id)
             if not run:
                 raise KeyError(f"Run '{run_id}' not found")
             principal.check_namespace_access(run["namespace"], require_write=False)
-            log_key = query.get("key") or build_job_artifact_key(
-                run["namespace"], run["job_id"], run_id, "stdout.log"
-            )
+
+            expected_prefix = f"jobs/{run['namespace']}/"
+            log_key = ""
+            if run.get("log_uri"):
+                log_key = self._extract_bucket_key(str(run["log_uri"]))
+            if not log_key:
+                # Deterministic fallback for pre-migration rows using run's own started_at UTC month (never now())
+                started_dt = (
+                    datetime.fromisoformat(str(run["started_at"]).replace("Z", "+00:00"))
+                    if run.get("started_at")
+                    else datetime.now(timezone.utc)
+                )
+                log_key = build_job_artifact_key(
+                    run["namespace"], run["job_id"], run_id, "stdout.log", ts=started_dt
+                )
             validate_object_key(log_key)
+            if not log_key.startswith(expected_prefix):
+                raise AuthorizationError(
+                    f"Resolved log object key escapes run namespace '{run['namespace']}'"
+                )
             content = redact_secrets(self.storage.get_text(log_key))
             hdrs = dict(DEFAULT_SECURITY_HEADERS)
             hdrs["Content-Type"] = "text/plain; charset=utf-8"
@@ -919,17 +1265,26 @@ class ControlPlaneHub:
             exit_code = int(payload.get("exit_code", 0))
             log_text = str(payload.get("logs", ""))
             artifact_uri = payload.get("artifact_uri")
+            log_uri = payload.get("log_uri")
             if log_text:
-                log_key = build_job_artifact_key(
-                    run["namespace"], run["job_id"], run_id, "stdout.log"
+                started_dt = (
+                    datetime.fromisoformat(str(run["started_at"]).replace("Z", "+00:00"))
+                    if run.get("started_at")
+                    else datetime.now(timezone.utc)
                 )
-                artifact_uri = self.storage.put_text(log_key, log_text, redact=True)
+                log_key = build_job_artifact_key(
+                    run["namespace"], run["job_id"], run_id, "stdout.log", ts=started_dt
+                )
+                log_uri = self.storage.put_text(log_key, log_text, redact=True)
+                if not artifact_uri:
+                    artifact_uri = log_uri
             outcome = self.healing.record_run_outcome(
                 job_id=run["job_id"],
                 run_id=run_id,
                 exit_code=exit_code,
                 summary=payload.get("summary") or {},
                 artifact_uri=artifact_uri,
+                log_uri=log_uri,
             )
             if exit_code == 0 and payload.get("watermark_end"):
                 self.ledger.advance_watermark(
@@ -978,11 +1333,16 @@ class ControlPlaneHub:
 
         # Notification Sinks, Self-Test & Outbox Visibility
         if path == "/api/v1/notifications/sinks" and method == "POST":
-            ns = str(payload.get("namespace") or (
-                self.config.namespace if principal.is_pa_admin else principal.allowed_namespaces[0]
-            ))
+            default_ns = (
+                self.config.namespace
+                if principal.is_pa_admin
+                else (principal.writable_namespaces[0] if principal.writable_namespaces else "")
+            )
+            ns = str(payload.get("namespace") or default_ns)
+            if not ns:
+                raise AuthorizationError(f"Principal '{principal.subject}' has no writable namespaces")
             principal.check_namespace_access(ns, require_write=True)
-            sink_pub = self.notifier.register_sink({**payload, "namespace": ns})
+            sink_pub = self.notifier.register_sink({**payload, "namespace": ns}, principal=principal)
             return self._json_response(201, {"sink": sink_pub}, req_headers)
 
         m_sink_test = re.match(r"^/api/v1/notifications/sinks/([A-Za-z0-9._-]+)/test$", path)
@@ -1044,6 +1404,9 @@ def build_openapi_spec(surface: str = "portal") -> dict[str, Any]:
             "/api/v1/notifications/sinks": {"post": {"summary": "Register air-gapped notification sink"}},
             "/api/v1/notifications/sinks/{name}/test": {"post": {"summary": "Send test notification"}},
             "/api/v1/notifications/outbox": {"get": {"summary": "List transactional outbox entries"}},
+            "/api/v1/webhooks/argo-onexit": {"post": {"summary": "Receive Argo Workflows onExit completion callback"}},
+            "/auth/oidc/login": {"get": {"summary": "Initiate OIDC PKCE login flow"}},
+            "/auth/oidc/callback": {"get": {"summary": "Complete OIDC PKCE authorization-code callback"}},
         }
     return {
         "openapi": "3.1.0",
@@ -1056,7 +1419,7 @@ def build_openapi_spec(surface: str = "portal") -> dict[str, Any]:
 
 
 def create_fastapi_surface_app(hub: ControlPlaneHub, surface: str = "portal") -> Any:
-    """Build production FastAPI ASGI application binding `ControlPlaneHub` (`:8080` or `:8081`)."""
+    """Build production FastAPI ASGI application binding `ControlPlaneHub` (`:8080`, `:8081`, or `:9091`)."""
     if FastAPI is None or Request is None or Response is None:  # pragma: no cover
         raise RuntimeError("fastapi must be installed to run create_fastapi_surface_app")
 
@@ -1073,14 +1436,19 @@ def create_fastapi_surface_app(hub: ControlPlaneHub, surface: str = "portal") ->
         raw_path = "/" + full_path
         if request.url.query:
             raw_path = f"{raw_path}?{request.url.query}"
-        env = hub.handle_http(
+        # Offload blocking DB / K8s / SMTP / HTTP calls to a worker thread so FastAPI's event loop stays responsive
+        env = await asyncio.to_thread(
+            hub.handle_http,
             surface=surface,
             method=request.method,
             raw_path=raw_path,
             headers=dict(request.headers),
             body=raw_body,
         )
-        return Response(content=env.body, status_code=env.status_code, headers=env.headers)
+        resp = Response(content=env.body, status_code=env.status_code, headers=env.headers)
+        for cookie_hdr in env.extra_set_cookies:
+            resp.headers.append("set-cookie", cookie_hdr)
+        return resp
 
     # Bind real class annotations (not deferred PEP 563 strings) before route registration
     # so FastAPI always injects `starlette.requests.Request` instead of a query parameter.
@@ -1102,6 +1470,7 @@ def main() -> None:  # pragma: no cover - container entrypoint running :8080, :8
     hub = ControlPlaneHub()
     portal_app = create_fastapi_surface_app(hub, surface="portal")
     admin_app = create_fastapi_surface_app(hub, surface="admin")
+    metrics_app = create_fastapi_surface_app(hub, surface="metrics")
 
     def _bg_loop() -> None:
         while True:
@@ -1116,6 +1485,11 @@ def main() -> None:  # pragma: no cover - container entrypoint running :8080, :8
         target=lambda: uvicorn.run(admin_app, host="0.0.0.0", port=8081, log_level="info"),
         daemon=True,
         name="p15-admin-8081",
+    ).start()
+    threading.Thread(
+        target=lambda: uvicorn.run(metrics_app, host="0.0.0.0", port=9091, log_level="warning"),
+        daemon=True,
+        name="p15-metrics-9091",
     ).start()
     uvicorn.run(portal_app, host="0.0.0.0", port=8080, log_level="info")
 

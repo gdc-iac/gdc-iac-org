@@ -33,6 +33,20 @@ def _strip_bucket_scheme(raw_bucket: str) -> str:
     return val.split("/", 1)[0] if "/" in val else val
 
 
+def _resolve_ca_bundle(ca_bundle: str | bool | None) -> str | bool:
+    """Resolve optional CA bundle path; fall back to system trust store if optional mount is absent."""
+    if isinstance(ca_bundle, bool):
+        return ca_bundle
+    candidate = (
+        ca_bundle
+        if isinstance(ca_bundle, str) and ca_bundle.strip()
+        else (os.getenv("AWS_CA_BUNDLE") or os.getenv("REQUESTS_CA_BUNDLE") or "")
+    ).strip()
+    if candidate and Path(candidate).is_file():
+        return candidate
+    return True
+
+
 def build_job_artifact_key(
     namespace: str,
     job_id: str,
@@ -47,14 +61,15 @@ def build_job_artifact_key(
 
 
 class DualModeStorageAdapter:
-    """Switches transparently between native Google Cloud Storage and GDC-ag S3 Object Storage.
+    """Switches transparently between GDC-ag S3 Object Storage and optional GCP Stepping-Stone GCS.
 
-    - When `s3_endpoint` (`S3_ENDPOINT`) is empty (`""`): uses `google.cloud.storage.Client()`
-      authenticated via GKE Workload Identity against `gs://<bucket>`.
-    - When `s3_endpoint` is set (e.g. `https://objectstorage.gdc.goog` on GDC-ag): uses
-      `boto3.client("s3")` (`signature_version="s3v4"`) verifying internal PKI via `AWS_CA_BUNDLE`.
-    - Supports `local_dir` strictly for hermetic unit/offline testing when neither cloud endpoint
-      is configured in local test harnesses.
+    - When `s3_endpoint` (`S3_ENDPOINT`) is set (e.g. `https://objectstorage.gdc.goog` on GDC-ag):
+      uses `boto3.client("s3")` with `signature_version="s3v4"`, path-style addressing, and
+      `when_required` checksum calculation/validation (compatible with `boto3>=1.36` against
+      GDC-ag Object Storage / RGW), verifying internal PKI via `AWS_CA_BUNDLE` when present.
+    - When `s3_endpoint` is empty (`""`): uses optional `google.cloud.storage.Client()`
+      authenticated via GKE Workload Identity against `gs://<bucket>` (strictly for GKE Stepping-Stone).
+    - Supports `local_dir` (`P15_LOCAL_OBJECT_STORE`) for hermetic unit/offline testing.
     """
 
     def __init__(
@@ -75,12 +90,7 @@ class DualModeStorageAdapter:
         self.s3_region = (
             s3_region if s3_region is not None else os.getenv("S3_REGION", "zone1")
         ).strip()
-        resolved_ca = (
-            ca_bundle
-            if ca_bundle is not None
-            else (os.getenv("AWS_CA_BUNDLE") or os.getenv("REQUESTS_CA_BUNDLE") or True)
-        )
-        self.ca_bundle: str | bool = resolved_ca
+        self.ca_bundle: str | bool = _resolve_ca_bundle(ca_bundle)
 
         env_local = os.getenv("P15_LOCAL_OBJECT_STORE", "").strip()
         self.local_dir: Path | None = (
@@ -98,19 +108,41 @@ class DualModeStorageAdapter:
                 import boto3  # type: ignore
                 from botocore.config import Config  # type: ignore
 
+                cfg_kwargs: dict[str, Any] = {
+                    "signature_version": "s3v4",
+                    "connect_timeout": 5,
+                    "read_timeout": 10,
+                    "s3": {"addressing_style": "path"},
+                    "request_checksum_calculation": "when_required",
+                    "response_checksum_validation": "when_required",
+                }
+                try:
+                    boto_cfg = Config(**cfg_kwargs)
+                except TypeError:
+                    cfg_kwargs.pop("request_checksum_calculation", None)
+                    cfg_kwargs.pop("response_checksum_validation", None)
+                    boto_cfg = Config(**cfg_kwargs)
+
                 self._s3_client = boto3.client(
                     "s3",
                     endpoint_url=self.s3_endpoint,
                     aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID") or None,
                     aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY") or None,
-                    config=Config(signature_version="s3v4", connect_timeout=5, read_timeout=10),
+                    config=boto_cfg,
                     region_name=self.s3_region,
                     verify=self.ca_bundle,
                 )
         else:
             self.mode = "gcp-gcs"
             if self._gcs_client is None:
-                from google.cloud import storage as gcs_storage  # type: ignore
+                try:
+                    from google.cloud import storage as gcs_storage  # type: ignore
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "S3_ENDPOINT is unset and optional 'google-cloud-storage' SDK is not installed. "
+                        "Set S3_ENDPOINT (e.g. https://objectstorage.gdc.goog) for GDC-ag S3 Object Storage "
+                        "or P15_LOCAL_OBJECT_STORE for local/offline mode."
+                    ) from exc
 
                 self._gcs_client = gcs_storage.Client()
 
@@ -211,8 +243,27 @@ class DualModeStorageAdapter:
             )
 
         if self.mode == "gdc-s3":
-            resp = self._s3_client.list_objects_v2(Bucket=self.bucket_name, Prefix=safe_prefix)
-            return sorted(item["Key"] for item in resp.get("Contents", []))
+            keys: list[str] = []
+            if hasattr(self._s3_client, "get_paginator"):
+                paginator = self._s3_client.get_paginator("list_objects_v2")
+                for page in paginator.paginate(Bucket=self.bucket_name, Prefix=safe_prefix):
+                    for item in page.get("Contents", []) or []:
+                        keys.append(item["Key"])
+                return sorted(keys)
+            token: str | None = None
+            while True:
+                kwargs: dict[str, Any] = {"Bucket": self.bucket_name, "Prefix": safe_prefix}
+                if token:
+                    kwargs["ContinuationToken"] = token
+                resp = self._s3_client.list_objects_v2(**kwargs)
+                for item in resp.get("Contents", []) or []:
+                    keys.append(item["Key"])
+                if not resp.get("IsTruncated"):
+                    break
+                token = resp.get("NextContinuationToken")
+                if not token:
+                    break
+            return sorted(keys)
 
         blobs = self._gcs_client.list_blobs(self.bucket_name, prefix=safe_prefix)
         return sorted(b.name for b in blobs)

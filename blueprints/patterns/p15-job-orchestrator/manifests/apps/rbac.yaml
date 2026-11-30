@@ -83,8 +83,11 @@ rules:
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   # Pod status inspection, log harvesting & zombie reaper (explicitly NO secrets or pods/exec)
   - apiGroups: [""]
-    resources: ["pods", "pods/log", "events", "services", "resourcequotas", "limitranges"]
+    resources: ["pods", "pods/log", "events", "services", "configmaps", "resourcequotas", "limitranges"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["patch"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["delete"]
@@ -152,9 +155,38 @@ subjects:
     name: argo-workflow-controller-sa
     namespace: test-project
 ---
+# Namespace-scoped Argo Workflows v3.6+ `workflowtaskresults` permission for `p15-pa-watcher-sa`
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: p15-pa-watcher-ns-role
+  namespace: test-project
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtaskresults"]
+    verbs: ["get", "list", "watch", "create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: p15-pa-watcher-ns-binding
+  namespace: test-project
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: p15-pa-watcher-ns-role
+subjects:
+  - kind: ServiceAccount
+    name: p15-pa-watcher-sa
+    namespace: test-project
+---
 # Dedicated least-privilege namespace Role for Argo Workflows HA controller & server (`Profile A`).
 # Keeps `p15-job-manager-sa` at ZERO Secret access while scoping Argo secret reads strictly to
-# named backing secrets (`p15-db-credentials`, `p15-s3-credentials`, `gdc-ca-bundle`).
+# named backing secrets (`p15-db-credentials`, `p15-s3-credentials`, `gdc-ca-bundle`, `dbs-certificates`).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -171,7 +203,7 @@ rules:
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["secrets"]
-    resourceNames: ["p15-db-credentials", "p15-s3-credentials", "gdc-ca-bundle"]
+    resourceNames: ["p15-db-credentials", "p15-s3-credentials", "gdc-ca-bundle", "dbs-certificates"]
     verbs: ["get"]
   - apiGroups: [""]
     resources: ["pods", "pods/log", "persistentvolumeclaims", "serviceaccounts"]

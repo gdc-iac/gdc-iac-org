@@ -118,9 +118,6 @@ spec:
           - configMapRef:
               name: p15-job-manager-config
               optional: true
-          - configMapRef:
-              name: p15-job-manager-gcp-config
-              optional: true
           - secretRef:
               name: p15-s3-credentials
               optional: true
@@ -169,9 +166,6 @@ spec:
           - configMapRef:
               name: p15-job-manager-config
               optional: true
-          - configMapRef:
-              name: p15-job-manager-gcp-config
-              optional: true
           - secretRef:
               name: p15-db-credentials
               optional: true
@@ -204,47 +198,18 @@ spec:
             readOnly: true
 
     - name: notify-job-manager-onexit
-      activeDeadlineSeconds: 60
-      container:
-        image: "{{workflow.parameters.worker_image}}"
-        imagePullPolicy: IfNotPresent
-        command:
-          - "python3"
-          - "-c"
-          - |
-            import json, os, urllib.request
-            ns = os.getenv("NAMESPACE", "test-project")
-            url = f"http://p15-job-portal.{ns}.svc.cluster.local:8080/healthz"
-            try:
-                with urllib.request.urlopen(url, timeout=5) as resp:
-                    print("onExit callback probe status:", resp.status)
-            except Exception as exc:
-                print(f"onExit callback warning (non-fatal): {exc}")
-        envFrom:
-          - configMapRef:
-              name: p15-job-manager-config
-              optional: true
-        securityContext:
-          allowPrivilegeEscalation: false
-          readOnlyRootFilesystem: true
-          runAsNonRoot: true
-          runAsUser: 65532
-          runAsGroup: 65532
-          capabilities:
-            drop:
-              - ALL
-        resources:
-          requests:
-            cpu: 50m
-            memory: 64Mi
-          limits:
-            cpu: 200m
-            memory: 128Mi
-        volumeMounts:
-          - name: tmp
-            mountPath: /tmp
-          - name: appuser-home
-            mountPath: /home/appuser
+      http:
+        url: "http://p15-job-portal.test-project.svc.cluster.local:8080/api/v1/webhooks/argo-onexit"
+        method: POST
+        headers:
+          - name: Content-Type
+            value: application/json
+          - name: X-P15-Webhook-Secret
+            valueFrom:
+              secretKeyRef:
+                name: p15-session-and-webhook-secrets
+                key: WEBHOOK_HMAC_SECRET
+        body: '{"run_id":"{{workflow.name}}","job_id":"{{workflow.parameters.job_id}}","namespace":"{{workflow.namespace}}","phase":"{{workflow.status}}"}'
 ---
 apiVersion: argoproj.io/v1alpha1
 kind: CronWorkflow

@@ -14,22 +14,41 @@
 # limitations under the License.
 */ -}}
 {{- define "p15-job-orchestrator.namespace" -}}
-{{- coalesce .Values.namespace .Values.global.namespace .Release.Namespace -}}
+{{- $global := .Values.global | default dict -}}
+{{- coalesce .Values.namespace $global.namespace .Release.Namespace -}}
 {{- end -}}
 
 {{- define "p15-job-orchestrator.projectId" -}}
-{{- default "test-project" .Values.global.projectId -}}
+{{- $global := .Values.global | default dict -}}
+{{- default "test-project" $global.projectId -}}
 {{- end -}}
 
 {{- define "p15-job-orchestrator.registry" -}}
-{{- coalesce .Values.registry .Values.global.registry "harbor.gdc.local/blueprint-images" -}}
+{{- $global := .Values.global | default dict -}}
+{{- coalesce .Values.registry $global.registry "harbor.gdc.local/blueprint-images" -}}
 {{- end -}}
 
 {{- define "p15-job-orchestrator.labels" -}}
+{{- $global := .Values.global | default dict -}}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/part-of: p15-job-orchestrator
 helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
-{{- if .Values.global.commonLabels }}
-{{ toYaml .Values.global.commonLabels }}
+{{- if $global.commonLabels }}
+{{ toYaml $global.commonLabels }}
+{{- end }}
+{{- end -}}
+
+{{- define "p15-job-orchestrator.imagePullSecrets" -}}
+{{- $global := .Values.global | default dict -}}
+{{- $secrets := $global.imagePullSecrets | default list -}}
+{{- if $secrets }}
+imagePullSecrets:
+{{- range $s := $secrets }}
+{{- if kindIs "map" $s }}
+  - name: {{ $s.name | quote }}
+{{- else }}
+  - name: {{ $s | toString | quote }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end -}}

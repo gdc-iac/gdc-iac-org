@@ -22,7 +22,7 @@ metadata:
   namespace: test-project # kpt-set: ${namespace}
   labels:
     app.kubernetes.io/part-of: p15-job-orchestrator
-    project: my-gdc-project
+    project: test-project
 spec:
   description: "Immutable 400-day retention-locked ledger, WAL, and audit archive for p15-job-orchestrator"
   location: "zone1"

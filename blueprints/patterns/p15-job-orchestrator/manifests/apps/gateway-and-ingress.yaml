@@ -13,9 +13,9 @@
 # limitations under the License.
 
 # Stage 5 Workload Cluster (`USER_CLUSTER_KUBECONFIG`):
-# Sovereign PKI `Certificate` (`ClusterIssuer/gdc-ca-issuer`), Kubernetes `Gateway`,
-# split `HTTPRoute`s isolating `jobs.gdc.local` (`:8080` Portal) from `admin.jobs.gdc.local`
-# (`:8081` PA Admin Console) with `X-Forwarded-Proto: https`, and optional internal `LoadBalancer`.
+# Sovereign PKI `Certificate` (`ClusterIssuer/gdc-ca-issuer`), GDCag Kubernetes `Gateway`
+# (`gdc-gateway-class`), and split `HTTPRoute`s isolating `jobs.gdc.local` (`:8080` Portal)
+# from `admin.jobs.gdc.local` (`:8081` PA Admin Console) with `X-Forwarded-Proto: https`.
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -41,14 +41,25 @@ metadata:
   namespace: test-project
   labels:
     app.kubernetes.io/part-of: p15-job-orchestrator
-  annotations:
-    networking.gke.io/load-balancer-type: "Internal"
 spec:
-  gatewayClassName: gke-l7-rilb
+  gatewayClassName: gdc-gateway-class
   listeners:
-    - name: https-portal-and-admin
+    - name: https-portal
       protocol: HTTPS
       port: 443
+      hostname: "jobs.gdc.local"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: p15-jobs-tls-secret
+            kind: Secret
+      allowedRoutes:
+        namespaces:
+          from: Same
+    - name: https-admin
+      protocol: HTTPS
+      port: 443
+      hostname: "admin.jobs.gdc.local"
       tls:
         mode: Terminate
         certificateRefs:
@@ -70,6 +81,7 @@ spec:
   parentRefs:
     - name: p15-jobs-gateway
       namespace: test-project
+      sectionName: https-portal
   hostnames:
     - "jobs.gdc.local"
   rules:
@@ -99,6 +111,7 @@ spec:
   parentRefs:
     - name: p15-jobs-gateway
       namespace: test-project
+      sectionName: https-admin
   hostnames:
     - "admin.jobs.gdc.local"
   rules:
@@ -115,27 +128,3 @@ spec:
       backendRefs:
         - name: p15-job-admin
           port: 8081
----
-# Optional Internal L4 LoadBalancer Service for clusters where Gateway API controllers are not active.
-apiVersion: v1
-kind: Service
-metadata:
-  name: p15-jobs-internal-lb
-  namespace: test-project
-  labels:
-    app.kubernetes.io/part-of: p15-job-orchestrator
-  annotations:
-    networking.gke.io/load-balancer-type: "Internal"
-spec:
-  type: LoadBalancer
-  selector:
-    app: p15-job-manager
-  ports:
-    - name: portal
-      port: 8080
-      targetPort: 8080
-      protocol: TCP
-    - name: admin
-      port: 8081
-      targetPort: 8081
-      protocol: TCP

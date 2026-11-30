@@ -264,55 +264,60 @@ Pattern 15 ships five built-in sink types (`portal-feed` enabled automatically o
 
 #### Option A: Declarative Registration via `chart/values.yaml`
 
+`notifications.allowedHosts` accepts either a YAML list or a comma-separated string, and `notifications.sinks` is wired into `ConfigMap/p15-job-manager-config` (`BOOTSTRAP_NOTIFICATION_SINKS_JSON`) so `p15-job-manager` registers every declarative sink at startup. Secret env references (`*_env`) must reference `WEBHOOK_HMAC_SECRET` or `P15_SINK_*` / `P15_NOTIFY_*` environment variables projected from Kubernetes Secrets (never raw secrets in `values.yaml`):
+
 ```yaml
 notifications:
-  caBundlePath: /etc/gdc-certs/ca.crt
   allowedHosts:
     - ops-hooks.corp.internal
     - smtp-relay.corp.internal
     - mattermost.corp.internal
     - itsm.corp.internal
+  dedupWindowSeconds: 900
+  rateLimitPerMinute: 30
+  quietHoursUtc: ""
   sinks:
     - name: corp-generic-webhook
       type: generic-webhook
       url: https://ops-hooks.corp.internal/v1/p15-events
-      hmacSecretRef:
-        secretName: p15-notif-sink-secrets
-        key: HMAC_SIGNING_SECRET
+      hmac_secret_env: WEBHOOK_HMAC_SECRET
+      events:
+        - OnFailure
+        - OnSLAExceeded
+        - OnApprovalRequired
+        - OnCircuitBreakerOpen
 
     - name: corp-smtp-relay
       type: smtp-relay
-      host: smtp-relay.corp.internal
-      port: 587
-      starttls: true
+      url: smtp://smtp-relay.corp.internal:587
       sender: p15-jobs@corp.internal
       recipients:
         - app-ops-team@corp.internal
-      username: svc_p15_smtp
-      passwordSecretRef:
-        secretName: p15-notif-sink-secrets
-        key: SMTP_PASSWORD
+      smtp_user: svc_p15_smtp
+      smtp_password_env: P15_SINK_SMTP_PASSWORD
+      ca_bundle: /etc/gdc-certs/ca.crt
+      events:
+        - OnFailure
+        - OnCircuitBreakerOpen
 
     - name: self-hosted-chat
       type: chat-webhook
       # Works with self-hosted Mattermost, Rocket.Chat, Element/Matrix webhook bridges, etc.
       url: https://mattermost.corp.internal/hooks/p15-ops-channel
-      messageFormat: markdown
+      preset: mattermost
+      hmac_secret_env: WEBHOOK_HMAC_SECRET
 
     - name: enterprise-itsm-ticket
       type: itsm-webhook
       # Illustrative ITSM webhook mapping (compatible with ServiceNow Table/Scripted REST API,
       # Jira Service Management incoming webhooks, BMC Remedy REST, or custom ticket gateways)
       url: https://itsm.corp.internal/api/v1/incidents
-      authHeaderSecretRef:
-        secretName: p15-notif-sink-secrets
-        key: ITSM_API_TOKEN
-      fieldMap:
-        short_description: "{{summary}}"
-        severity_code: "{{severity}}"
-        correlation_id: "{{dedup_key}}"
-        configuration_item: "{{namespace}}/{{job_id}}"
-        work_notes: "{{details_markdown}}"
+      hmac_secret_env: P15_SINK_ITSM_HMAC_SECRET
+      field_mapping:
+        short_description: "summary"
+        severity_code: "severity"
+        configuration_item: "job_name"
+        work_notes: "details"
 ```
 
 #### Option B: Dynamic Namespace Sink Registration via `:8080` REST API

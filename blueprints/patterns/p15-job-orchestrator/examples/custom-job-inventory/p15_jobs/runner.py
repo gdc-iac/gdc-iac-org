@@ -122,6 +122,29 @@ def discover_live_k8s_services(namespace: str) -> list[dict[str, Any]] | None:
     return assets or None
 
 
+def _resolve_shard_key(shard_key: str) -> str:
+    """Resolve Profile B Indexed Job `JOB_COMPLETION_INDEX` against `SHARD_KEYS_JSON` cleanly."""
+    raw = (shard_key or "all").strip()
+    if raw == "indexed":
+        raw_list = os.getenv("SHARD_KEYS_JSON", "").strip()
+        raw_idx = os.getenv("JOB_COMPLETION_INDEX", "0").strip()
+        try:
+            shards = json.loads(raw_list) if raw_list else ["all"]
+            idx = int(raw_idx)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid Indexed Job shard configuration: {exc}") from exc
+        if not isinstance(shards, list) or not shards or idx < 0 or idx >= len(shards):
+            raise ValueError(
+                f"JOB_COMPLETION_INDEX={raw_idx!r} out of bounds for SHARD_KEYS_JSON={raw_list!r}"
+            )
+        raw = str(shards[idx]).strip()
+    if "," in raw or not raw:
+        raise ValueError(
+            f"Invalid --shard-key {raw!r}: must be a single shard identifier (use Kubernetes Indexed Jobs for multi-shard fan-out)"
+        )
+    return raw
+
+
 def run_inventory_audit_job(
     mode: str,
     job_id: str,
@@ -143,6 +166,12 @@ def run_inventory_audit_job(
         )
     if not job_id.strip() or not run_id.strip():
         raise ValueError("--job-id and --run-id must be non-empty")
+
+    shard_key = _resolve_shard_key(shard_key)
+    if enforcement_mode == "auto-remediate":
+        enforcement_mode = "enforce"
+    if enforcement_mode not in ("audit", "dry-run", "hitl-approval", "enforce"):
+        raise ValueError(f"Invalid enforcement_mode: {enforcement_mode!r}")
 
     t0 = time.monotonic()
     now = datetime.now(timezone.utc)
@@ -260,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--enforcement-mode",
         default="audit",
-        choices=["audit", "dry-run", "hitl-approval", "enforce"],
+        choices=["audit", "dry-run", "hitl-approval", "enforce", "auto-remediate"],
     )
     parser.add_argument("--output-file", default=str(DEFAULT_RESULT_PATH))
 

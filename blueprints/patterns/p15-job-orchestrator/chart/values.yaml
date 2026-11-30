@@ -23,20 +23,40 @@ global:
 namespace: ""
 registry: ""
 
+# Control-plane execution gates:
+# - Stage 1/2 Global API (`GLOBAL_KUBECONFIG`): set `gdc.enabled=true`, `gdc.global.enabled=true`, `gdc.zonal.enabled=false`, `apps.enabled=false`
+# - Stage 2 Zonal Management API (`MANAGEMENT_KUBECONFIG`): set `gdc.enabled=true`, `gdc.global.enabled=false`, `gdc.zonal.enabled=true`, `apps.enabled=false`
+# - Stage 5 User Cluster (`USER_CLUSTER_KUBECONFIG`): default `gdc.enabled=false`, `apps.enabled=true`
 gdc:
   enabled: false
+  global:
+    enabled: true
+  zonal:
+    enabled: true
   failover:
-    enabled: false
+    enabled: false # Day-2 manual failover trigger; must remain false during normal sync
   db:
     name: "p15-jobs-db"
+    createSecret: true
+    isDeleted: false # Set true before deleting/uninstalling DBCluster (GDCag deletion protection)
     version: "15"
     cpu: 2
     memory: "8Gi"
     diskSize: "100Gi"
     base64EncodedPassword: "Q0hBTkdFX01FX0RCX0FETUlOX1BBU1NXT1JE"
+    backupPlan:
+      enabled: true
+      name: ""
+      backupRepository: ""
+      backupRetainDays: 14
+      paused: false
+      PITREnabled: false
 
 apps:
   enabled: true
+
+priorityClasses:
+  enabled: true # Set false on Shared Clusters if tenant lacks cluster-scoped PriorityClass RBAC
 
 engine:
   mode: "argo" # "argo" (Profile A: Standard Cluster HA) or "k8s-native" (Profile B: Shared Cluster 0 CRDs)
@@ -67,19 +87,25 @@ auth:
   oidcJwksUrl: "http://keycloak.p12-keycloak.svc.cluster.local:80/realms/gdc-jobs-realm/protocol/openid-connect/certs"
   oidcClientId: "p15-job-portal"
   oidcAdminClientId: "p15-job-admin"
+  oidcAudience: ""
 
 database:
   host: "p15-jobs-db"
+  tlsCaSecretName: "dbs-certificates"
+  tlsCaSecretKey: "" # Defaults to dbs-pg-cert-<gdc.db.name> (GDCag DBS convention)
 
 storage:
   bucketName: "p15-jobs-ledger"
   s3Endpoint: "https://objectstorage.gdc.goog"
   s3Region: "zone1"
   retentionDays: 400
-  gcpServiceAccount: ""
 
 notifications:
-  allowedHosts: "webhooks.gdc.local,smtp.gdc.local,chat.gdc.local,itsm.gdc.local"
+  allowedHosts:
+    - "webhooks.gdc.local"
+    - "smtp.gdc.local"
+    - "chat.gdc.local"
+    - "itsm.gdc.local"
   allowHttpEmulationSinks: false
   dedupWindowSeconds: 900
   rateLimitPerMinute: 30
@@ -101,5 +127,8 @@ gateway:
   adminDomain: "admin.jobs.gdc.local"
   tlsSecretName: "p15-jobs-tls-secret"
   clusterIssuer: "gdc-ca-issuer"
+  adminAllowedNamespaces:
+    - "gdc-gateway-system"
+    - "platform-admin"
   internalLoadBalancer:
     enabled: false

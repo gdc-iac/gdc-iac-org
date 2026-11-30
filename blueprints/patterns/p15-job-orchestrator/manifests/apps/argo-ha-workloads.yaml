@@ -69,6 +69,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: SSL_CERT_FILE
+              value: /etc/gdc-certs/ca.crt
+            - name: AWS_CA_BUNDLE
+              value: /etc/gdc-certs/ca.crt
+            - name: PGSSLROOTCERT
+              value: /etc/db-tls/ca.crt
           ports:
             - name: metrics
               containerPort: 9090
@@ -106,9 +112,26 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: gdc-certs
+              mountPath: /etc/gdc-certs
+              readOnly: true
+            - name: db-tls
+              mountPath: /etc/db-tls
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: gdc-certs
+          secret:
+            secretName: gdc-ca-bundle
+            optional: true
+        - name: db-tls
+          secret:
+            secretName: dbs-certificates
+            optional: true
+            items:
+              - key: dbs-pg-cert-p15-jobs-db
+                path: ca.crt
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -190,6 +213,11 @@ spec:
             - "--managed-namespace=test-project"
             - "--auth-mode=client"
             - "--secure=true"
+          env:
+            - name: SSL_CERT_FILE
+              value: /etc/gdc-certs/ca.crt
+            - name: PGSSLROOTCERT
+              value: /etc/db-tls/ca.crt
           ports:
             - name: web
               containerPort: 2746
@@ -229,9 +257,26 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: gdc-certs
+              mountPath: /etc/gdc-certs
+              readOnly: true
+            - name: db-tls
+              mountPath: /etc/db-tls
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: gdc-certs
+          secret:
+            secretName: gdc-ca-bundle
+            optional: true
+        - name: db-tls
+          secret:
+            secretName: dbs-certificates
+            optional: true
+            items:
+              - key: dbs-pg-cert-p15-jobs-db
+                path: ca.crt
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

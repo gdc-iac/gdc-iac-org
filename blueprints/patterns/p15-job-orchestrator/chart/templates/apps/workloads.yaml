@@ -13,10 +13,53 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 */ -}}
-{{- if .Values.apps.enabled }}
+{{- $apps := .Values.apps | default dict -}}
+{{- if $apps.enabled }}
 {{- $ns := include "p15-job-orchestrator.namespace" . -}}
 {{- $projectId := include "p15-job-orchestrator.projectId" . -}}
 {{- $registry := include "p15-job-orchestrator.registry" . -}}
+{{- $gdc := .Values.gdc | default dict -}}
+{{- $gdcDb := $gdc.db | default dict -}}
+{{- $dbName := $gdcDb.name | default "p15-jobs-db" -}}
+{{- $engine := .Values.engine | default dict -}}
+{{- $engineMode := $engine.mode | default "argo" -}}
+{{- $gitopsMode := $engine.gitopsMode | default "direct-apply" -}}
+{{- $argo := $engine.argo | default dict -}}
+{{- $argoVersion := $argo.version | default "v3.6.2" -}}
+{{- $argoControllerReplicas := $argo.controllerReplicas | default 2 -}}
+{{- $argoServerReplicas := $argo.serverReplicas | default 2 -}}
+{{- $argoParallelism := $argo.parallelism | default 10 -}}
+{{- $argoArchiveTTL := $argo.archiveTTL | default "90d" -}}
+{{- $argoMaxOpenConns := $argo.maxOpenConns | default 15 -}}
+{{- $jm := .Values.jobManager | default dict -}}
+{{- $auth := .Values.auth | default dict -}}
+{{- $database := .Values.database | default dict -}}
+{{- $dbHost := ($database.host | default $dbName) | trimSuffix ":5432" -}}
+{{- $dbCaSecretName := $database.tlsCaSecretName | default "dbs-certificates" -}}
+{{- $dbCaSecretKey := $database.tlsCaSecretKey | default (printf "dbs-pg-cert-%s" $dbName) -}}
+{{- $storage := .Values.storage | default dict -}}
+{{- $s3Endpoint := $storage.s3Endpoint | default "https://objectstorage.gdc.goog" -}}
+{{- $bucketName := $storage.bucketName | default "p15-jobs-ledger" -}}
+{{- $s3Region := $storage.s3Region | default "zone1" -}}
+{{- $notif := .Values.notifications | default dict -}}
+{{- $allowedHostsRaw := $notif.allowedHosts | default "" -}}
+{{- $allowedHostsCsv := "" -}}
+{{- if kindIs "slice" $allowedHostsRaw -}}
+  {{- $allowedHostsCsv = join "," $allowedHostsRaw -}}
+{{- else -}}
+  {{- $allowedHostsCsv = $allowedHostsRaw | toString -}}
+{{- end -}}
+{{- $sinksJson := ($notif.sinks | default list) | toJson -}}
+{{- $events := .Values.events | default dict -}}
+{{- $kafka := $events.kafka | default dict -}}
+{{- $gateway := .Values.gateway | default dict -}}
+{{- $ilb := $gateway.internalLoadBalancer | default dict -}}
+{{- $adminAllowedNs := $gateway.adminAllowedNamespaces | default (list "gdc-gateway-system" "platform-admin") -}}
+{{- $pcCfg := .Values.priorityClasses | default dict -}}
+{{- $pcEnabled := true -}}
+{{- if hasKey $pcCfg "enabled" -}}
+  {{- $pcEnabled = $pcCfg.enabled -}}
+{{- end -}}
 apiVersion: v1
 kind: ResourceQuota
 metadata:
@@ -66,10 +109,9 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
-  {{- with .Values.storage.gcpServiceAccount }}
-  annotations:
-    iam.gke.io/gcp-service-account: {{ . | quote }}
-  {{- end }}
+{{- with (include "p15-job-orchestrator.imagePullSecrets" .) }}
+{{ . }}
+{{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -78,10 +120,9 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
-  {{- with .Values.storage.gcpServiceAccount }}
-  annotations:
-    iam.gke.io/gcp-service-account: {{ . | quote }}
-  {{- end }}
+{{- with (include "p15-job-orchestrator.imagePullSecrets" .) }}
+{{ . }}
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -100,6 +141,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods", "pods/log", "events", "services", "configmaps", "resourcequotas", "limitranges"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["patch"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["delete"]
@@ -173,35 +217,38 @@ metadata:
 data:
   PROJECT_ID: {{ $projectId | quote }}
   NAMESPACE: {{ $ns | quote }}
-  ENGINE_MODE: {{ .Values.engine.mode | quote }}
-  GITOPS_MODE: {{ .Values.engine.gitopsMode | quote }}
-  ALLOW_SIMULATED_OIDC: {{ .Values.auth.allowSimulatedOidc | quote }}
-  COOKIE_SECURE: {{ .Values.auth.cookieSecure | quote }}
-  ALLOW_HTTP_EMULATION_SINKS: {{ .Values.notifications.allowHttpEmulationSinks | quote }}
-  REQUIRE_FOUR_EYES_APPROVAL: {{ .Values.jobManager.requireFourEyesApproval | quote }}
+  ENGINE_MODE: {{ $engineMode | quote }}
+  GITOPS_MODE: {{ $gitopsMode | quote }}
+  ENABLE_PRIORITY_CLASSES: {{ $pcEnabled | quote }}
+  ALLOW_SIMULATED_OIDC: {{ ($auth.allowSimulatedOidc | default "false") | quote }}
+  COOKIE_SECURE: {{ ($auth.cookieSecure | default true) | quote }}
+  ALLOW_HTTP_EMULATION_SINKS: {{ ($notif.allowHttpEmulationSinks | default false) | quote }}
+  REQUIRE_FOUR_EYES_APPROVAL: {{ ($jm.requireFourEyesApproval | default true) | quote }}
   ALLOWED_REGISTRY_PREFIXES: {{ printf "%s/" $registry | quote }}
   APPROVED_TEMPLATES: "gdc-standard-job-runner-v1"
-  ALLOWED_NOTIFICATION_HOSTS: {{ .Values.notifications.allowedHosts | quote }}
-  CORS_ALLOWED_ORIGINS: {{ printf "https://%s,https://%s" .Values.gateway.portalDomain .Values.gateway.adminDomain | quote }}
+  ALLOWED_NOTIFICATION_HOSTS: {{ $allowedHostsCsv | quote }}
+  BOOTSTRAP_NOTIFICATION_SINKS_JSON: {{ $sinksJson | quote }}
+  CORS_ALLOWED_ORIGINS: {{ printf "https://%s,https://%s" ($gateway.portalDomain | default "jobs.gdc.local") ($gateway.adminDomain | default "admin.jobs.gdc.local") | quote }}
   GDC_CA_BUNDLE: "/etc/gdc-certs/ca.crt"
   AWS_CA_BUNDLE: "/etc/gdc-certs/ca.crt"
-  OIDC_ISSUER: {{ .Values.auth.oidcIssuer | quote }}
-  OIDC_JWKS_URL: {{ .Values.auth.oidcJwksUrl | quote }}
-  OIDC_CLIENT_ID: {{ .Values.auth.oidcClientId | quote }}
-  OIDC_ADMIN_CLIENT_ID: {{ .Values.auth.oidcAdminClientId | quote }}
-  BUCKET_NAME: {{ .Values.storage.bucketName | quote }}
-  S3_ENDPOINT: {{ .Values.storage.s3Endpoint | quote }}
-  S3_REGION: {{ .Values.storage.s3Region | quote }}
-  MAX_SHARDS_PER_RUN: {{ .Values.jobManager.maxShardsPerRun | quote }}
-  MIN_AO_CRON_INTERVAL_MINUTES: {{ .Values.jobManager.minAoCronIntervalMinutes | quote }}
-  DEFAULT_MAX_ACTIONS_PER_RUN: {{ .Values.jobManager.maxActionsPerRun | quote }}
-  DEFAULT_COOLDOWN_SECONDS: {{ .Values.jobManager.cooldownSeconds | quote }}
-  CONSECUTIVE_FAILURE_THRESHOLD: {{ .Values.jobManager.consecutiveFailureThreshold | quote }}
-  DEDUP_WINDOW_SECONDS: {{ .Values.notifications.dedupWindowSeconds | quote }}
-  SINK_RATE_LIMIT_PER_MINUTE: {{ .Values.notifications.rateLimitPerMinute | quote }}
-  QUIET_HOURS_UTC: {{ .Values.notifications.quietHoursUtc | quote }}
-  KAFKA_ENABLED: {{ .Values.events.kafka.enabled | quote }}
-  KAFKA_BOOTSTRAP_SERVERS: {{ .Values.events.kafka.bootstrapServers | quote }}
+  OIDC_ISSUER: {{ ($auth.oidcIssuer | default "https://keycloak.gdc.local/realms/gdc-jobs-realm") | quote }}
+  OIDC_JWKS_URL: {{ ($auth.oidcJwksUrl | default "http://keycloak.p12-keycloak.svc.cluster.local:80/realms/gdc-jobs-realm/protocol/openid-connect/certs") | quote }}
+  OIDC_CLIENT_ID: {{ ($auth.oidcClientId | default "p15-job-portal") | quote }}
+  OIDC_ADMIN_CLIENT_ID: {{ ($auth.oidcAdminClientId | default "p15-job-admin") | quote }}
+  OIDC_AUDIENCE: {{ ($auth.oidcAudience | default "") | quote }}
+  BUCKET_NAME: {{ $bucketName | quote }}
+  S3_ENDPOINT: {{ $s3Endpoint | quote }}
+  S3_REGION: {{ $s3Region | quote }}
+  MAX_SHARDS_PER_RUN: {{ ($jm.maxShardsPerRun | default 50) | quote }}
+  MIN_AO_CRON_INTERVAL_MINUTES: {{ ($jm.minAoCronIntervalMinutes | default 5) | quote }}
+  DEFAULT_MAX_ACTIONS_PER_RUN: {{ ($jm.maxActionsPerRun | default 5) | quote }}
+  DEFAULT_COOLDOWN_SECONDS: {{ ($jm.cooldownSeconds | default 3600) | quote }}
+  CONSECUTIVE_FAILURE_THRESHOLD: {{ ($jm.consecutiveFailureThreshold | default 5) | quote }}
+  DEDUP_WINDOW_SECONDS: {{ ($notif.dedupWindowSeconds | default 900) | quote }}
+  SINK_RATE_LIMIT_PER_MINUTE: {{ ($notif.rateLimitPerMinute | default 30) | quote }}
+  QUIET_HOURS_UTC: {{ ($notif.quietHoursUtc | default "") | quote }}
+  KAFKA_ENABLED: {{ ($kafka.enabled | default false) | quote }}
+  KAFKA_BOOTSTRAP_SERVERS: {{ ($kafka.bootstrapServers | default "kafka-headless.platform-events.svc.cluster.local:9092") | quote }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -213,7 +260,7 @@ metadata:
 data:
   gdc-standard-job-runner-v1.yaml: |
     name: gdc-standard-job-runner-v1
-    workerImage: {{ $registry }}/p15-reference-worker:{{ .Values.jobManager.workerImageTag }}
+    workerImage: {{ $registry }}/p15-reference-worker:{{ $jm.workerImageTag | default "v1.0.0" }}
     modes:
       - batch-watermarked-rollup
       - monitor-platform-hygiene
@@ -228,7 +275,7 @@ metadata:
     app: p15-job-manager
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.jobManager.replicas }}
+  replicas: {{ $jm.replicas | default 2 }}
   selector:
     matchLabels:
       app: p15-job-manager
@@ -239,6 +286,12 @@ spec:
         {{- include "p15-job-orchestrator.labels" . | nindent 8 }}
     spec:
       serviceAccountName: p15-job-manager-sa
+      {{- if $pcEnabled }}
+      priorityClassName: p15-pa-critical
+      {{- end }}
+      {{- with (include "p15-job-orchestrator.imagePullSecrets" .) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -257,7 +310,7 @@ spec:
                 topologyKey: kubernetes.io/hostname
       containers:
         - name: job-manager
-          image: {{ $registry }}/p15-job-manager:{{ .Values.jobManager.imageTag }}
+          image: {{ $registry }}/p15-job-manager:{{ $jm.imageTag | default "v1.0.0" }}
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -358,8 +411,11 @@ spec:
             optional: true
         - name: db-tls
           secret:
-            secretName: dbs-certificates
+            secretName: {{ $dbCaSecretName | quote }}
             optional: true
+            items:
+              - key: {{ $dbCaSecretKey | quote }}
+                path: ca.crt
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -417,8 +473,8 @@ spec:
   ports:
     - name: metrics
       port: 9091
-      targetPort: 8080
-{{- if .Values.gateway.enabled }}
+      targetPort: 9091
+{{- if $gateway.enabled }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -428,40 +484,40 @@ metadata:
   labels:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 spec:
-  secretName: {{ .Values.gateway.tlsSecretName }}
+  secretName: {{ $gateway.tlsSecretName | default "p15-jobs-tls-secret" }}
   dnsNames:
-    - {{ .Values.gateway.portalDomain | quote }}
-    - {{ .Values.gateway.adminDomain | quote }}
+    - {{ ($gateway.portalDomain | default "jobs.gdc.local") | quote }}
+    - {{ ($gateway.adminDomain | default "admin.jobs.gdc.local") | quote }}
   issuerRef:
-    name: {{ .Values.gateway.clusterIssuer }}
+    name: {{ $gateway.clusterIssuer | default "gdc-ca-issuer" }}
     kind: ClusterIssuer
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
-  name: {{ .Values.gateway.name }}
+  name: {{ $gateway.name | default "p15-jobs-gateway" }}
   namespace: {{ $ns }}
   labels:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 spec:
-  gatewayClassName: {{ .Values.gateway.className }}
+  gatewayClassName: {{ $gateway.className | default "gdc-gateway-class" }}
   listeners:
     - name: https-portal
       protocol: HTTPS
       port: 443
-      hostname: {{ .Values.gateway.portalDomain | quote }}
+      hostname: {{ ($gateway.portalDomain | default "jobs.gdc.local") | quote }}
       tls:
         mode: Terminate
         certificateRefs:
-          - name: {{ .Values.gateway.tlsSecretName }}
+          - name: {{ $gateway.tlsSecretName | default "p15-jobs-tls-secret" }}
     - name: https-admin
       protocol: HTTPS
       port: 443
-      hostname: {{ .Values.gateway.adminDomain | quote }}
+      hostname: {{ ($gateway.adminDomain | default "admin.jobs.gdc.local") | quote }}
       tls:
         mode: Terminate
         certificateRefs:
-          - name: {{ .Values.gateway.tlsSecretName }}
+          - name: {{ $gateway.tlsSecretName | default "p15-jobs-tls-secret" }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -472,10 +528,10 @@ metadata:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 spec:
   parentRefs:
-    - name: {{ .Values.gateway.name }}
+    - name: {{ $gateway.name | default "p15-jobs-gateway" }}
       sectionName: https-portal
   hostnames:
-    - {{ .Values.gateway.portalDomain | quote }}
+    - {{ ($gateway.portalDomain | default "jobs.gdc.local") | quote }}
   rules:
     - filters:
         - type: RequestHeaderModifier
@@ -496,10 +552,10 @@ metadata:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 spec:
   parentRefs:
-    - name: {{ .Values.gateway.name }}
+    - name: {{ $gateway.name | default "p15-jobs-gateway" }}
       sectionName: https-admin
   hostnames:
-    - {{ .Values.gateway.adminDomain | quote }}
+    - {{ ($gateway.adminDomain | default "admin.jobs.gdc.local") | quote }}
   rules:
     - filters:
         - type: RequestHeaderModifier
@@ -511,15 +567,13 @@ spec:
         - name: p15-job-admin
           port: 8081
 {{- end }}
-{{- if .Values.gateway.internalLoadBalancer.enabled }}
+{{- if $ilb.enabled }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: p15-job-portal-ilb
   namespace: {{ $ns }}
-  annotations:
-    networking.gke.io/load-balancer-type: "Internal"
   labels:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 spec:
@@ -545,13 +599,39 @@ spec:
     - Ingress
     - Egress
   ingress:
-    - ports:
+    # Portal (:8080) and Argo Server (:2746) ingress from Gateway / same namespace
+    - from:
+        - podSelector: {}
+        {{- range $gwNs := $adminAllowedNs }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $gwNs | quote }}
+        {{- end }}
+      ports:
         - protocol: TCP
           port: 8080
         - protocol: TCP
-          port: 8081
+          port: 2746
+    # PA Platform Admin Console (:8081) strictly restricted to explicit Gateway / PA Admin namespaces
+    - from:
+        - podSelector:
+            matchLabels:
+              app: p15-job-manager
+        {{- range $admNs := $adminAllowedNs }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $admNs | quote }}
+        {{- end }}
+      ports:
         - protocol: TCP
-          port: 8085
+          port: 8081
+    # Prometheus metrics scraping (:9090 workflow-controller, :9091 p15-job-manager) strictly from platform-obs / same namespace
+    - from:
+        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: platform-obs
+      ports:
         - protocol: TCP
           port: 9090
         - protocol: TCP
@@ -563,18 +643,30 @@ spec:
         - protocol: TCP
           port: 53
         - protocol: TCP
+          port: 80
+        - protocol: TCP
           port: 443
         - protocol: TCP
-          port: 6443
+          port: 465
+        - protocol: TCP
+          port: 587
+        - protocol: TCP
+          port: 2746
         - protocol: TCP
           port: 5432
         - protocol: TCP
+          port: 6443
+        - protocol: TCP
           port: 8080
+        {{- if $kafka.enabled }}
+        - protocol: TCP
+          port: 9092
+        {{- end }}
+        {{- if $notif.allowHttpEmulationSinks }}
         - protocol: TCP
           port: 8085
-        - protocol: TCP
-          port: 587
-{{- if eq .Values.engine.mode "argo" }}
+        {{- end }}
+{{- if $pcEnabled }}
 ---
 apiVersion: scheduling.k8s.io/v1
 kind: PriorityClass
@@ -605,6 +697,8 @@ metadata:
 value: 10000
 globalDefault: false
 description: "Preemptible low-priority tier for large AO batch and backfill jobs."
+{{- end }}
+{{- if eq $engineMode "argo" }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -613,6 +707,9 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+{{- with (include "p15-job-orchestrator.imagePullSecrets" .) }}
+{{ . }}
+{{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -621,10 +718,9 @@ metadata:
   namespace: {{ $ns }}
   labels:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
-  {{- with .Values.storage.gcpServiceAccount }}
-  annotations:
-    iam.gke.io/gcp-service-account: {{ . | quote }}
-  {{- end }}
+{{- with (include "p15-job-orchestrator.imagePullSecrets" .) }}
+{{ . }}
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -664,6 +760,35 @@ roleRef:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
+  name: p15-pa-watcher-ns-role
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+rules:
+  # Required by Argo Workflows v3.6+ `argoexec` Emissary executor to report step status/outputs
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtaskresults"]
+    verbs: ["get", "list", "watch", "create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: p15-pa-watcher-ns-binding
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: p15-pa-watcher-sa
+    namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: p15-pa-watcher-ns-role
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
   name: p15-argo-workflow-controller-{{ $ns }}
   namespace: {{ $ns }}
   labels:
@@ -677,7 +802,7 @@ rules:
     verbs: ["create", "patch"]
   - apiGroups: [""]
     resources: ["secrets"]
-    resourceNames: ["p15-db-credentials", "p15-s3-credentials", "gdc-ca-bundle"]
+    resourceNames: ["p15-db-credentials", "p15-s3-credentials", "gdc-ca-bundle", {{ $dbCaSecretName | quote }}]
     verbs: ["get"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
@@ -710,8 +835,7 @@ metadata:
   labels:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 data:
-  executorImage: {{ printf "%s/argoexec:%s" $registry .Values.engine.argo.version | quote }}
-  parallelism: {{ .Values.engine.argo.parallelism | quote }}
+  parallelism: {{ $argoParallelism | quote }}
   workflowDefaults: |
     spec:
       ttlStrategy:
@@ -730,32 +854,30 @@ data:
           type: RuntimeDefault
   artifactRepository: |
     archiveLogs: true
-{{- if .Values.storage.s3Endpoint }}
     s3:
-      bucket: {{ .Values.storage.bucketName }}
-      endpoint: {{ replace "https://" "" (replace "http://" "" .Values.storage.s3Endpoint) }}
+      bucket: {{ $bucketName | trimPrefix "s3://" }}
+      endpoint: {{ replace "https://" "" (replace "http://" "" $s3Endpoint) }}
       insecure: false
-      region: {{ .Values.storage.s3Region }}
+      region: {{ $s3Region }}
+      caSecret:
+        name: gdc-ca-bundle
+        key: ca.crt
       accessKeySecret:
         name: p15-s3-credentials
         key: AWS_ACCESS_KEY_ID
       secretKeySecret:
         name: p15-s3-credentials
         key: AWS_SECRET_ACCESS_KEY
-{{- else }}
-    gcs:
-      bucket: {{ .Values.storage.bucketName | trimPrefix "gs://" }}
-{{- end }}
   persistence: |
     connectionPool:
       maxIdleConns: 5
-      maxOpenConns: {{ .Values.engine.argo.maxOpenConns }}
+      maxOpenConns: {{ $argoMaxOpenConns }}
       connMaxLifetime: 30m
     nodeStatusOffLoad: true
     archive: true
-    archiveTTL: {{ .Values.engine.argo.archiveTTL }}
+    archiveTTL: {{ $argoArchiveTTL }}
     postgresql:
-      host: {{ (.Values.database).host | default "p15-jobs-db" }}
+      host: {{ $dbHost }}
       port: 5432
       database: postgres
       tableName: argo_workflows
@@ -775,7 +897,7 @@ metadata:
     app: workflow-controller
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.engine.argo.controllerReplicas }}
+  replicas: {{ $argoControllerReplicas }}
   selector:
     matchLabels:
       app: workflow-controller
@@ -786,6 +908,12 @@ spec:
         {{- include "p15-job-orchestrator.labels" . | nindent 8 }}
     spec:
       serviceAccountName: argo-workflow-controller-sa
+      {{- if $pcEnabled }}
+      priorityClassName: p15-pa-critical
+      {{- end }}
+      {{- with (include "p15-job-orchestrator.imagePullSecrets" .) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -804,14 +932,25 @@ spec:
                 topologyKey: kubernetes.io/hostname
       containers:
         - name: workflow-controller
-          image: {{ $registry }}/workflow-controller:{{ .Values.engine.argo.version }}
+          image: {{ $registry }}/workflow-controller:{{ $argoVersion }}
           command: ["workflow-controller"]
-          args: ["--configmap", "workflow-controller-configmap", "--namespaced", "--managed-namespace", {{ $ns | quote }}]
+          args:
+            - "--configmap=workflow-controller-configmap"
+            - {{ printf "--executor-image=%s/argoexec:%s" $registry $argoVersion | quote }}
+            - "--namespaced"
+            - "--managed-namespace"
+            - {{ $ns | quote }}
           env:
             - name: LEADER_ELECTION_IDENTITY
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: SSL_CERT_FILE
+              value: /etc/gdc-certs/ca.crt
+            - name: AWS_CA_BUNDLE
+              value: /etc/gdc-certs/ca.crt
+            - name: PGSSLROOTCERT
+              value: /etc/db-tls/ca.crt
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -846,9 +985,26 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: gdc-certs
+              mountPath: /etc/gdc-certs
+              readOnly: true
+            - name: db-tls
+              mountPath: /etc/db-tls
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: gdc-certs
+          secret:
+            secretName: gdc-ca-bundle
+            optional: true
+        - name: db-tls
+          secret:
+            secretName: {{ $dbCaSecretName | quote }}
+            optional: true
+            items:
+              - key: {{ $dbCaSecretKey | quote }}
+                path: ca.crt
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -887,7 +1043,7 @@ metadata:
     app: argo-server
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.engine.argo.serverReplicas }}
+  replicas: {{ $argoServerReplicas }}
   selector:
     matchLabels:
       app: argo-server
@@ -898,6 +1054,12 @@ spec:
         {{- include "p15-job-orchestrator.labels" . | nindent 8 }}
     spec:
       serviceAccountName: argo-workflow-controller-sa
+      {{- if $pcEnabled }}
+      priorityClassName: p15-pa-critical
+      {{- end }}
+      {{- with (include "p15-job-orchestrator.imagePullSecrets" .) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -916,8 +1078,13 @@ spec:
                 topologyKey: kubernetes.io/hostname
       containers:
         - name: argo-server
-          image: {{ $registry }}/argocli:{{ .Values.engine.argo.version }}
+          image: {{ $registry }}/argocli:{{ $argoVersion }}
           args: ["server", "--namespaced", "--managed-namespace", {{ $ns | quote }}, "--auth-mode=client", "--secure=true"]
+          env:
+            - name: SSL_CERT_FILE
+              value: /etc/gdc-certs/ca.crt
+            - name: PGSSLROOTCERT
+              value: /etc/db-tls/ca.crt
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -956,9 +1123,26 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: gdc-certs
+              mountPath: /etc/gdc-certs
+              readOnly: true
+            - name: db-tls
+              mountPath: /etc/db-tls
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: gdc-certs
+          secret:
+            secretName: gdc-ca-bundle
+            optional: true
+        - name: db-tls
+          secret:
+            secretName: {{ $dbCaSecretName | quote }}
+            optional: true
+            items:
+              - key: {{ $dbCaSecretKey | quote }}
+                path: ca.crt
 ---
 apiVersion: v1
 kind: Service
@@ -974,6 +1158,197 @@ spec:
     - name: web
       port: 2746
       targetPort: 2746
+---
+apiVersion: argoproj.io/v1alpha1
+kind: ClusterWorkflowTemplate
+metadata:
+  name: gdc-standard-job-runner-v1
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  entrypoint: standard-job-pipeline
+  onExit: notify-job-manager-onexit
+  serviceAccountName: p15-ao-worker-sa
+  {{- with (include "p15-job-orchestrator.imagePullSecrets" .) }}
+  {{- . | nindent 2 }}
+  {{- end }}
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  arguments:
+    parameters:
+      - name: mode
+        value: "monitor-platform-hygiene"
+      - name: job_id
+        value: "sample-hygiene-job"
+      - name: window_start
+        value: ""
+      - name: window_end
+        value: ""
+      - name: shard_key
+        value: "all"
+      - name: sink_uri
+        value: ""
+      - name: enforcement_mode
+        value: "audit"
+      - name: worker_image
+        value: {{ printf "%s/p15-reference-worker:%s" $registry ($jm.workerImageTag | default "v1.0.0") | quote }}
+  volumes:
+    - name: tmp
+      emptyDir: {}
+    - name: appuser-home
+      emptyDir: {}
+    - name: gdc-ca-bundle
+      secret:
+        secretName: gdc-ca-bundle
+        optional: true
+  templates:
+    - name: standard-job-pipeline
+      steps:
+        - - name: execute-worker-and-write-wal
+            template: run-worker
+        - - name: drain-wal-to-postgres
+            template: drain-wal
+            continueOn:
+              failed: true
+    - name: run-worker
+      inputs:
+        parameters:
+          - name: worker_image
+            default: {{ `"{{workflow.parameters.worker_image}}"` }}
+          - name: mode
+            default: {{ `"{{workflow.parameters.mode}}"` }}
+          - name: job_id
+            default: {{ `"{{workflow.parameters.job_id}}"` }}
+          - name: window_start
+            default: {{ `"{{workflow.parameters.window_start}}"` }}
+          - name: window_end
+            default: {{ `"{{workflow.parameters.window_end}}"` }}
+          - name: shard_key
+            default: {{ `"{{workflow.parameters.shard_key}}"` }}
+          - name: sink_uri
+            default: {{ `"{{workflow.parameters.sink_uri}}"` }}
+          - name: enforcement_mode
+            default: {{ `"{{workflow.parameters.enforcement_mode}}"` }}
+      retryStrategy:
+        limit: "3"
+        retryPolicy: "OnError"
+        backoff:
+          duration: "10s"
+          factor: 2
+          maxDuration: "120s"
+      activeDeadlineSeconds: 1800
+      container:
+        image: {{ `"{{inputs.parameters.worker_image}}"` }}
+        imagePullPolicy: IfNotPresent
+        command: ["python3", "-m", "p15_jobs.runner"]
+        args:
+          - {{ `"--mode={{inputs.parameters.mode}}"` }}
+          - {{ `"--job-id={{inputs.parameters.job_id}}"` }}
+          - {{ `"--run-id={{workflow.name}}"` }}
+          - {{ `"--window-start={{inputs.parameters.window_start}}"` }}
+          - {{ `"--window-end={{inputs.parameters.window_end}}"` }}
+          - {{ `"--shard-key={{inputs.parameters.shard_key}}"` }}
+          - {{ `"--sink-uri={{inputs.parameters.sink_uri}}"` }}
+          - {{ `"--enforcement-mode={{inputs.parameters.enforcement_mode}}"` }}
+        envFrom:
+          - configMapRef:
+              name: p15-job-manager-config
+              optional: true
+          - secretRef:
+              name: p15-s3-credentials
+              optional: true
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
+          capabilities:
+            drop:
+              - ALL
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "128Mi"
+          limits:
+            cpu: "500m"
+            memory: "512Mi"
+        volumeMounts:
+          - name: tmp
+            mountPath: /tmp
+          - name: appuser-home
+            mountPath: /home/appuser
+          - name: gdc-ca-bundle
+            mountPath: /etc/gdc-certs
+            readOnly: true
+    - name: drain-wal
+      activeDeadlineSeconds: 120
+      container:
+        image: {{ `"{{workflow.parameters.worker_image}}"` }}
+        imagePullPolicy: IfNotPresent
+        command:
+          - "python3"
+          - "-c"
+          - |
+            import json, os, sys
+            from common.storage import DualModeStorageAdapter
+            ns = os.getenv("NAMESPACE", "test-project")
+            store = DualModeStorageAdapter()
+            keys = store.list_keys(f"jobs/{ns}/{{ "{{workflow.parameters.job_id}}" }}")
+            print(json.dumps({"reconciled_wal_objects": len(keys), "storage_mode": store.mode}))
+            sys.exit(0)
+        envFrom:
+          - configMapRef:
+              name: p15-job-manager-config
+              optional: true
+          - secretRef:
+              name: p15-db-credentials
+              optional: true
+          - secretRef:
+              name: p15-s3-credentials
+              optional: true
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
+          capabilities:
+            drop:
+              - ALL
+        resources:
+          requests:
+            cpu: "50m"
+            memory: "128Mi"
+          limits:
+            cpu: "250m"
+            memory: "256Mi"
+        volumeMounts:
+          - name: tmp
+            mountPath: /tmp
+          - name: appuser-home
+            mountPath: /home/appuser
+          - name: gdc-ca-bundle
+            mountPath: /etc/gdc-certs
+            readOnly: true
+    - name: notify-job-manager-onexit
+      http:
+        url: {{ printf "http://p15-job-portal.%s.svc.cluster.local:8080/api/v1/webhooks/argo-onexit" $ns | quote }}
+        method: POST
+        headers:
+          - name: Content-Type
+            value: application/json
+          - name: X-P15-Webhook-Secret
+            valueFrom:
+              secretKeyRef:
+                name: p15-session-and-webhook-secrets
+                key: WEBHOOK_HMAC_SECRET
+        body: {{ `'{"run_id":"{{workflow.name}}","job_id":"{{workflow.parameters.job_id}}","namespace":"{{workflow.namespace}}","phase":"{{workflow.status}}"}'` }}
 {{- else }}
 ---
 apiVersion: batch/v1
@@ -997,6 +1372,12 @@ spec:
       template:
         spec:
           serviceAccountName: p15-ao-worker-sa
+          {{- if $pcEnabled }}
+          priorityClassName: p15-batch-low
+          {{- end }}
+          {{- with (include "p15-job-orchestrator.imagePullSecrets" .) }}
+          {{- . | nindent 10 }}
+          {{- end }}
           restartPolicy: OnFailure
           securityContext:
             runAsNonRoot: true
@@ -1007,7 +1388,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: worker
-              image: {{ $registry }}/p15-reference-worker:{{ .Values.jobManager.workerImageTag }}
+              image: {{ $registry }}/p15-reference-worker:{{ $jm.workerImageTag | default "v1.0.0" }}
               args:
                 - "--mode"
                 - "batch-watermarked-rollup"
@@ -1034,9 +1415,9 @@ spec:
                 - name: NAMESPACE
                   value: {{ $ns | quote }}
                 - name: S3_ENDPOINT
-                  value: {{ .Values.storage.s3Endpoint | quote }}
+                  value: {{ $s3Endpoint | quote }}
                 - name: BUCKET_NAME
-                  value: {{ .Values.storage.bucketName | quote }}
+                  value: {{ $bucketName | quote }}
                 - name: AWS_CA_BUNDLE
                   value: /etc/gdc-certs/ca.crt
               envFrom:
@@ -1095,6 +1476,12 @@ spec:
       template:
         spec:
           serviceAccountName: p15-ao-worker-sa
+          {{- if $pcEnabled }}
+          priorityClassName: p15-ao-standard
+          {{- end }}
+          {{- with (include "p15-job-orchestrator.imagePullSecrets" .) }}
+          {{- . | nindent 10 }}
+          {{- end }}
           restartPolicy: OnFailure
           securityContext:
             runAsNonRoot: true
@@ -1105,7 +1492,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: worker
-              image: {{ $registry }}/p15-reference-worker:{{ .Values.jobManager.workerImageTag }}
+              image: {{ $registry }}/p15-reference-worker:{{ $jm.workerImageTag | default "v1.0.0" }}
               args:
                 - "--mode"
                 - "monitor-platform-hygiene"
@@ -1130,9 +1517,9 @@ spec:
                 - name: NAMESPACE
                   value: {{ $ns | quote }}
                 - name: S3_ENDPOINT
-                  value: {{ .Values.storage.s3Endpoint | quote }}
+                  value: {{ $s3Endpoint | quote }}
                 - name: BUCKET_NAME
-                  value: {{ .Values.storage.bucketName | quote }}
+                  value: {{ $bucketName | quote }}
                 - name: AWS_CA_BUNDLE
                   value: /etc/gdc-certs/ca.crt
               envFrom:
@@ -1191,6 +1578,12 @@ spec:
       template:
         spec:
           serviceAccountName: p15-ao-worker-sa
+          {{- if $pcEnabled }}
+          priorityClassName: p15-ao-standard
+          {{- end }}
+          {{- with (include "p15-job-orchestrator.imagePullSecrets" .) }}
+          {{- . | nindent 10 }}
+          {{- end }}
           restartPolicy: OnFailure
           securityContext:
             runAsNonRoot: true
@@ -1201,7 +1594,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: worker
-              image: {{ $registry }}/p15-reference-worker:{{ .Values.jobManager.workerImageTag }}
+              image: {{ $registry }}/p15-reference-worker:{{ $jm.workerImageTag | default "v1.0.0" }}
               args:
                 - "--mode"
                 - "enforce-resource-policy"
@@ -1228,9 +1621,9 @@ spec:
                 - name: NAMESPACE
                   value: {{ $ns | quote }}
                 - name: S3_ENDPOINT
-                  value: {{ .Values.storage.s3Endpoint | quote }}
+                  value: {{ $s3Endpoint | quote }}
                 - name: BUCKET_NAME
-                  value: {{ .Values.storage.bucketName | quote }}
+                  value: {{ $bucketName | quote }}
                 - name: AWS_CA_BUNDLE
                   value: /etc/gdc-certs/ca.crt
               envFrom:

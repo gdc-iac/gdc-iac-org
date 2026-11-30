@@ -14,8 +14,11 @@
 
 # Stage 2 Zonal Management API (`MANAGEMENT_KUBECONFIG`):
 # Configures GDC Managed Prometheus (`monitoring.gdc.goog/v1`) to scrape both:
-#   - `p15-job-manager` metrics endpoint on `:8080/metrics`
+#   - `p15-job-manager` dedicated metrics server on `:9091/metrics` (isolated from `:8080` portal)
 #   - `workflow-controller` (Profile A Argo HA) metrics endpoint on `:9090/metrics`
+# Note: In the official GDC air-gapped `monitoring.gdc.goog/v1` CRD (`MonitoringTarget`),
+# `.spec.podMetricsEndpoints` is a single object/struct (not a YAML list); see
+# https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/gdcag/apis/service/observability/observability-api-overview
 apiVersion: monitoring.gdc.goog/v1
 kind: MonitoringTarget
 metadata:
@@ -29,7 +32,7 @@ spec:
       app: p15-job-manager
   podMetricsEndpoints:
     port:
-      value: 8080
+      value: 9091
     path:
       value: /metrics
     scheme:

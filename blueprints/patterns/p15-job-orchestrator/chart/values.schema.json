@@ -18,25 +18,49 @@
     "registry": { "type": "string" },
     "gdc": {
       "type": "object",
-      "required": ["enabled", "failover"],
+      "required": ["enabled"],
       "properties": {
         "enabled": { "type": "boolean" },
+        "global": {
+          "type": ["object", "null"],
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        },
+        "zonal": {
+          "type": ["object", "null"],
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        },
         "failover": {
-          "type": "object",
-          "required": ["enabled"],
+          "type": ["object", "null"],
           "properties": {
             "enabled": { "type": "boolean" }
           }
         },
         "db": {
-          "type": "object",
+          "type": ["object", "null"],
           "properties": {
             "name": { "type": "string" },
+            "createSecret": { "type": "boolean" },
+            "isDeleted": { "type": "boolean" },
             "version": { "type": "string" },
             "cpu": { "type": "integer" },
             "memory": { "type": "string" },
             "diskSize": { "type": "string" },
-            "base64EncodedPassword": { "type": "string" }
+            "base64EncodedPassword": { "type": "string" },
+            "backupPlan": {
+              "type": ["object", "null"],
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "name": { "type": "string" },
+                "backupRepository": { "type": "string" },
+                "backupRetainDays": { "type": "integer" },
+                "paused": { "type": "boolean" },
+                "PITREnabled": { "type": "boolean" }
+              }
+            }
           }
         }
       }
@@ -48,14 +72,20 @@
         "enabled": { "type": "boolean" }
       }
     },
+    "priorityClasses": {
+      "type": ["object", "null"],
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
     "engine": {
       "type": "object",
       "required": ["mode", "gitopsMode"],
       "properties": {
-        "mode": { "type": "string" },
-        "gitopsMode": { "type": "string" },
+        "mode": { "type": "string", "enum": ["argo", "k8s-native"] },
+        "gitopsMode": { "type": "string", "enum": ["direct-apply", "gitops-mr"] },
         "argo": {
-          "type": "object",
+          "type": ["object", "null"],
           "properties": {
             "version": { "type": "string" },
             "controllerReplicas": { "type": "integer" },
@@ -89,13 +119,16 @@
         "oidcIssuer": { "type": "string" },
         "oidcJwksUrl": { "type": "string" },
         "oidcClientId": { "type": "string" },
-        "oidcAdminClientId": { "type": "string" }
+        "oidcAdminClientId": { "type": "string" },
+        "oidcAudience": { "type": "string" }
       }
     },
     "database": {
-      "type": "object",
+      "type": ["object", "null"],
       "properties": {
-        "host": { "type": "string" }
+        "host": { "type": "string" },
+        "tlsCaSecretName": { "type": "string" },
+        "tlsCaSecretKey": { "type": "string" }
       }
     },
     "storage": {
@@ -104,14 +137,18 @@
         "bucketName": { "type": "string" },
         "s3Endpoint": { "type": "string" },
         "s3Region": { "type": "string" },
-        "retentionDays": { "type": "integer" },
-        "gcpServiceAccount": { "type": "string" }
+        "retentionDays": { "type": "integer" }
       }
     },
     "notifications": {
       "type": "object",
       "properties": {
-        "allowedHosts": { "type": "string" },
+        "allowedHosts": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
         "allowHttpEmulationSinks": { "type": ["boolean", "string"] },
         "dedupWindowSeconds": { "type": "integer" },
         "rateLimitPerMinute": { "type": "integer" },
@@ -150,8 +187,12 @@
         "adminDomain": { "type": "string" },
         "tlsSecretName": { "type": "string" },
         "clusterIssuer": { "type": "string" },
+        "adminAllowedNamespaces": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
         "internalLoadBalancer": {
-          "type": "object",
+          "type": ["object", "null"],
           "properties": {
             "enabled": { "type": "boolean" }
           }

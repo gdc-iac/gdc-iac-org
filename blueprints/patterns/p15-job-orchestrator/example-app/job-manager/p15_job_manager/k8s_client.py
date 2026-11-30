@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""In-cluster Kubernetes API client for `CronJob`/`Job` (Profile B) & Argo `CronWorkflow`/`Workflow` (Profile A)."""
+"""In-cluster Kubernetes API client for `CronJob`/`Job`, Argo `CronWorkflow`/`Workflow` & Layer-2 targets."""
 
 from __future__ import annotations
 
@@ -62,6 +62,19 @@ class InClusterK8sClient:
 
     def _collection_url(self, kind: str, namespace: str) -> str:
         ns = quote(namespace, safe="")
+        core_map = {
+            "ConfigMap": "configmaps",
+            "Service": "services",
+            "Pod": "pods",
+        }
+        if kind in core_map:
+            return f"{self.api_server}/api/v1/namespaces/{ns}/{core_map[kind]}"
+        apps_map = {
+            "Deployment": "deployments",
+            "StatefulSet": "statefulsets",
+        }
+        if kind in apps_map:
+            return f"{self.api_server}/apis/apps/v1/namespaces/{ns}/{apps_map[kind]}"
         if kind == "CronJob":
             return f"{self.api_server}/apis/batch/v1/namespaces/{ns}/cronjobs"
         if kind == "Job":
@@ -84,6 +97,58 @@ class InClusterK8sClient:
         except Exception:
             detail = (resp.text or "")[:240]
         raise RuntimeError(f"K8s {action} HTTP {resp.status_code}: {detail or resp.reason_phrase}")
+
+    def inspect_target(self, kind: str, namespace: str, name: str) -> dict[str, Any]:
+        """Fetch live KRM target state (including real `metadata.resourceVersion`) for Layer-2 TOCTOU."""
+        url = f"{self._collection_url(kind, namespace)}/{quote(name, safe='')}"
+        client, headers = self._client()
+        with client:
+            resp = client.get(url, headers=headers)
+            if resp.status_code == 404:
+                raise KeyError(f"Kubernetes target {kind}/{namespace}/{name} not found")
+            self._raise_for_k8s_error(resp, f"GET {kind}/{name}")
+            return resp.json()
+
+    def mutate_target(self, kind: str, namespace: str, name: str, patch: dict[str, Any]) -> dict[str, Any]:
+        """Apply a Layer-2 remediation merge-patch or restore a pre-action snapshot on the live K8s API."""
+        url = f"{self._collection_url(kind, namespace)}/{quote(name, safe='')}"
+        client, headers = self._client()
+        patch_hdrs = {**headers, "Content-Type": "application/merge-patch+json"}
+
+        with client:
+            if "restore_snapshot" in patch:
+                snap = patch["restore_snapshot"] or {}
+                snap_meta = snap.get("metadata") or {}
+                snap_labels = dict(snap_meta.get("labels") or {})
+                snap_annos = dict(snap_meta.get("annotations") or {})
+
+                # Inspect current object so merge-patch explicitly nulls keys added after the snapshot
+                cur_resp = client.get(url, headers=headers)
+                cur_obj = cur_resp.json() if cur_resp.status_code == 200 else {}
+                cur_meta = cur_obj.get("metadata") or {}
+                cur_labels = dict(cur_meta.get("labels") or {})
+                cur_annos = dict(cur_meta.get("annotations") or {})
+
+                merged_labels: dict[str, Any] = {k: None for k in cur_labels if k not in snap_labels}
+                merged_labels.update(snap_labels)
+                merged_annos: dict[str, Any] = {k: None for k in cur_annos if k not in snap_annos}
+                merged_annos.update(snap_annos)
+
+                merge_body: dict[str, Any] = {
+                    "metadata": {
+                        "labels": merged_labels,
+                        "annotations": merged_annos,
+                    }
+                }
+                if "data" in snap and kind == "ConfigMap":
+                    merge_body["data"] = snap["data"]
+                p_resp = client.patch(url, headers=patch_hdrs, json=merge_body)
+                self._raise_for_k8s_error(p_resp, f"PATCH restore {kind}/{name}")
+                return p_resp.json()
+
+            p_resp = client.patch(url, headers=patch_hdrs, json=patch)
+            self._raise_for_k8s_error(p_resp, f"PATCH {kind}/{name}")
+            return p_resp.json()
 
     def apply_manifest(self, manifest: dict[str, Any]) -> dict[str, Any]:
         """Create a CronJob/Job/CronWorkflow/Workflow; merge-patch schedules on 409 AlreadyExists."""
@@ -129,6 +194,59 @@ class InClusterK8sClient:
             self._raise_for_k8s_error(resp, f"DELETE {kind}/{name}")
             return True
 
+    @staticmethod
+    def _extract_workflow_exit_code(status: dict[str, Any]) -> int:
+        """Extract real non-zero container exit code from Argo `status.nodes`, preferring exit code `2`."""
+        nodes = status.get("nodes") or {}
+        found_codes: list[int] = []
+        if isinstance(nodes, dict):
+            for node in nodes.values():
+                if not isinstance(node, dict):
+                    continue
+                outputs = node.get("outputs") or {}
+                raw_ec = outputs.get("exitCode")
+                if raw_ec is not None and str(raw_ec).strip() != "":
+                    try:
+                        code = int(str(raw_ec).strip())
+                        if code != 0:
+                            found_codes.append(code)
+                    except ValueError:
+                        continue
+        if 2 in found_codes:
+            return 2
+        return found_codes[-1] if found_codes else 1
+
+    def _extract_job_pod_exit_code(self, client: Any, headers: dict[str, str], namespace: str, run_id: str) -> int:
+        """Inspect terminated container exit codes for a failed `batch/v1` Job (preserving non-retryable `2`)."""
+        ns = quote(namespace, safe="")
+        found_codes: list[int] = []
+        for selector in (f"job-name={run_id}", f"p15.gdc.goog/run-id={run_id}"):
+            resp = client.get(
+                f"{self.api_server}/api/v1/namespaces/{ns}/pods?labelSelector={quote(selector, safe='')}",
+                headers=headers,
+            )
+            if resp.status_code != 200:
+                continue
+            items = resp.json().get("items") or []
+            if not items:
+                continue
+            for pod in items:
+                pod_status = pod.get("status") or {}
+                for cs in pod_status.get("containerStatuses") or []:
+                    term = (cs.get("state") or {}).get("terminated") or (cs.get("lastState") or {}).get("terminated")
+                    if isinstance(term, dict) and term.get("exitCode") is not None:
+                        try:
+                            code = int(term["exitCode"])
+                            if code != 0:
+                                found_codes.append(code)
+                        except (TypeError, ValueError):
+                            continue
+            if found_codes:
+                break
+        if 2 in found_codes:
+            return 2
+        return found_codes[-1] if found_codes else 1
+
     def get_run_status(self, engine_mode: str, namespace: str, run_id: str) -> dict[str, Any] | None:
         """Return `{phase: Running|Succeeded|Failed, exit_code: int|None}` or `None` if not found."""
         kind = "Workflow" if engine_mode == "argo" else "Job"
@@ -141,25 +259,27 @@ class InClusterK8sClient:
             resp.raise_for_status()
             obj = resp.json()
 
-        status = obj.get("status") or {}
-        if kind == "Workflow":
-            phase = str(status.get("phase") or "Running")
-            if phase == "Succeeded":
-                return {"phase": "Succeeded", "exit_code": 0}
-            if phase in ("Failed", "Error"):
-                return {"phase": "Failed", "exit_code": 1}
-            return {"phase": "Running", "exit_code": None}
+            status = obj.get("status") or {}
+            if kind == "Workflow":
+                phase = str(status.get("phase") or "Running")
+                if phase == "Succeeded":
+                    return {"phase": "Succeeded", "exit_code": 0}
+                if phase in ("Failed", "Error"):
+                    return {"phase": "Failed", "exit_code": self._extract_workflow_exit_code(status)}
+                return {"phase": "Running", "exit_code": None}
 
-        # batch/v1 Job
-        conditions = status.get("conditions") or []
-        for cond in conditions:
-            if cond.get("type") == "Complete" and cond.get("status") == "True":
+            # batch/v1 Job: honour full `spec.completions` count and inspect real pod exit codes on failure
+            desired_completions = max(1, int((obj.get("spec") or {}).get("completions") or 1))
+            conditions = status.get("conditions") or []
+            for cond in conditions:
+                if cond.get("type") == "Complete" and cond.get("status") == "True":
+                    return {"phase": "Succeeded", "exit_code": 0}
+                if cond.get("type") == "Failed" and cond.get("status") == "True":
+                    exit_code = self._extract_job_pod_exit_code(client, headers, namespace, run_id)
+                    return {"phase": "Failed", "exit_code": exit_code}
+            if int(status.get("succeeded") or 0) >= desired_completions:
                 return {"phase": "Succeeded", "exit_code": 0}
-            if cond.get("type") == "Failed" and cond.get("status") == "True":
-                return {"phase": "Failed", "exit_code": 1}
-        if int(status.get("succeeded") or 0) >= 1:
-            return {"phase": "Succeeded", "exit_code": 0}
-        return {"phase": "Running", "exit_code": None}
+            return {"phase": "Running", "exit_code": None}
 
     def get_run_logs(self, engine_mode: str, namespace: str, run_id: str) -> str:
         """Fetch stdout logs from the worker pod associated with `run_id`."""

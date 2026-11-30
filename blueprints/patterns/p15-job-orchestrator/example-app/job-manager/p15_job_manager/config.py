@@ -91,6 +91,24 @@ class ControlPlaneConfig:
     oidc_admin_client_id: str = field(
         default_factory=lambda: os.getenv("OIDC_ADMIN_CLIENT_ID", "p15-job-admin")
     )
+    oidc_audience: list[str] = field(
+        default_factory=lambda: _env_csv("OIDC_AUDIENCE", "")
+    )
+    oidc_token_url: str = field(
+        default_factory=lambda: os.getenv("OIDC_TOKEN_URL", "")
+    )
+    oidc_redirect_uri: str = field(
+        default_factory=lambda: os.getenv("OIDC_REDIRECT_URI", "")
+    )
+    argo_webhook_secret: str = field(
+        default_factory=lambda: os.getenv("ARGO_WEBHOOK_SECRET") or os.getenv("WEBHOOK_HMAC_SECRET", "")
+    )
+    enable_priority_classes: bool = field(
+        default_factory=lambda: _env_bool("ENABLE_PRIORITY_CLASSES", True)
+    )
+    bootstrap_notification_sinks_json: str = field(
+        default_factory=lambda: os.getenv("BOOTSTRAP_NOTIFICATION_SINKS_JSON", "")
+    )
     user_cookie_secret: str = field(
         default_factory=lambda: os.getenv("USER_COOKIE_SECRET") or secrets.token_hex(32)
     )

@@ -13,43 +13,56 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 */ -}}
-{{- if .Values.gdc.enabled }}
+{{- $gdc := .Values.gdc | default dict -}}
+{{- if $gdc.enabled }}
 {{- $ns := include "p15-job-orchestrator.namespace" . -}}
 {{- $projectId := include "p15-job-orchestrator.projectId" . -}}
-apiVersion: v1
-kind: Secret
-metadata:
-  name: db-pw-{{ .Values.gdc.db.name }}
-  namespace: {{ $ns }}
-  labels:
-    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
-type: Opaque
-data:
-  {{ .Values.gdc.db.name }}: {{ (.Values.gdc.db.base64EncodedPassword | default "Q0hBTkdFX01FX0RCX0FETUlOX1BBU1NXT1JE") | quote }}
----
-apiVersion: postgresql.dbadmin.gdc.goog/v1
-kind: DBCluster
-metadata:
-  name: {{ .Values.gdc.db.name }}
-  namespace: {{ $ns }}
-  labels:
-    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
-spec:
-  availability:
-    enableHighAvailability: true
-    enableAutoFailover: true
-  primarySpec:
-    adminUser:
-      passwordRef:
-        name: db-pw-{{ .Values.gdc.db.name }}
-    version: {{ .Values.gdc.db.version | quote }}
-    resources:
-      cpu: {{ .Values.gdc.db.cpu }}
-      memory: {{ .Values.gdc.db.memory }}
-      disks:
-        - name: DataDisk
-          size: {{ .Values.gdc.db.diskSize }}
----
+{{- $globalCfg := $gdc.global | default dict -}}
+{{- $zonalCfg := $gdc.zonal | default dict -}}
+{{- $renderGlobal := true -}}
+{{- if hasKey $globalCfg "enabled" -}}
+  {{- $renderGlobal = $globalCfg.enabled -}}
+{{- end -}}
+{{- $renderZonal := true -}}
+{{- if hasKey $zonalCfg "enabled" -}}
+  {{- $renderZonal = $zonalCfg.enabled -}}
+{{- end -}}
+{{- $db := $gdc.db | default dict -}}
+{{- $dbName := $db.name | default "p15-jobs-db" -}}
+{{- $dbVersion := $db.version | default "15" -}}
+{{- $dbCpu := $db.cpu | default 2 -}}
+{{- $dbMem := $db.memory | default "8Gi" -}}
+{{- $dbDisk := $db.diskSize | default "100Gi" -}}
+{{- $createSecret := true -}}
+{{- if hasKey $db "createSecret" -}}
+  {{- $createSecret = $db.createSecret -}}
+{{- end -}}
+{{- $isDeleted := false -}}
+{{- if hasKey $db "isDeleted" -}}
+  {{- $isDeleted = $db.isDeleted -}}
+{{- end -}}
+{{- $bp := $db.backupPlan | default dict -}}
+{{- $bpEnabled := true -}}
+{{- if hasKey $bp "enabled" -}}
+  {{- $bpEnabled = $bp.enabled -}}
+{{- end -}}
+{{- $bpPaused := false -}}
+{{- if hasKey $bp "paused" -}}
+  {{- $bpPaused = $bp.paused -}}
+{{- end -}}
+{{- $bpPitr := false -}}
+{{- if hasKey $bp "PITREnabled" -}}
+  {{- $bpPitr = $bp.PITREnabled -}}
+{{- end -}}
+{{- $storage := .Values.storage | default dict -}}
+{{- $bucketName := $storage.bucketName | default "p15-jobs-ledger" -}}
+{{- $s3Region := $storage.s3Region | default "zone1" -}}
+{{- $retentionDays := $storage.retentionDays | default 400 -}}
+
+{{- if $renderGlobal }}
+# ==============================================================================
+# Global API (`GLOBAL_KUBECONFIG` — `*.global.gdc.goog/v1`)
+# ==============================================================================
 apiVersion: resourcemanager.global.gdc.goog/v1
 kind: ProjectServiceAccount
 metadata:
@@ -150,12 +163,93 @@ spec:
               matchNames:
                 - "platform-obs"
       ports:
-        - port: 8080
-          protocol: TCP
         - port: 9090
           protocol: TCP
         - port: 9091
           protocol: TCP
+{{- end }}
+
+{{- if and $renderGlobal $renderZonal }}
+---
+{{- end }}
+
+{{- if $renderZonal }}
+# ==============================================================================
+# Zonal Management API (`MANAGEMENT_KUBECONFIG` — DBCluster, BackupPlan, Bucket)
+# ==============================================================================
+{{- if $createSecret }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-pw-{{ $dbName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+type: Opaque
+data:
+  {{ $dbName }}: {{ ($db.base64EncodedPassword | default "Q0hBTkdFX01FX0RCX0FETUlOX1BBU1NXT1JE") | quote }}
+---
+{{- end }}
+apiVersion: postgresql.dbadmin.gdc.goog/v1
+kind: DBCluster
+metadata:
+  name: {{ $dbName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  isDeleted: {{ $isDeleted }}
+  availability:
+    enableHighAvailability: true
+    enableAutoFailover: true
+  primarySpec:
+    adminUser:
+      passwordRef:
+        name: db-pw-{{ $dbName }}
+    version: {{ $dbVersion | quote }}
+    resources:
+      cpu: {{ $dbCpu }}
+      memory: {{ $dbMem }}
+      disks:
+        - name: DataDisk
+          size: {{ $dbDisk }}
+{{- if $bpEnabled }}
+---
+apiVersion: postgresql.dbadmin.gdc.goog/v1
+kind: BackupPlan
+metadata:
+  name: {{ $bp.name | default (printf "%s-backup-plan" $dbName) }}
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    {{- if $bp.backupRepository }}
+    fleet.dbadmin.goog/backup-repository: {{ $bp.backupRepository | toString | quote }}
+    {{- end }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  dbclusterRef: {{ $dbName }}
+  backupRetainDays: {{ $bp.backupRetainDays | default 14 }}
+  paused: {{ $bpPaused }}
+  PITREnabled: {{ $bpPitr }}
+{{- end }}
+---
+apiVersion: object.gdc.goog/v1
+kind: Bucket
+metadata:
+  name: {{ $bucketName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  description: "Immutable {{ $retentionDays }}-day retention-locked ledger, WAL, and audit archive for p15-job-orchestrator"
+  location: {{ $s3Region | quote }}
+  storageClass: Standard
+  bucketPolicy:
+    corsPolicy:
+      enableCorsPolicy: false
+    lockingPolicy:
+      defaultObjectRetentionDays: {{ $retentionDays }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -179,4 +273,5 @@ data:
         webhook_configs:
           - url: 'https://webhooks.gdc.local/alertmanager'
             send_resolved: true
+{{- end }}
 {{- end }}
