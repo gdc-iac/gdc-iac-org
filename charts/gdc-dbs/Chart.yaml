@@ -13,10 +13,10 @@
 # limitations under the License.
 
 apiVersion: v2
-name: gdch-dbs
-description: A Helm chart for deploying GDCH Database Services (PostgreSQL or Oracle)
+name: gdc-dbs
+description: A Helm chart for deploying GDC Air-Gapped Database Services (PostgreSQL; Oracle deprecated)
 type: application
-version: 0.1.1
-appVersion: "1.0"
+version: 0.2.0
+appVersion: "15"
 maintainers:
   - name: gdc-iac

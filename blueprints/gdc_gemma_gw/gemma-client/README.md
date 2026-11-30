@@ -16,7 +16,7 @@ Copyright 2026 Google. This software is provided as-is, without warranty or repr
               │ (/auth)                   │ (/api)                    │ (/)
               ▼                           ▼                           ▼
          [ Keycloak ]             [ gemma-client Backend ] ◄── [ gemma-client Frontend ]
-                                    (FastAPI, Port 8000)          (React+Vite, Port 80)
+                                    (FastAPI, Port 8000)          (React+Vite, Port 8080)
                                           │
                     ┌─────────────────────┼─────────────────────┐
                     │                     │                     │
@@ -154,10 +154,10 @@ This pattern requires permissions for both the **user** deploying the applicatio
 To deploy the resources, your user account will need the following GDC IAM roles:
 
 *   **IAM Admin:** To create a new service account (`gemma-client-sa`) and grant it project-level roles.
-    *   `roles/iam.serviceAccountAdmin`
-    *   `roles/project.iamAdmin`
+    *   `project-iam-admin`
+    *   `secret-admin`
 *   **GKE Developer:** To deploy the Deployment and ServiceAccount to the GKE cluster.
-    *   `roles/gke.developer`
+    *   `namespace-admin` / `cluster-developer`
 
 **2. Service Account Permissions:**
 The `gemma-client-sa` service account itself will be granted the following roles by the user during setup, which it uses at runtime to call other GDC services:
@@ -177,7 +177,7 @@ export PROJECT_ID=<YOUR_PROJECT_ID>
 
 kubectl create sa gemma-client-sa -n $PROJECT_ID
 # Example for GDC Storage access (adjust role as needed for your specific GDC version)
-gdcloud iam service-accounts add-iam-policy-binding gemma-client-sa --project=$PROJECT_ID --role=roles/storage.objectAdmin
+gdcloud projects add-iam-policy-binding "$PROJECT_ID" --role=roles/project-bucket-object-admin --member="serviceAccount:${PROJECT_ID}:gemma-client-sa"
 ```
 
 **Option B: GitOps**
@@ -190,34 +190,53 @@ Sync the `manifests/gdc/iam/` files (if available) to your cluster.
 
 ```bash
 export PROJECT_ID=<YOUR_PROJECT_ID>
+export DB_ADMIN_PASSWORD=<YOUR_STRONG_DBSADMIN_PASSWORD>
 
-# 1. Create Managed Database Cluster
+# 1. Create Zonal HA Managed PostgreSQL 15 Cluster (provisions default admin user 'dbsadmin')
 gdcloud database clusters create gemma-client-db \
-  --project=$PROJECT_ID --database-version=POSTGRESQL_14 --availability-type=ZONAL_HA
+  --project="${PROJECT_ID}" \
+  --database-version=POSTGRESQL_15 \
+  --availability-type=zonal_ha \
+  --admin-password="${DB_ADMIN_PASSWORD}" \
+  --cpu=2 \
+  --memory=8Gi \
+  --storage-size=50Gi
 
-# 2. Create Connection Secret
-# Retrieve the IP address of your new DB instance and create the secret
-# DB_HOST=$(gdcloud database clusters describe gemma-client-db --project=$PROJECT_ID --format="value(primaryInstance.ipAddress)")
-# kubectl create secret generic gemma-client-db-credentials \
-#   --namespace=$PROJECT_ID \
-#   --from-literal=connection_string="postgresql://postgres:password@$DB_HOST:5432/postgres"
+# 2. Retrieve Primary Endpoint & Server TLS Certificate on ZONE_KUBECONFIG
+# (.status.primary.url includes ':5432', so strip the port suffix before building DB_HOST)
+DB_URL=$(kubectl --kubeconfig="${ZONE_KUBECONFIG}" get dbcluster.postgresql.dbadmin.gdc.goog gemma-client-db \
+  -n "${PROJECT_ID}" -o jsonpath='{.status.primary.url}')
+DB_HOST="${DB_URL%:5432}"
+
+kubectl --kubeconfig="${ZONE_KUBECONFIG}" get secret dbs-certificates \
+  -n "${PROJECT_ID}" -o jsonpath="{.data['dbs-pg-cert-gemma-client-db']}" | base64 -d > gemma-client-db-ca.crt
+
+# 3. Create Connection Secret (including TLS CA certificate) on the User Cluster
+kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" create secret generic gemma-client-db-credentials \
+  --namespace="${PROJECT_ID}" \
+  --from-file=ca.crt=./gemma-client-db-ca.crt \
+  --from-literal=connection_string="postgresql://dbsadmin:${DB_ADMIN_PASSWORD}@${DB_HOST}:5432/postgres?sslmode=verify-ca&sslrootcert=/etc/db-tls/ca.crt"
 ```
 
-**Option B: GitOps**
+**Option B: GitOps (`ZONE_KUBECONFIG`)**
 
-Sync the `manifests/gdc/db/postgres.yaml` file to your cluster.
+Replace the placeholder base64 password in `Secret/db-pw-gemma-client-db` (`data.gemma-client-db`) and sync `manifests/gdc/db/postgres.yaml` (`postgresql.dbadmin.gdc.goog/v1` `DBCluster`) to your Zonal API server (`ZONE_KUBECONFIG`).
 
 ### Step 3: Initialize Database Schema
 
 The application requires a specific database schema to store chat history and file metadata.
 
 **Schema Definition:**
-The schema includes three tables: `chats`, `messages`, and `files`. It also requires the `uuid-ossp` extension. You can find the reference SQL definition in `manifests/gcp/postgres-configmap.yaml`.
+The core chat and file schema includes three tables: `chats`, `messages`, and `files`, and requires the `uuid-ossp` extension. (If also running the Joint Intelligence & Readiness Console tabs, apply `../test-data/seed_readiness_db.sql` or allow the backend's idempotent startup DDL to create `sensor_telemetry`, `military_units`, `equipment_inventory`, `fuel_and_supplies`, `convoy_routes`, and `intelligence_reports`; see `manifests/gcp/postgres-configmap.yaml`).
 
-**For GDC Production (PostgreSQL):**
-You must manually apply the schema to your GDC Database Service instance.
+**For GDC Production (PostgreSQL 15):**
+You must manually apply the schema to your GDC Database Service instance as the `dbsadmin` user (and if you create a dedicated least-privilege application role instead of connecting as `dbsadmin`, grant PostgreSQL 15 schema privileges via `GRANT USAGE, CREATE ON SCHEMA public TO <app_role>;`).
 
-1.  Connect to your PostgreSQL instance using `psql`.
+1.  Connect to your PostgreSQL instance using `psql` with the extracted TLS CA certificate:
+    ```bash
+    PGPASSWORD="${DB_ADMIN_PASSWORD}" PGSSLMODE=verify-ca PGSSLROOTCERT=./gemma-client-db-ca.crt \
+      psql -h "${DB_HOST}" -p 5432 -U dbsadmin -d postgres
+    ```
 2.  Run the following SQL commands:
 
     ```sql
@@ -250,9 +269,9 @@ You must manually apply the schema to your GDC Database Service instance.
         is_shared BOOLEAN DEFAULT FALSE
     );
 
-    CREATE INDEX idx_chats_user_id ON chats(user_id);
-    CREATE INDEX idx_messages_chat_id ON messages(chat_id);
-    CREATE INDEX idx_files_user_id ON files(user_id);
+    CREATE INDEX IF NOT EXISTS idx_chats_user_id ON chats(user_id);
+    CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id);
+    CREATE INDEX IF NOT EXISTS idx_files_user_id ON files(user_id);
     ```
 
 ### Step 4: Deploy Application
@@ -323,9 +342,9 @@ If you need to wipe all data and start fresh (e.g., to clear old chat history or
 # Ensure BUCKET_NAME is set
 gcloud storage rm -r ${BUCKET_NAME}/**
 
-# 2. Clear Database Tables (WARNING: Deletes all chat history and users)
+# 2. Clear Database Tables (WARNING: Deletes all chat history and uploaded file metadata)
 # Connect to your GDC Database Service instance and run:
-# TRUNCATE users, chats, messages, documents;
+# TRUNCATE chats, messages, files CASCADE;
 
 # 3. Restart Pods (to reset any in-memory state if applicable)
 # kubectl delete pod -n <YOUR_NAMESPACE> -l app=backend
@@ -347,7 +366,7 @@ GKE regional pools can sometimes encounter dynamic hardware stock exhaustions (N
 **The Registry Synchronization Clash**: If you are forced to shift GKE cluster coordinates (e.g., from `us-central1` to `us-west4`), **you MUST update your Artifact Registry region coordinates symmetrically (`REGISTRY_HOST` variable)**!
 If you fail to do this, your build script will push new dynamic containers to the central repository, but GKE will continue to pull from the old `us-west4` repository, running yesterday's stale baseline layers without OIDC flags!
 *   **The Fix**: Symmetrically map all target regions inside your build environment before building:
-    `export PROJECT_ID="grace-playground"`
+    `export PROJECT_ID="my-gcp-project"`
     `export REGISTRY_HOST="us-west4-docker.pkg.dev/${PROJECT_ID}/gemma-repo"`
     `./gemma-client/scripts/build.sh -p $PROJECT_ID -r $REGISTRY_HOST`
 
@@ -383,7 +402,7 @@ Run the external dependencies script first (to fetch necessary Helm charts and g
 
 ```bash
 # 1. Gather global external dependencies into the artifacts/ directory
-./scripts/export-external-dependencies.sh
+python3 ./common-scripts/mirror_images.py --images-file ./bulk_external_images.txt --save-dir ./artifacts/mirrored-images
 
 # 2. Package all localized manifests and containers for this pattern
 ./scripts/package-for-gdc.sh gemma-client

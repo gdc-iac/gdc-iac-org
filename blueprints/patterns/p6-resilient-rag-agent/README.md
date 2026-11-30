@@ -120,7 +120,7 @@ For GDC production compliance, apply NetworkPolicies to restrict ingress/egress:
 For production single sign-on (SSO) and RBAC multi-tenancy:
 * **OIDC Provider**: Deploy Keycloak using the [P12 Keycloak Blueprint](../p12-keycloak/README.md).
 * **Identity Header Extraction**: Configure the GDC Gateway API / NGINX Ingress to validate JWT tokens and forward `X-User-ID` and `X-User-Role` headers to `query-service`.
-* **Document Access Filtering**: PostgreSQL vector queries automatically enforce user document isolation (`owner_id = user_id OR scope = 'shared'`). Refer to [`docs/keycloak_integration_guide.md`](../docs/keycloak_integration_guide.md) for full OIDC details.
+* **Document Access Filtering**: PostgreSQL vector queries automatically enforce user document isolation (`owner_id = user_id OR scope = 'shared'`). Refer to [`docs/keycloak_integration_guide.md`](../docs/operations/keycloak_integration_guide.md) for full OIDC details.
 
 ## Configuration
 
@@ -153,10 +153,10 @@ This pattern requires permissions for both the **user** deploying the applicatio
 To deploy the resources, your user account will need the following GDC IAM roles:
 
 *   **IAM Admin:** To create a new service account (`rag-sa`) and grant it project-level roles.
-    *   `roles/iam.serviceAccountAdmin`
-    *   `roles/project.iamAdmin`
+    *   `project-iam-admin`
+    *   `project-iam-admin`
 *   **GKE Developer:** To deploy the CronJob and ServiceAccount to the GKE cluster.
-    *   `roles/gke.developer`
+    *   `namespace-admin` / `cluster-developer`
 
 **2. Service Account Permissions:**
 The `rag-sa` service account itself will be granted the following roles by the user during setup, which it uses at runtime to call other GDC services:
@@ -185,71 +185,102 @@ gdcloud iam service-accounts add-iam-policy-binding rag-sa --project=$PROJECT_ID
 Sync the `manifests/gdc/iam/rag-permissions.yaml` file to your cluster.
 
 ### Step 2: Deploy Database
- 
- **Option A: Manual (CLI)**
- 
- ```bash
- export PROJECT_ID=<YOUR_PROJECT_ID>
- 
- # 1. Create Managed Database Cluster (PostgreSQL HA)
- gdcloud database clusters create rag-db \
-   --project=$PROJECT_ID --database-version=POSTGRESQL_14 --availability-type=ZONAL_HA
- 
- # 2. Create Connection Secret
- # Retrieve the IP address of your new DB instance and create the secret
- # DB_HOST=$(gdcloud database clusters describe rag-db --project=$PROJECT_ID --format="value(primaryInstance.ipAddress)")
- # kubectl create secret generic rag-db-credentials \
- #   --namespace=$PROJECT_ID \
- #   --from-literal=username=postgres \
- #   --from-literal=password=<YOUR_PASSWORD> \
- #   --from-literal=host=$DB_HOST \
- #   --from-literal=db_name=postgres
- ```
- 
- **Option B: GitOps**
- 
- Sync the `manifests/gdc/db/postgres.yaml` file to your cluster.
- 
- ### Step 3: Initialize Database Schema
 
-The application requires a specific database schema with the `pgvector` extension enabled.
+**Option A: Manual (CLI)**
 
-**For GDC Production (PostgreSQL):**
-You must manually apply the schema to your GDC Database Service instance, as the application user may not have permissions to install extensions.
+```bash
+export PROJECT_ID=<YOUR_PROJECT_ID>
+export DB_ADMIN_PASSWORD='<YOUR_STRONG_PASSWORD>'
+export APP_DB_PASSWORD='<YOUR_STRONG_APP_PASSWORD>'
 
-1.  Connect to your PostgreSQL instance using `psql`.
-2.  Run the following SQL commands:
+# 1. Create Managed Database Cluster (PostgreSQL 15 HA)
+gdcloud database clusters create rag-db \
+  --project="${PROJECT_ID}" \
+  --database-version=POSTGRESQL_15 \
+  --availability-type=zonal_ha \
+  --admin-password="${DB_ADMIN_PASSWORD}" \
+  --cpu=4 --memory=16Gi --storage-size=100Gi
 
-    ```sql
-    -- 1. Enable pgvector extension (Requires Superuser)
-    CREATE EXTENSION IF NOT EXISTS vector;
+# 2. Retrieve Primary Endpoint & Server TLS CA from ZONE_KUBECONFIG
+DB_URL=$(kubectl --kubeconfig="${ZONE_KUBECONFIG}" get dbcluster.postgresql.dbadmin.gdc.goog rag-db \
+  -n "${PROJECT_ID}" -o jsonpath='{.status.primary.url}')
+DB_HOST="${DB_URL%:5432}"
 
-    -- 2. Create Documents Table
-    CREATE TABLE IF NOT EXISTS documents (
-        id SERIAL PRIMARY KEY,
-        filename TEXT UNIQUE,
-        content TEXT,
-        embedding vector(768), -- Matches text-embedding-004 dimensions
-        owner_id TEXT DEFAULT NULL,
-        source_path TEXT
-    );
+kubectl --kubeconfig="${ZONE_KUBECONFIG}" get secret dbs-certificates \
+  -n "${PROJECT_ID}" -o jsonpath='{.data.dbs-pg-cert-rag-db}' | base64 -d > /tmp/rag-db-ca.crt
 
-    -- 3. Create Chat History Tables
-    CREATE TABLE IF NOT EXISTS chats (
-        id SERIAL PRIMARY KEY,
-        user_id TEXT NOT NULL,
-        title TEXT,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
+# 3. Create Connection Secret on the User Cluster (using dedicated rag_app role created in Step 3)
+kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" create secret generic rag-db-credentials \
+  --namespace="${PROJECT_ID}" \
+  --from-literal=username=rag_app \
+  --from-literal=password="${APP_DB_PASSWORD}" \
+  --from-literal=host="${DB_HOST}" \
+  --from-literal=db_name=postgres \
+  --from-file=ca.crt=/tmp/rag-db-ca.crt \
+  --dry-run=client -o yaml | kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" apply -f -
+```
 
-    CREATE TABLE IF NOT EXISTS messages (
-        id SERIAL PRIMARY KEY,
-        chat_id INTEGER REFERENCES chats(id) ON DELETE CASCADE,
-        role TEXT NOT NULL,
-        content TEXT NOT NULL,
-        timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
-    ```
+**Option B: GitOps (`ZONE_KUBECONFIG`)**
+
+Replace the base64 placeholder in `Secret/db-pw-rag-db` (`echo -n "${DB_ADMIN_PASSWORD}" | base64`) and sync `manifests/gdc/db/postgres.yaml` (`Secret/db-pw-rag-db` + `DBCluster/rag-db`) to the **Zonal Management API Server** (`ZONE_KUBECONFIG`), then initialize the schema/role in Step 3 and create `rag-db-credentials` on the User Cluster as shown above.
+
+### Step 3: Initialize Database Schema (`pgvector` & PostgreSQL 15 Privileges)
+
+The application requires the `pgvector` extension (`0.8.0` is pre-installed on GDCag `POSTGRESQL_15`) and the `documents`, `chats`, and `messages` tables. Because `CREATE EXTENSION vector` requires `dbsadmin` (`cloudsqlsuperuser`) privileges and PostgreSQL 15 revokes `CREATE` on `schema public` from `PUBLIC` by default, bootstrap the extension, tables, and `rag_app` role as `dbsadmin` first.
+
+**For GDC Production (PostgreSQL 15 HA):**
+Connect to your GDC Database Service instance as `dbsadmin` using the extracted CA (`PGPASSWORD="${DB_ADMIN_PASSWORD}" PGSSLMODE=verify-ca PGSSLROOTCERT=/tmp/rag-db-ca.crt psql -h "${DB_HOST}" -p 5432 -U dbsadmin -d postgres`) and run the following SQL commands:
+
+```sql
+-- 1. Enable pgvector extension (must be run as dbsadmin / cloudsqlsuperuser)
+CREATE EXTENSION IF NOT EXISTS vector;
+
+-- 2. Create dedicated least-privilege application role
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'rag_app') THEN
+    CREATE ROLE rag_app WITH LOGIN PASSWORD '<YOUR_STRONG_APP_PASSWORD>';
+  END IF;
+END
+$$;
+
+-- 3. Create Documents Table & Cosine Vector Index
+CREATE TABLE IF NOT EXISTS documents (
+    id SERIAL PRIMARY KEY,
+    filename TEXT UNIQUE,
+    content TEXT,
+    embedding vector(768), -- Matches text-embedding-004 dimensions
+    owner_id TEXT DEFAULT NULL,
+    source_path TEXT
+);
+
+CREATE INDEX IF NOT EXISTS documents_embedding_cosine_idx
+ON documents USING hnsw (embedding vector_cosine_ops);
+
+-- 4. Create Chat History Tables
+CREATE TABLE IF NOT EXISTS chats (
+    id SERIAL PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    title TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id SERIAL PRIMARY KEY,
+    chat_id INTEGER REFERENCES chats(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 5. Grant PostgreSQL 15 Schema, Table, and Sequence Privileges to rag_app
+GRANT CONNECT ON DATABASE postgres TO rag_app;
+GRANT USAGE, CREATE ON SCHEMA public TO rag_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE documents, chats, messages TO rag_app;
+GRANT USAGE, SELECT, UPDATE ON SEQUENCE documents_id_seq, chats_id_seq, messages_id_seq TO rag_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO rag_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO rag_app;
+```
 
 ### Step 4: Deploy Ingestion Job
 
@@ -329,7 +360,7 @@ If you need to wipe all data and start fresh (e.g., to clear old non-RBAC docume
 gcloud storage rm -r ${BUCKET_NAME}/**
 
 # 2. Clear Database Tables (WARNING: Deletes all metadata and chat history)
-kubectl exec -n test-project postgres-0 -- psql -U user -d ragdb -c "TRUNCATE documents, chats, messages;"
+kubectl exec -n test-project postgres-0 -- psql -U postgres -d postgres -c "TRUNCATE documents, chats, messages RESTART IDENTITY CASCADE;"
 
 # 3. Restart Ingestion Job (to reset its processed cache)
 kubectl delete job -n test-project -l app=ingest-job
@@ -410,7 +441,7 @@ Once transferred to your secure GDC environment, you must unpack and deploy the 
 3. **Load and Push Global Container Images (If Applicable):** For blueprints bridging global components (e.g. Hashicorp Vault, external pipelines), manually load and tag the artifacts using standard Docker commands:
    ```bash
    docker load -i artifacts/external-dependencies/images/...
-   docker tag ... harbor.gdc.local/library/...
+   docker tag ... harbor.gdc.local/iac/...
    docker push ...
    ```
 
@@ -431,7 +462,7 @@ By default, Pattern 6 utilizes a lightweight "Mock Auth" system intended strictl
 
 If you wish to advance this architecture to a state of production-readiness or require multi-tenant access control for "multiple users", you can seamlessly overlay Keycloak via standard OIDC.
 
-For step-by-step instructions on integrating this pattern with the **P12-Keycloak** blueprint, please refer to the dedicated [Keycloak Integration Guide](../docs/keycloak_integration_guide.md).
+For step-by-step instructions on integrating this pattern with the **P12-Keycloak** blueprint, please refer to the dedicated [Keycloak Integration Guide](../docs/operations/keycloak_integration_guide.md).
 
 ---
 

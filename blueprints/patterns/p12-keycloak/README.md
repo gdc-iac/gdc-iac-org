@@ -68,36 +68,63 @@ To deploy the resources, your user account must hold the following GDC IAM roles
 *   **Database Admin:** To provision the PostgreSQL HA cluster.
     *   `roles/db.cluster.creator`
 *   **GKE Developer:** To deploy the pure Kubernetes manifests and Application Pods to the target GKE cluster.
-    *   `roles/gke.developer`
+    *   `namespace-admin` / `cluster-developer`
 
 ## Implementation
 
 You can execute deployment using the automated GitOps cycle or manual execution approaches.
 
 ### Step 1: Deploy Database Backend
- 
- **Option A: Manual (CLI)**
- 
- ```bash
- export PROJECT_ID=<YOUR_PROJECT_ID>
- 
- gdcloud database clusters create keycloak-db \
-   --project=$PROJECT_ID --database-version=POSTGRESQL_14 --availability-type=ZONAL_HA --cpu=2 --memory=8Gi --storage-size=100Gi
- ```
- 
- **Option B: GitOps**
- 
- Sync the `manifests/gdc/db/db-cluster.yaml` declarative configuration to your infrastructure repository.
- 
-### Step 2: Extract Database Secrets
-Keycloak must connect securely to the database provisioned above to execute Schema migrations on startup.
+
+**Option A: Manual (CLI)**
 
 ```bash
-# Wait for DB to be 'READY'. 
-# This script specifically retrieves the managed connection string for Helm.
-export DB_HOST=$(kubectl get secret keycloak-db-credentials -n my-gdc-project -o jsonpath='{.data.host}' | base64 -d)
-export DB_PASSWORD=$(kubectl get secret keycloak-db-credentials -n my-gdc-project -o jsonpath='{.data.password}' | base64 -d)
+export PROJECT_ID=<YOUR_PROJECT_ID>
+export DB_ADMIN_PASSWORD='<YOUR_STRONG_PASSWORD>'
+
+gdcloud database clusters create keycloak-db \
+  --project="${PROJECT_ID}" \
+  --database-version=POSTGRESQL_15 \
+  --availability-type=zonal_ha \
+  --admin-password="${DB_ADMIN_PASSWORD}" \
+  --cpu=2 --memory=8Gi --storage-size=100Gi
 ```
+
+**Option B: GitOps (`ZONE_KUBECONFIG`)**
+
+Replace the base64 placeholder in `Secret/db-pw-keycloak-db` (`echo -n "${DB_ADMIN_PASSWORD}" | base64`) and sync `manifests/gdc/db/db-cluster.yaml` (`Secret/db-pw-keycloak-db` + `DBCluster/keycloak-db`) to the **Zonal Management API Server** (`ZONE_KUBECONFIG`).
+
+### Step 2: Retrieve Database Endpoint, Initialize `keycloak` Database & Configure Credentials
+
+GDC Database Service exposes the primary PostgreSQL endpoint on `ZONE_KUBECONFIG` under `DBCluster` `.status.primary.url` and publishes the server TLS CA certificate in `Secret/dbs-certificates` (`dbs-pg-cert-keycloak-db`):
+
+```bash
+# 1. Wait for keycloak-db to become Ready and retrieve primary endpoint + TLS CA from ZONE_KUBECONFIG
+DB_URL=$(kubectl --kubeconfig="${ZONE_KUBECONFIG}" get dbcluster.postgresql.dbadmin.gdc.goog keycloak-db \
+  -n "${PROJECT_ID}" -o jsonpath='{.status.primary.url}')
+export DB_HOST="${DB_URL%:5432}"
+
+kubectl --kubeconfig="${ZONE_KUBECONFIG}" get secret dbs-certificates \
+  -n "${PROJECT_ID}" -o jsonpath='{.data.dbs-pg-cert-keycloak-db}' | base64 -d > /tmp/keycloak-db-ca.crt
+
+# 2. Connect as dbsadmin and create the dedicated keycloak database
+PGPASSWORD="${DB_ADMIN_PASSWORD}" PGSSLMODE=verify-ca PGSSLROOTCERT=/tmp/keycloak-db-ca.crt \
+  psql -h "${DB_HOST}" -p 5432 -U dbsadmin -d postgres -c "CREATE DATABASE keycloak;"
+
+# 3. Store DB credentials & TLS CA on the User Cluster and configure Keycloak JDBC env vars
+kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" create secret generic keycloak-db-secret \
+  -n "${PROJECT_ID}" \
+  --from-literal=host="${DB_HOST}" \
+  --from-literal=username="dbsadmin" \
+  --from-literal=password="${DB_ADMIN_PASSWORD}" \
+  --from-literal=jdbc_url="jdbc:postgresql://${DB_HOST}:5432/keycloak?sslmode=verify-ca&sslrootcert=/etc/keycloak/db-ca/ca.crt" \
+  --from-file=ca.crt=/tmp/keycloak-db-ca.crt \
+  --dry-run=client -o yaml | kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" apply -f -
+```
+
+Update `KC_DB_URL` (`jdbc:postgresql://${DB_HOST}:5432/keycloak`), `KC_DB_USERNAME` (`dbsadmin`), and `KC_DB_PASSWORD` (referencing `Secret/keycloak-db-secret`) in `manifests/apps/keycloak.yaml` (or pass via Helm values) before deploying to the User Cluster.
+
+> **PostgreSQL 15 Least-Privilege Role Note:** If configuring a dedicated non-`dbsadmin` role (e.g., `CREATE ROLE keycloak WITH LOGIN PASSWORD ...`) instead of `dbsadmin`, connect to `-d keycloak` as `dbsadmin` and run `GRANT ALL PRIVILEGES ON DATABASE keycloak TO keycloak; GRANT ALL ON SCHEMA public TO keycloak;` because PostgreSQL 15+ revokes default `CREATE` privileges on `SCHEMA public` from `PUBLIC`.
 
 ### Step 3: Deploy Identity Application (Kubernetes Manifests)
 
@@ -144,7 +171,7 @@ To validate the integration on your target GDC environment, you can verify conne
 > In GDC physical rack production, components sit securely unified behind platform Hardware Load Balancers and Ingress Gateway HTTPRoutes FQDNs, completely resolving all cookie disjoints!
 
 2. **Manual Verification (Physical GDC-ag Only):** Hit the `/auth/admin` path organically in your browser and enter the default system credentials provisioned in your manifest (e.g., `admin` / `admin`).  
-3. **Advanced Integration Testing:** Once confirmed healthy, you can systematically overlay this Identity Provider atop other architectures (like Pattern 6). For step-by-step instructions on converting a Mock Auth application into a verified Keycloak OIDC citizen, proceed deeply into the **[P12 Keycloak Integration Guide](../docs/keycloak_integration_guide.md)**.
+3. **Advanced Integration Testing:** Once confirmed healthy, you can systematically overlay this Identity Provider atop other architectures (like Pattern 6). For step-by-step instructions on converting a Mock Auth application into a verified Keycloak OIDC citizen, proceed deeply into the **[P12 Keycloak Integration Guide](../docs/operations/keycloak_integration_guide.md)**.
 
 ## Packaging for GDC Air-Gapped Environments
 
@@ -204,7 +231,7 @@ Once transferred to your secure GDC environment, you must unpack and deploy the 
 2. **Load and Push Keycloak Image:** Keycloak relies strictly on its native open-source container image. Load and push the artifact to your local registry:
    ```bash
    docker load -i packages/p12-keycloak/external-dependencies/images/quay_io_keycloak_keycloak_24_0_4.tar
-   docker push harbor.gdc.local/library/keycloak/keycloak:24.0.4
+   docker push harbor.gdc.local/iac/keycloak/keycloak:24.0.4
    ```
 
 3. **Extract API Manifests:** Extract the packaged blueprint configurations:
