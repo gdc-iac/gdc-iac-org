@@ -108,6 +108,19 @@ entries:
   gdc-dbs:
   - apiVersion: v2
     appVersion: "15"
+    created: "2026-12-02T10:41:35.122836954Z"
+    description: A Helm chart for deploying GDC Air-Gapped Database Services (PostgreSQL;
+      Oracle deprecated)
+    digest: 00174e056ac4db0a4bf22d713c2c7544bdd49ea5f66c33cf1e613affe68cc519
+    maintainers:
+    - name: gdc-iac
+    name: gdc-dbs
+    type: application
+    urls:
+    - https://github.com/gdc-iac/gdc-iac-org/releases/download/gdc-dbs-0.2.1/gdc-dbs-0.2.1.tgz
+    version: 0.2.1
+  - apiVersion: v2
+    appVersion: "15"
     created: "2026-11-23T09:43:26.992630243Z"
     description: A Helm chart for deploying GDC Air-Gapped Database Services (PostgreSQL;
       Oracle deprecated)
@@ -360,4 +373,4 @@ entries:
     urls:
     - https://github.com/gdc-iac/gdc-iac-org/releases/download/gdch-dbs-0.1.1/gdch-dbs-0.1.1.tgz
     version: 0.1.1
-generated: "2026-11-23T09:43:26.992652357Z"
+generated: "2026-12-02T10:41:35.122850063Z"
