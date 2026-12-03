@@ -176,3 +176,25 @@ CREATE TABLE IF NOT EXISTS platform_jobs.notification_sinks (
     enabled                 BOOLEAN NOT NULL DEFAULT TRUE,
     updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS platform_jobs.project_quota_index (
+    project_id              TEXT PRIMARY KEY,
+    shard_key               TEXT NOT NULL DEFAULT 'all',
+    tier_ref                TEXT NOT NULL DEFAULT '',
+    enforcement_tier        TEXT NOT NULL DEFAULT 'prod-mr-only',
+    breach_action           TEXT NOT NULL DEFAULT 'gitops-mr-export',
+    health                  TEXT NOT NULL DEFAULT 'healthy' CHECK (health IN ('healthy', 'attention', 'breach')),
+    peak_util_pct           DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    ci_freeze_recommended   BOOLEAN NOT NULL DEFAULT FALSE,
+    unlimited_count         INTEGER NOT NULL DEFAULT 0,
+    finding_count           INTEGER NOT NULL DEFAULT 0,
+    last_run_id             TEXT NOT NULL DEFAULT '',
+    policy_json             JSONB NOT NULL DEFAULT '{}'::jsonb,
+    headroom_json           JSONB NOT NULL DEFAULT '[]'::jsonb,
+    findings_json           JSONB NOT NULL DEFAULT '[]'::jsonb,
+    mr_exports_json         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_quota_index_triage
+    ON platform_jobs.project_quota_index (shard_key, health, peak_util_pct DESC);

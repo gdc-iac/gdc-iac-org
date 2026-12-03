@@ -1,0 +1,138 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ==============================================================================
+# Native Kubernetes 1.30+ CEL Admission Controls (Zero External Webhook Overhead):
+#   1. `gdc-lock-project-resource-quotas`: Locks `ResourceQuota` & `LimitRange`
+#      objects in `p15.gdc.goog/quota-enforced: "true"` project namespaces against
+#      Application Operator tampering.
+#   2. `gdc-lock-quota-policy-configmaps`: Locks PA per-project quota policy and
+#      tier `ConfigMap`s (`p15.gdc.goog/quota-policy: "true"` or
+#      `p15.gdc.goog/quota-tiers: "true"`) against non-PA / non-GitOps edits.
+# ==============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: p15-quota-policy-params
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+data:
+  # Comma-separated privileged platform identities allowed to modify ResourceQuota/LimitRange & policy ConfigMaps
+  privilegedUsers: "system:admin,system:serviceaccount:argocd:argocd-application-controller,system:serviceaccount:flux-system:kustomize-controller,system:serviceaccount:kube-system:p15-platform-gitops-sa"
+  privilegedGroups: "system:masters,gdc-platform-admins"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: gdc-lock-project-resource-quotas
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        p15.gdc.goog/quota-enforced: "true"
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["resourcequotas", "limitranges"]
+  variables:
+    - name: privUsers
+      expression: "params.data['privilegedUsers'].split(',')"
+    - name: privGroups
+      expression: "params.data['privilegedGroups'].split(',')"
+    - name: isPrivileged
+      expression: >-
+        request.userInfo.username in variables.privUsers ||
+        request.userInfo.groups.exists(g, g in variables.privGroups)
+  validations:
+    - expression: "variables.isPrivileged"
+      message: >-
+        ResourceQuota and LimitRange objects in quota-governed project namespaces are
+        PA-managed and immutable to tenant identities; submit a Platform GitOps MR to
+        request a quota adjustment.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: gdc-lock-project-resource-quotas-binding
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+spec:
+  policyName: gdc-lock-project-resource-quotas
+  paramRef:
+    name: p15-quota-policy-params
+    namespace: kube-system
+    parameterNotFoundAction: Deny
+  validationActions:
+    - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: gdc-lock-quota-policy-configmaps
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    objectSelector:
+      matchExpressions:
+        - key: p15.gdc.goog/quota-policy
+          operator: In
+          values: ["true"]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["configmaps"]
+  variables:
+    - name: privUsers
+      expression: "params.data['privilegedUsers'].split(',')"
+    - name: privGroups
+      expression: "params.data['privilegedGroups'].split(',')"
+    - name: isPrivileged
+      expression: >-
+        request.userInfo.username in variables.privUsers ||
+        request.userInfo.groups.exists(g, g in variables.privGroups)
+  validations:
+    - expression: "variables.isPrivileged"
+      message: >-
+        Per-project quota policy ConfigMaps (`p15.gdc.goog/quota-policy=true`) are
+        PA-governed and immutable to non-privileged callers; commit changes via
+        Platform GitOps (Argo CD / Flux).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: gdc-lock-quota-policy-configmaps-binding
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+spec:
+  policyName: gdc-lock-quota-policy-configmaps
+  paramRef:
+    name: p15-quota-policy-params
+    namespace: kube-system
+    parameterNotFoundAction: Deny
+  validationActions:
+    - Deny

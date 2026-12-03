@@ -48,7 +48,7 @@ Your workflow in the portal and REST API is identical regardless of the active e
 
 ## 2. Keycloak (`p12-keycloak`) Integration, Authentication (`AuthN`) & Authorisation (`AuthZ`)
 
-Production deployments on GDC-ag **must** authenticate every human operator and CI pipeline against your internal **Keycloak (`p12-keycloak`)** identity provider using **OIDC Authorization Code + PKCE (`S256`)** and **RS256 JWKS verification** (`ALLOW_SIMULATED_OIDC="false"` is enforced by Rego policy and air-gap packaging gates).
+Production deployments on GDC-ag **must** authenticate every human operator and CI pipeline against your internal **Keycloak (`p12-keycloak`)** identity provider using **OIDC Authorization Code + PKCE (`S256`)** and **RS256 JWKS verification** (`ALLOW_SIMULATED_OIDC="false"` is enforced by native Kubernetes CEL `ValidatingAdmissionPolicy`, `test/validate.sh`, and air-gap packaging gates).
 
 ### 2.1 Prerequisites, Network Policies & Internal CA Trust
 
@@ -103,16 +103,18 @@ GDC_CA_BUNDLE: "/etc/gdc-certs/ca.crt"
   2. After Keycloak returns the RS256 token (via your Gateway OIDC filter, frontend PKCE callback, or the Portal Sign-In box), exchange it at `POST /auth/oidc/session` (accepting either `Authorization: Bearer <RS256_JWT>` or JSON body `{"token": "<RS256_JWT>"}` behind authenticating reverse proxies) to mint a surface-bound `HttpOnly`, `Secure`, `SameSite=Lax` HMAC-signed cookie (`jobs_user_session` on `:8080`, `jobs_admin_session` on `:8081`) plus a session-scoped `csrf_token`. Inspect the active session via `GET /auth/me` and clear the surface cookie via `POST /auth/logout` (or the top-right **`Sign Out`** button).
   3. Every mutating cookie-authenticated call (`POST`, `PUT`, `PATCH`, `DELETE`) must carry `X-CSRF-Token` and originate from the same host or an entry in `CORS_ALLOWED_ORIGINS`.
 
-### 2.5 Authorisation (`AuthZ`) Role Mapping & Verification
+### 2.5 Authorisation (`AuthZ`) Role Mapping, GDC Project IAM Alignment & Verification
 
-`p15-job-manager` maps Keycloak JWT role/group claims deterministically to persona and namespace boundaries (`p15_job_manager/security.py`):
+On GDC Air-Gapped (`GDC-ag`), an Application Operator's access to Pattern 15 **maps directly back to the GDC IAM permissions granted to that operator on each project**. When an IAM Admin onboards a team onto project `<project_id>` via a GDC `ProjectRoleBinding` (backed by an enterprise IdP / Keycloak group), binding that same IdP group or realm role to `ao-job-operator-<project_id>` (or `job-viewer-<project_id>`) guarantees a single source of truth: adding or revoking an operator's project IAM membership in the IdP automatically updates their access across GDC IAM, Pattern 15 Portal (`:8080`), and the Per-Project Quotas Dashboard (`:8088`).
 
-| Keycloak Role / Group Claim | Persona | Authorised Namespaces | `:8080` Portal & REST API | `:8081` PA Admin Console |
-| :--- | :--- | :--- | :--- | :--- |
-| **`pa-job-admin`** | `PA` | `*` (all namespaces) | Full read/write; can register `PA` schedules & cast Four-Eyes peer approvals | **Full Access** (`overview`, `allowed-hosts`, `quotas`, `kill-switch`, `audit-export`) |
-| **`ao-job-operator-<ns>`** *(or `ao-job-operator` for default ns)* | `AO` | `<ns>` only | Full schedule, run, backfill, log & sink read/write inside `<ns>` (`403` on other namespaces or `PA` schedules) | **`403 Forbidden`** |
-| **`job-viewer-<ns>`** *(or `job-viewer` for default ns)* | `AO` (`read-only`) | `<ns>` only | `GET` schedules, runs, redacted logs & findings inside `<ns>` (`403` on all `POST`/`PUT`/`DELETE` mutations) | **`403 Forbidden`** |
-| **No matching role claim** | *Rejected* | *None* | **`403 Forbidden`** (`Principal has no assigned GDC job roles`) | **`403 Forbidden`** |
+`p15-job-manager` (`p15_job_manager/security.py`) and `p15-project-quota-dashboard` (`p15_jobs/auth_oidc.py`) map verified Keycloak JWT `roles`, `realm_access.roles`, and `groups` claims deterministically to persona and project boundaries:
+
+| Keycloak Role / IdP Group Claim | GDC Project IAM Counterpart | Persona | Authorised Projects / Namespaces | `:8080` Portal & REST API | `:8081` PA Admin Console | `:8088` Quotas Dashboard |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`pa-job-admin`** | Platform Administrator (`gdc-platform-admins`) | `PA` | `*` (all projects) | Full read/write; registers `PA` schedules & casts Four-Eyes approvals | **Full Access** (`overview`, `allowed-hosts`, `quotas`, `kill-switch`, `audit-export`) | Org-wide portfolio + Read-Only GitOps Planner + shard telemetry |
+| **`ao-job-operator-<project_id>`** | Project `ProjectRoleBinding` (AO write role on `<project_id>`) | `AO` | `<project_id>` only | Full schedule, run, backfill, log & sink read/write inside `<project_id>` (`403` elsewhere) | **`403 Forbidden`** | Read-only view & CSV scoped strictly to `<project_id>` (org-wide shard totals redacted) |
+| **`job-viewer-<project_id>`** | Project `ProjectRoleBinding` (read-only viewer on `<project_id>`) | `AO` (`read-only`) | `<project_id>` only | `GET` schedules, runs, redacted logs & findings inside `<project_id>` (`403` on mutations) | **`403 Forbidden`** | Read-only view & CSV scoped strictly to `<project_id>` |
+| **No matching role / group claim** | No GDC project grant | *Rejected* | *None* | **`403 Forbidden`** | **`403 Forbidden`** | **`401 Unauthorized`** (fail-closed) |
 
 **Verify Keycloak AuthN & AuthZ End-to-End:**
 
@@ -230,19 +232,28 @@ Pattern 15 ships three customer-agnostic starter modes in `p15-reference-worker`
 >                            .runner (USER 65532:65532)          p15-example-inventory-job:v1.0.0      gdc-standard-job-runner-v1
 > ```
 
-Pattern 15 ships a complete, runnable custom worker template in [`examples/custom-job-inventory/`](../examples/custom-job-inventory/) implementing mode `inventory-audit-report`. This walkthrough takes you all the way from Python source code and hardened container packaging to Harbor registry upload, schedule registration, live Dashboard execution, and verified redacted output in GDC Object Storage.
+Pattern 15 ships two complete, runnable custom worker templates:
+- **AO Namespace Job Template (`examples/custom-job-inventory/`):** Mode `inventory-audit-report` (`ao-inventory-audit-15m`) walked through step-by-step below.
+- **PA Org-Wide Per-Project Resource Quota Job + `:8088` OIDC Dashboard (`examples/per-project-resource-quotas/`):** Mode `enforce-project-quotas` (`pa-project-quota-audit-15m`) governing Plane 1 Kubernetes `ResourceQuota`s (locked via native K8s CEL `ValidatingAdmissionPolicy`), Plane 2 Zonal & Global IaaS/PaaS budgets, scalable per-project GitOps policy `ConfigMap`s (`manifests/quotas-gitops/`), and an OIDC-scoped portfolio dashboard on Port `8088`. See [`examples/per-project-resource-quotas/README.md`](../examples/per-project-resource-quotas/README.md).
 
-#### Step 1: Project Layout & Custom Worker Source Code (`examples/custom-job-inventory/`)
+#### Step 1: Project Layout & Custom Worker Source Code (`examples/`)
 
 Organise your custom job using the standard module layout expected by `gdc-standard-job-runner-v1` (`python3 -m p15_jobs.runner`):
 
 ```text
-examples/custom-job-inventory/
-├── Dockerfile              # Multi-stage, non-root (65532:65532), readOnlyRootFilesystem-safe
-├── requirements.txt        # Pinned Python dependencies (0 HIGH/CRITICAL CVEs)
-└── p15_jobs/
-    ├── __init__.py
-    └── runner.py           # CLI contract, WAL-first write, redaction & exit-code 2 guardrail
+examples/
+├── custom-job-inventory/                 # AO Namespace Worker Template (`inventory-audit-report`)
+│   ├── Dockerfile                        # Multi-stage, non-root (65532:65532), readOnlyRootFilesystem-safe
+│   ├── requirements.txt                  # Pinned Python dependencies (0 HIGH/CRITICAL CVEs)
+│   └── p15_jobs/
+│       ├── __init__.py
+│       └── runner.py                     # CLI contract, WAL-first write, redaction & exit-code 2 guardrail
+└── per-project-resource-quotas/          # PA Org-Wide Quota Job (`enforce-project-quotas`) + :8088 Dashboard
+    ├── Dockerfile                        # Hardened multi-stage image (reused by worker + :8088 dashboard)
+    ├── requirements.txt
+    ├── p15_jobs/                         # quota_common, k8s_registry, pg_index, quota_enforcer, runner, auth_oidc, aggregator, ui_assets, dashboard
+    ├── scripts/                          # validate_project_quota.py (CI), review_project_quotas.py (multi-shard CLI)
+    └── manifests/                        # quotas-gitops/ (tiers + per-project CMs), cel-vap-lock-resource-quotas, quota-dashboard (:8088), gdc-monitoring-rules
 ```
 
 **Custom Worker Implementation (`examples/custom-job-inventory/p15_jobs/runner.py`):**

@@ -28,6 +28,7 @@ Disconnected sovereign organisations running on **Google Distributed Cloud Air-G
 > **Companion Documentation:**
 > - **Operator User Guide (`PA` & `AO` Day-2 Playbook + E2E Custom Job Walkthrough):** [`docs/user-guide.md`](./docs/user-guide.md)
 > - **Runnable Custom Job Example (`inventory-audit-report` Code-to-Run):** [`examples/custom-job-inventory/README.md`](./examples/custom-job-inventory/README.md)
+> - **Runnable Per-Project Resource Quota Example (`enforce-project-quotas` Code-to-Run):** [`examples/per-project-resource-quotas/README.md`](./examples/per-project-resource-quotas/README.md)
 > - **Air-Gapped Notification & Incident Integration Guide:** [`docs/notification-integrations.md`](./docs/notification-integrations.md)
 
 ---
@@ -223,7 +224,8 @@ helm upgrade --install p15-job-orchestrator ./p15-job-orchestrator/chart \
 | :--- | :--- | :--- |
 | **Control Plane & Dual-Port UI** | `example-app/job-manager/Dockerfile` | `p15-job-manager:v1.0.0` |
 | **Unified Starter Worker (`3` Modes)** | `example-app/jobs/Dockerfile` | `p15-reference-worker:v1.0.0` |
-| **Custom Job Example (`inventory-audit-report`)** | `examples/custom-job-inventory/Dockerfile` | `p15-example-inventory-job:v1.0.0` *(optional example)* |
+| **Custom Job Example (`inventory-audit-report`)** | `examples/custom-job-inventory/Dockerfile` | `p15-example-inventory-job:v1.0.0` *(optional AO example)* |
+| **Per-Project Quota Job & `:8088` Dashboard (`enforce-project-quotas`)** | `examples/per-project-resource-quotas/Dockerfile` | `p15-project-quota-job:v1.0.0` *(optional PA governance example)* |
 | **Argo Workflow Controller *(Profile A)*** | `quay.io/argoproj/workflow-controller` (pinned in `external_images.txt`) | `workflow-controller:<pinned-tag>` |
 | **Argo Executor (`argoexec`) *(Profile A)*** | `quay.io/argoproj/argoexec` (pinned in `external_images.txt`) | `argoexec:<pinned-tag>` |
 | **Argo Server UI/API *(Profile A)*** | `quay.io/argoproj/argocli` (pinned in `external_images.txt`) | `argocli:<pinned-tag>` |
@@ -239,22 +241,33 @@ p15-job-orchestrator/
 ├── external_images.txt                # Pinned 3P Argo Workflows v3.6.2 images for Harbor mirroring
 ├── chart/                             # Issue #54 Helm chart (gdc.enabled=false, apps.enabled=true)
 ├── diagrams/
-│   └── p15-job-orchestrator-arch.svg  # Scalable architecture diagram
+│   └── p15-job-orchestrator-arch.svg  # Scalable architecture diagram (incl. Quota Job & :8088 Dashboard)
 ├── docs/
-│   ├── user-guide.md                  # PA & AO Operator Guide (incl. Sec 4.1 Code-to-Run example)
+│   ├── user-guide.md                  # PA & AO Operator Guide (incl. Sec 2.5 IAM Auth & Sec 4.1 Examples)
 │   └── notification-integrations.md   # Dual-path air-gapped alerting & HMAC outbox guide
 ├── example-app/
 │   ├── common/                        # Shared S3 storage adapter & secret redaction
 │   ├── job-manager/                   # Dual-port FastAPI control plane (:8080 Portal, :8081 Admin)
 │   └── jobs/                          # Unified 3-mode reference starter worker
 ├── examples/
-│   └── custom-job-inventory/          # Runnable custom job template (mode: inventory-audit-report)
-│       ├── README.md
-│       ├── Dockerfile                 # Multi-stage non-root (65532:65532) container
+│   ├── custom-job-inventory/          # Runnable AO custom job template (mode: inventory-audit-report)
+│   │   ├── README.md
+│   │   ├── Dockerfile                 # Multi-stage non-root (65532:65532) container
+│   │   ├── requirements.txt
+│   │   └── p15_jobs/runner.py         # WAL-first write, [REDACTED_TOKEN] scrub, exit code 2
+│   └── per-project-resource-quotas/   # PA Org-Wide Per-Project Quota Job + OIDC Dashboard (:8088)
+│       ├── README.md                  # Multi-plane governance, IAM auth scoping & Day-2 GitOps guide
+│       ├── Dockerfile                 # Hardened non-root image (reused by worker & :8088 dashboard)
 │       ├── requirements.txt
-│       └── p15_jobs/runner.py         # WAL-first write, [REDACTED_TOKEN] scrub, exit code 2
+│       ├── p15_jobs/                  # quota_common, k8s_registry, pg_index, quota_enforcer, runner, auth_oidc, aggregator, ui_assets, dashboard
+│       ├── scripts/                   # validate_project_quota.py (CI), review_project_quotas.py (multi-shard CLI)
+│       └── manifests/
+│           ├── quotas-gitops/         # Scalable Option C layout: tiers-configmap.yaml + projects/<id>.yaml + rbac.yaml
+│           ├── cel-vap-lock-resource-quotas.yaml # Native K8s CEL locks on ResourceQuota, LimitRange & quota policy CMs
+│           ├── quota-dashboard.yaml   # HA (2x + PDB) OIDC-protected Quotas Dashboard (:8088)
+│           └── gdc-monitoring-rules.yaml # Dead-man's switch, circuit breaker & breach MonitoringRules
 ├── manifests/
-│   ├── apps/                          # Profile A (Argo) & Profile B (K8s-native) app manifests
+│   ├── apps/                          # Profile A (Argo), Profile B (K8s-native) & cel-vap-p15-security-guardrails.yaml
 │   └── gdc/                           # Stage 2 GDC-ag DBCluster, Bucket, PNP & Observability CRDs
 └── scripts/
     ├── build.sh                       # Container image build & offline tarball helper

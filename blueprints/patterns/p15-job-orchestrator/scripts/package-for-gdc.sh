@@ -47,7 +47,8 @@ if [[ -d "${PATTERN_DIR}/example-app/common" ]]; then
     "${PATTERN_DIR}/example-app/job-manager" \
     "${PATTERN_DIR}/example-app/jobs" \
     "${PATTERN_DIR}/example-app/mock-notifier" \
-    "${PATTERN_DIR}/examples/custom-job-inventory"; do
+    "${PATTERN_DIR}/examples/custom-job-inventory" \
+    "${PATTERN_DIR}/examples/per-project-resource-quotas"; do
     if [[ -d "${ctx}" ]]; then
       rm -rf "${ctx}/common"
       cp -r "${PATTERN_DIR}/example-app/common" "${ctx}/common"

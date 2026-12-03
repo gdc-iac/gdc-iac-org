@@ -1,0 +1,100 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ==============================================================================
+# Reusable PA T-Shirt Quota Tiers (`ConfigMap/p15-quota-tiers`)
+# Individual project files under `projects/<project_id>.yaml` reference a tier
+# (`tier_ref: "tier-s" | "tier-m" | "tier-l"`) and override only exceptions.
+# Protected against tenant tampering by `ValidatingAdmissionPolicy/gdc-lock-quota-policy-configmaps`.
+# ==============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: p15-quota-tiers
+  namespace: platform-jobs # kpt-set: ${namespace}
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+    p15.gdc.goog/quota-tiers: "true"
+data:
+  tiers.json: |
+    {
+      "tiers": {
+        "tier-s": {
+          "enforcement_tier": "nonprod-audit",
+          "breach_action": "alert-only",
+          "warn_pct": 85,
+          "critical_pct": 95,
+          "plane1_k8s_resource_quota": {
+            "requests.cpu": "2",
+            "requests.memory": "4Gi",
+            "pods": "15"
+          },
+          "plane2_caps": {
+            "max_vm_vcpu": 8,
+            "max_vm_ram_gi": 32,
+            "max_disk_gib": 512,
+            "max_db_clusters": 1,
+            "max_db_vcpu": 2,
+            "max_cluster_nodes": 3,
+            "max_buckets": 2
+          },
+          "gemini_rpm_cap": 30,
+          "harbor_storage_gb": 50
+        },
+        "tier-m": {
+          "enforcement_tier": "prod-mr-only",
+          "breach_action": "gitops-mr-export",
+          "warn_pct": 80,
+          "critical_pct": 95,
+          "plane1_k8s_resource_quota": {
+            "requests.cpu": "8",
+            "requests.memory": "16Gi",
+            "pods": "40"
+          },
+          "plane2_caps": {
+            "max_vm_vcpu": 16,
+            "max_vm_ram_gi": 64,
+            "max_disk_gib": 1024,
+            "max_db_clusters": 2,
+            "max_db_vcpu": 8,
+            "max_cluster_nodes": 6,
+            "max_buckets": 4
+          },
+          "gemini_rpm_cap": 120,
+          "harbor_storage_gb": 250
+        },
+        "tier-l": {
+          "enforcement_tier": "prod-mr-only",
+          "breach_action": "block-ci-and-mr",
+          "warn_pct": 80,
+          "critical_pct": 95,
+          "plane1_k8s_resource_quota": {
+            "requests.cpu": "16",
+            "requests.memory": "64Gi",
+            "pods": "80"
+          },
+          "plane2_caps": {
+            "max_vm_vcpu": 64,
+            "max_vm_ram_gi": 256,
+            "max_disk_gib": 4096,
+            "max_db_clusters": 4,
+            "max_db_vcpu": 16,
+            "max_cluster_nodes": 12,
+            "max_buckets": 10
+          },
+          "gemini_rpm_cap": 300,
+          "harbor_storage_gb": 1000
+        }
+      }
+    }

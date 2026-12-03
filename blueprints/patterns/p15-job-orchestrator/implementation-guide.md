@@ -18,7 +18,7 @@ Copyright 2026 Google. This software is provided as-is, without warranty or repr
 
 # **Solution Reference Implementation - Pattern 15: GDC-ag Generic Job Management & Orchestration Platform (`p15-job-orchestrator`)**
 
-> **Version:** 1.3  
+> **Version:** 1.4  
 > **Specification ID:** `PRD-GDC-AG-P15-JOB-ORCHESTRATOR`  
 > **Target Environment:** Google Distributed Cloud Air-Gapped (`GDC-ag` `v1.16.2+`)
 
@@ -41,6 +41,7 @@ Disconnected sovereign organisations operating on **Google Distributed Cloud Air
 | :--- | :---: | :--- | :--- | :--- |
 | **`https://jobs.gdc.local`** | `8080` | `svc/p15-job-manager` | `AO` & `PA` (`jobs_user_session` HMAC cookie; `ao-job-operator-<ns>`, `job-viewer-<ns>`, `pa-job-admin`) | **Job Portal & OpenAPI REST API**: Offline SPA dashboard, schedule CRUD, Next-5 UTC/IANA cron preview + DST warnings, `Run Now` & historical backfill, redacted Object Storage log viewer, four-eyes HITL queue, and namespace notification sinks. |
 | **`https://admin.jobs.gdc.local`** | `8081` | `svc/p15-job-manager` | `PA` Only (`jobs_admin_session` HMAC cookie; `pa-job-admin` required — `401`/`403` for `AO`) | **PA Platform Admin Console**: Cross-project job inventory, **Emergency Pause-All Kill-Switch**, `ALLOWED_NOTIFICATION_HOSTS` SSRF governance, approved worker template/Harbor prefix policy, namespace concurrency quotas, and immutable audit export. |
+| **`https://quotas.jobs.gdc.local`** *(Optional PA Example)* | `8088` | `svc/p15-project-quota-dashboard` | `PA` (org-wide + GitOps Planner) & `AO` (strictly scoped to authorised GDC IAM projects via `p15_quota_dash_session`) | **HA Per-Project Quotas Dashboard**: Offline `2x` HA (`PodDisruptionBudget`) read-only portfolio view & CSV headroom export fed by `O(shards)` S3 `latest.json` pointers and optional fail-open PostgreSQL `project_quota_index`; supports OIDC PKCE (`S256`) + AD/LDAP `groups` mapping back to GDC `ProjectRoleBinding`s. |
 | **`svc/p15-job-manager:9091`** | `9091` | `/metrics` (`MonitoringTarget`) | GDC Cortex / Prometheus (`IO` / `PA`) | **Telemetry & Dead-Man's-Switch Scrape Port**: Exposes 7 Prometheus metric families (`gdc_job_last_success_timestamp_seconds`, `gdc_job_runs_total`, `gdc_job_duration_seconds`, `gdc_job_watermark_lag_seconds`, `gdc_job_enforcement_violations_total`, `gdc_job_self_heal_actions_total`, `gdc_job_circuit_breaker_open`) + outbox dead-letter counters. |
 | **`https://keycloak.gdc.local`** | `443` | `svc/keycloak` (`p12-keycloak`) | `PA` / `IO` (`gdc-jobs-realm`) | **Keycloak OIDC Identity Provider**: Issues RS256 JWTs with PKCE (`S256`) and group RBAC claims for `:8080` and `:8081`. |
 | **`https://objectstorage.gdc.goog`** | `443` | Zonal `Bucket` (`object.gdc.goog/v1`) | Projected K8s Secret (`s3v4` + `AWS_CA_BUNDLE`) | **400-Day Retention-Locked Ledger**: Stores secret-redacted job WALs, `result.json` artifacts, and pre-remediation KRM rollback snapshots. |
@@ -59,6 +60,9 @@ Disconnected sovereign organisations operating on **Google Distributed Cloud Air
 * **Two-Layer Self-Healing & Anti-ClickOps GitOps Protection:**
   * **Layer 1 (Execution & Ledger):** K8s `Lease` singleton Zombie Reaper, `M=5` consecutive-failure circuit breaker, bounded PostgreSQL pools (`min=1, max=10`, `pool_pre_ping`, `15s/5s/3` keepalives), and Object Storage WAL replay surviving unplanned PostgreSQL `DBCluster` HA automatic failovers on GDC-ag `v1.16.2+` (`~90s` `3×30s` health-check detection + standby promotion, `~2+ min` typical total RTO; [Configure high availability](https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/gdcag/application/ao-user/db-configure-ha#about-high-availability)) and planned maintenance windows with zero lost runs.
   * **Layer 2 (Bounded Target Remediation):** `audit` (default) $\rightarrow$ `hitl-approval` (four-eyes + SHA-256/`resourceVersion` `409 Conflict` TOCTOU guard) $\rightarrow$ `auto-remediate` (`maxActionsPerRun=5`, `3600s` cooldown, `< 1h` GitOps tug-of-war downgrade, 1-click snapshot rollback), plus Argo CD / Flux read-only YAML/MR export.
+* **Native Kubernetes `1.30+` CEL Guardrails & Scalable Per-Project Quota Management (`examples/per-project-resource-quotas/`):**
+  * Zero-webhook `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy` controls enforce PSS Restricted / pinned images / `ALLOW_SIMULATED_OIDC="false"` (`manifests/apps/cel-vap-p15-security-guardrails.yaml`) and lock project `ResourceQuota`, `LimitRange`, and per-project policy `ConfigMap`s (`cel-vap-lock-resource-quotas.yaml`).
+  * The optional `p15-project-quota-job` PA governance example audits Plane 1 `ResourceQuota`s plus Plane 2 Zonal Management APIs (`Cluster.spec.nodePools[].nodeCount`, `VirtualMachine`, `VirtualMachineDisk`, PostgreSQL/AlloyDB Omni/Oracle `DBCluster`, `Bucket`, immutable `HarborProject.spec.harborProjectConfig.storageQuotaGB`) and Global Org APIs (`quotamanagement.global.gdc.goog/v1alpha1` `QuotaValue` `-1` override detection), scaling past `1,000+` projects via per-project GitOps `ConfigMap`s (`manifests/quotas-gitops/`, `0` CRDs), per-project schema isolation (`POL-QUOTA-SCHEMA-000`), optional PostgreSQL `project_quota_index`, and `O(shards)` S3 `latest.json` pointers.
 
 ---
 
@@ -73,6 +77,7 @@ Pattern 15 is **100% CPU-based (`0 GPUs` required)** across all control-plane an
 | **`p15-job-manager` (Control Plane `:8080`/`:8081`/`:9091`)** | `2` (`PDB minAvailable: 1`) | `250m` / `1000m` | `512Mi` / `1Gi` | **No** | K8s `Lease` singleton coordinates Reaper, Watcher & Outbox Dispatcher. |
 | **Argo `workflow-controller` & `argo-server` *(Profile A Only)*** | `2` + `2` | `250m` / `1000m` | `512Mi` / `1Gi` | **No** | Omitted completely in Profile B (`engine.mode: "k8s-native"`). |
 | **`p15-reference-worker` (Per Ephemeral Shard / Run)** | Ephemeral (`1..50`) | `100m` / `500m` | `256Mi` / `512Mi` | **No** | Governed by `PriorityClass`, `ResourceQuota`, `LimitRange`, and `ttlSecondsAfterFinished: 86400`. |
+| **`p15-project-quota-dashboard` *(Optional `:8088` Example)*** | `2` (`PDB minAvailable: 1`) | `100m` / `500m` | `128Mi` / `256Mi` | **No** | Read-only HA OIDC/PKCE portfolio dashboard backed by `O(shards)` S3 `latest.json` pointers and optional PostgreSQL `project_quota_index`. |
 
 ### **3.2 Cluster & Stage 2 Persistence T-Shirt Sizing Tiers**
 

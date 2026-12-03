@@ -1,0 +1,193 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ==============================================================================
+# GDC Air-Gapped Per-Project Resource Quotas Dashboard (Deployed With the Job)
+#   - High Availability (`replicas: 2` + `PodDisruptionBudget`) reusing the same
+#     hardened non-root image (`p15-project-quota-job`) and read-only ServiceAccount
+#     (`p15-ao-worker-sa`, ZERO Secret API read/write).
+#   - Strict Keycloak OIDC RS256 JWKS + optional PKCE S256 SSO (`REQUIRE_OIDC_AUTH="true"`,
+#     `COOKIE_SECURE="true"`, `ALLOW_UNSCOPED_DEFAULT_NS_ROLES="false"`).
+#   - Create `Secret/p15-dashboard-cookie-secret` (`DASHBOARD_COOKIE_SECRET`, 64-hex random)
+#     via Vault / KMS before scaling past 1 replica so session cookies validate across pods.
+# ==============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: p15-project-quota-dashboard
+  namespace: platform-jobs # kpt-set: ${namespace}
+  labels:
+    app: p15-project-quota-dashboard
+    app.kubernetes.io/name: p15-project-quota-dashboard
+    app.kubernetes.io/part-of: p15-job-orchestrator
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: p15-project-quota-dashboard
+  template:
+    metadata:
+      labels:
+        app: p15-project-quota-dashboard
+        app.kubernetes.io/name: p15-project-quota-dashboard
+        app.kubernetes.io/part-of: p15-job-orchestrator
+    spec:
+      serviceAccountName: p15-ao-worker-sa
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: quota-dashboard
+          image: harbor.gdc.local/blueprint-images/p15-project-quota-job:v1.0.0
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-m", "p15_jobs.dashboard"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: p15-job-manager-config
+                optional: true
+            - secretRef:
+                name: p15-s3-credentials
+                optional: true
+          env:
+            - name: PORT
+              value: "8080"
+            - name: REQUIRE_OIDC_AUTH
+              value: "true"
+            - name: COOKIE_SECURE
+              value: "true"
+            - name: ALLOW_UNSCOPED_DEFAULT_NS_ROLES
+              value: "false"
+            - name: DASHBOARD_CACHE_TTL_SECONDS
+              value: "20"
+            - name: QUOTA_JOB_ID
+              value: "pa-project-quota-audit-15m"
+            - name: DASHBOARD_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: p15-dashboard-cookie-secret
+                  key: DASHBOARD_COOKIE_SECRET
+                  optional: true
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: gdc-certs
+              mountPath: /etc/gdc-certs
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: gdc-certs
+          configMap:
+            name: gdc-ca-bundle
+            optional: true
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: p15-project-quota-dashboard-pdb
+  namespace: platform-jobs # kpt-set: ${namespace}
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: p15-project-quota-dashboard
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: p15-project-quota-dashboard
+  namespace: platform-jobs # kpt-set: ${namespace}
+  labels:
+    app: p15-project-quota-dashboard
+    app.kubernetes.io/part-of: p15-job-orchestrator
+spec:
+  type: ClusterIP
+  selector:
+    app: p15-project-quota-dashboard
+  ports:
+    - name: http
+      port: 8088
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: p15-quota-dashboard-ingress
+  namespace: platform-jobs # kpt-set: ${namespace}
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+spec:
+  podSelector:
+    matchLabels:
+      app: p15-project-quota-dashboard
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: gdc-gateway-system
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: platform-admin
+      ports:
+        - protocol: TCP
+          port: 8080

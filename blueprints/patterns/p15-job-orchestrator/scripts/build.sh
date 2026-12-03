@@ -110,7 +110,8 @@ for target_ctx in \
   "${PATTERN_DIR}/example-app/job-manager" \
   "${PATTERN_DIR}/example-app/jobs" \
   "${PATTERN_DIR}/example-app/mock-notifier" \
-  "${PATTERN_DIR}/examples/custom-job-inventory"; do
+  "${PATTERN_DIR}/examples/custom-job-inventory" \
+  "${PATTERN_DIR}/examples/per-project-resource-quotas"; do
   if [[ -d "${target_ctx}" ]]; then
     rm -rf "${target_ctx}/common"
     cp -r "${PATTERN_DIR}/example-app/common" "${target_ctx}/common"
