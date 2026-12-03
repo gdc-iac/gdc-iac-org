@@ -26,6 +26,7 @@ metadata:
     app.kubernetes.io/part-of: p15-job-orchestrator
 spec:
   interval: 60s
+  limit: 0
   alertRules:
     - alert: P15QuotaAuditJobDeadManSwitch
       expr: >-
@@ -34,7 +35,8 @@ spec:
       for: 5m
       labels:
         severity: critical
-        component: p15-project-quota-job
+        code: P15_QUOTA_DEAD_MANS_SWITCH
+        resource: p15-project-quota-job
       annotations:
         summary: "Per-project resource quota job has not succeeded in >45 minutes"
         description: "Verify Pattern 15 leader Lease, PostgreSQL DBCluster, and Argo/CronJob schedule."
@@ -43,7 +45,8 @@ spec:
       for: 2m
       labels:
         severity: critical
-        component: p15-project-quota-job
+        code: P15_QUOTA_CIRCUIT_BREAKER_OPEN
+        resource: p15-project-quota-job
       annotations:
         summary: "Circuit breaker OPEN for pa-project-quota-audit-15m"
         description: "Inspect Pattern 15 Portal (:8080) failure logs and clear the circuit breaker after remediation."
@@ -51,8 +54,9 @@ spec:
       expr: sum(increase(gdc_job_enforcement_violations_total{job_name="pa-project-quota-audit-15m",severity="critical"}[1h])) > 0
       for: 1m
       labels:
-        severity: high
-        component: p15-project-quota-job
+        severity: error
+        code: P15_QUOTA_BREACH_DETECTED
+        resource: p15-project-quota-job
       annotations:
         summary: "Critical per-project resource quota breach detected"
         description: "Review project-quota-headroom.csv and exported GitOps MR payloads in Object Storage."

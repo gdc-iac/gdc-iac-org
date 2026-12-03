@@ -35,7 +35,7 @@ from typing import Any, Callable
 from .k8s_registry import resolve_shard_key  # Also ensures `common/` is on sys.path
 from common.redaction import redact_payload
 from common.storage import DualModeStorageAdapter, build_job_artifact_key
-from .quota_enforcer import execute_project_quota_enforcement
+from .quota_enforcer import execute_project_quota_enforcement, write_latest_shard_pointer
 
 SUPPORTED_MODES = ("enforce-project-quotas",)
 
@@ -84,7 +84,12 @@ def run_project_quota_job(
         registry_override=registry_override,
         k8s_list_fn=k8s_list_fn,
         plane2_fixture_override=plane2_fixture_override,
+        now_utc=now,
+        write_latest_pointer=False,
     )
+
+    pointer_key = str(result.pop("latest_pointer_key", "") or "")
+    pointer_doc = result.pop("latest_pointer_doc", None)
 
     result.setdefault("metrics", {})["duration_ms"] = round((time.monotonic() - t0) * 1000, 2)
     result["sink_uri"] = sink_uri or result.get("wal_uri", "")
@@ -93,6 +98,11 @@ def run_project_quota_job(
 
     key = build_job_artifact_key(ns, job_id, run_id, "result.json", ts=now)
     result["artifact_uri"] = store.put_json(key, result, redact=False)
+
+    # Persist `latest.json` pointer strictly AFTER `result.json` is durably stored (monotonic window_end guard)
+    if pointer_key and isinstance(pointer_doc, dict):
+        pointer_doc["result_key"] = key
+        write_latest_shard_pointer(store, pointer_key, pointer_doc)
 
     if output_file:
         out_path = Path(output_file)

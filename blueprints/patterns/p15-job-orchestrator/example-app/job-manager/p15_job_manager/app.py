@@ -288,25 +288,28 @@ class ControlPlaneHub:
         return {"is_leader": ran, "result": result}
 
     def _enforce_same_origin(self, norm_headers: dict[str, str]) -> None:
-        """Reject cross-origin state-changing requests unless explicitly allowlisted in CORS."""
+        """Reject cross-origin or `Origin: null` state-changing requests unless explicitly allowlisted."""
         origin = norm_headers.get("origin", "").strip()
         if not origin:
             return
+        parsed_origin = urlparse(origin)
+        if not parsed_origin.scheme or not parsed_origin.netloc:
+            raise SecurityValidationError(f"Cross-origin mutation blocked for Origin {origin!r}")
         req_host = norm_headers.get("host", "").strip().lower()
-        fwd_host = norm_headers.get("x-forwarded-host", "").split(",")[0].strip().lower()
-        origin_netloc = urlparse(origin).netloc.lower()
-        same_origin = bool(origin_netloc and origin_netloc in {h for h in (req_host, fwd_host) if h})
+        origin_netloc = parsed_origin.netloc.lower()
+        same_origin = bool(req_host and origin_netloc == req_host)
         if not same_origin and origin not in self.config.cors_allowed_origins:
             raise SecurityValidationError(f"Cross-origin mutation blocked for Origin {origin!r}")
 
     def _resolve_oidc_redirect_uri(self, req_headers: dict[str, str], admin_surface: bool) -> str:
-        if self.config.oidc_redirect_uri:
+        if admin_surface and self.config.oidc_admin_redirect_uri:
+            return self.config.oidc_admin_redirect_uri
+        if not admin_surface and self.config.oidc_redirect_uri:
             return self.config.oidc_redirect_uri
         norm = {k.lower(): v for k, v in req_headers.items()}
-        proto = norm.get("x-forwarded-proto", "https" if self.config.cookie_secure else "http").split(",")[0].strip()
+        proto = "https" if self.config.cookie_secure else "http"
         host = (
-            norm.get("x-forwarded-host", "").split(",")[0].strip()
-            or norm.get("host", "").strip()
+            norm.get("host", "").strip()
             or ("localhost:8081" if admin_surface else "localhost:8080")
         )
         return f"{proto}://{host}/auth/oidc/callback"
@@ -429,12 +432,6 @@ class ControlPlaneHub:
                     200 if db_ok else 503,
                     {"ready": db_ok, "db_backend": self.ledger.backend},
                     req_headers,
-                )
-            if path == "/metrics" and method_u == "GET":
-                hdrs = dict(DEFAULT_SECURITY_HEADERS)
-                hdrs["Content-Type"] = "text/plain; version=0.0.4; charset=utf-8"
-                return HTTPResponseEnvelope(
-                    200, self.metrics.render_prometheus().encode("utf-8"), hdrs
                 )
             if path == "/openapi.json" and method_u == "GET":
                 return self._json_response(200, build_openapi_spec(surface), req_headers)
@@ -803,13 +800,14 @@ class ControlPlaneHub:
         norm_hdrs = {k.lower(): v for k, v in req_headers.items()}
         provided_secret = norm_hdrs.get("x-p15-webhook-secret", "").strip()
         expected_secret = (self.config.argo_webhook_secret or "").strip()
+        caller_principal: AuthPrincipal | None = None
         if provided_secret:
             if not expected_secret or not hmac.compare_digest(provided_secret, expected_secret):
                 raise AuthenticationError("Invalid X-P15-Webhook-Secret header")
         else:
             # Fallback to standard Bearer OIDC JWT authentication when secret header is not supplied
-            principal = self._authenticate("POST", req_headers, admin_surface=False)
-            if not principal.can_mutate:
+            caller_principal = self._authenticate("POST", req_headers, admin_surface=False)
+            if not caller_principal.can_mutate:
                 raise AuthorizationError("Argo onExit webhook caller lacks mutation privileges")
 
         payload = json.loads(body.decode("utf-8") or "{}") if body else {}
@@ -826,12 +824,15 @@ class ControlPlaneHub:
             job = self.ledger.get_job_definition(job_id)
             if not job:
                 raise KeyError(f"Schedule '{job_id}' not found")
+            target_ns = str(job["namespace"] or ns)
+            if caller_principal is not None:
+                caller_principal.check_namespace_access(target_ns, require_write=True)
             now_iso = normalize_utc_iso(datetime.now(timezone.utc))
             run = self.ledger.upsert_job_run(
                 {
                     "run_id": run_id,
                     "job_id": job_id,
-                    "namespace": job["namespace"] or ns,
+                    "namespace": target_ns,
                     "engine_mode": "argo",
                     "engine_ref": f"Workflow/{run_id}",
                     "trigger_type": "schedule",
@@ -844,6 +845,9 @@ class ControlPlaneHub:
             )
         else:
             job_id = run["job_id"]
+            target_ns = str(run["namespace"])
+            if caller_principal is not None:
+                caller_principal.check_namespace_access(target_ns, require_write=True)
 
         phase = str(payload.get("phase") or payload.get("status") or "").strip().lower()
         if payload.get("exit_code") is not None:
@@ -1051,6 +1055,23 @@ class ControlPlaneHub:
                 "notification_sinks": payload.get("notification_sinks", ["portal-default"]),
                 "created_by": (existing or {}).get("created_by") or principal.subject,
             }
+            raw_sinks = payload.get("notification_sinks", ["portal-default"])
+            if not isinstance(raw_sinks, list):
+                raise SecurityValidationError("notification_sinks must be a JSON array of sink names")
+            validated_sinks: list[str] = []
+            for s_name in raw_sinks:
+                s_clean = str(s_name or "").strip()
+                if not s_clean:
+                    continue
+                sink_rec = self.ledger.get_sink(s_clean)
+                if sink_rec is not None:
+                    sink_ns = str(sink_rec.get("namespace") or "*")
+                    if sink_ns != "*" and sink_ns != ns:
+                        raise AuthorizationError(
+                            f"Schedule in namespace '{ns}' cannot reference sink '{s_clean}' owned by '{sink_ns}'"
+                        )
+                validated_sinks.append(s_clean)
+            candidate["notification_sinks"] = validated_sinks or ["portal-default"]
             reconcile = self.engine.reconcile_schedule(candidate)
             if reconcile["gitops_protected"] and existing is not None:
                 # Do NOT overwrite existing GitOps-managed schedule in DB or cluster!

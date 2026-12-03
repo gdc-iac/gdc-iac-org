@@ -30,6 +30,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
 from typing import Any, Callable
 
 
@@ -40,9 +41,13 @@ class ProjectQuotaIndexStore:
         self,
         dsn: str | None = None,
         connect_fn: Callable[[str], Any] | None = None,
+        sslmode: str | None = None,
+        sslrootcert: str | None = None,
     ) -> None:
         self.dsn = (dsn if dsn is not None else os.getenv("DATABASE_URL", "")).strip()
         self._connect_fn = connect_fn
+        self.sslmode = (sslmode if sslmode is not None else os.getenv("DB_SSLMODE", "verify-full")).strip()
+        self.sslrootcert = (sslrootcert if sslrootcert is not None else os.getenv("DB_SSLROOTCERT", "")).strip()
 
     @property
     def enabled(self) -> bool:
@@ -51,14 +56,19 @@ class ProjectQuotaIndexStore:
     def _connect(self) -> Any:
         if self._connect_fn is not None:
             return self._connect_fn(self.dsn)
+        conn_kwargs: dict[str, Any] = {"connect_timeout": 3}
+        if self.sslmode and "sslmode=" not in self.dsn:
+            conn_kwargs["sslmode"] = self.sslmode
+        if self.sslrootcert and "sslrootcert=" not in self.dsn and Path(self.sslrootcert).is_file():
+            conn_kwargs["sslrootcert"] = self.sslrootcert
         try:
             import psycopg  # type: ignore
 
-            return psycopg.connect(self.dsn, connect_timeout=3)
+            return psycopg.connect(self.dsn, **conn_kwargs)
         except ImportError:
             import psycopg2  # type: ignore
 
-            return psycopg2.connect(self.dsn, connect_timeout=3)
+            return psycopg2.connect(self.dsn, **conn_kwargs)
 
     def upsert_project_snapshots(self, snapshots: list[dict[str, Any]]) -> int:
         """Idempotently upsert per-project quota index rows after WAL persistence.
@@ -98,8 +108,10 @@ class ProjectQuotaIndexStore:
                 updated_at = EXCLUDED.updated_at
         """
         count = 0
+        conn = None
         try:
-            with self._connect() as conn:
+            conn = self._connect()
+            with conn:
                 with conn.cursor() as cur:
                     for snap in snapshots:
                         cur.execute(
@@ -124,9 +136,14 @@ class ProjectQuotaIndexStore:
                             ),
                         )
                         count += 1
-                conn.commit()
         except Exception:
             return 0
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
         return count
 
     def query_portfolio(
@@ -140,8 +157,10 @@ class ProjectQuotaIndexStore:
         """
         if not self.enabled:
             return None
+        conn = None
         try:
-            with self._connect() as conn:
+            conn = self._connect()
+            with conn:
                 with conn.cursor() as cur:
                     base_cols = (
                         "project_id, shard_key, tier_ref, enforcement_tier, breach_action, "
@@ -199,3 +218,9 @@ class ProjectQuotaIndexStore:
             return out
         except Exception:
             return None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass

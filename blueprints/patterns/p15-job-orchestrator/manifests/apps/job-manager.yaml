@@ -30,7 +30,23 @@ stringData:
   # Replace placeholder values via Vault (`p11-vault`) or sealed secret rotation prior to production cutover.
   USER_COOKIE_SECRET: "CHANGE_ME_PORTAL_COOKIE_HMAC_KEY"
   ADMIN_COOKIE_SECRET: "CHANGE_ME_ADMIN_COOKIE_HMAC_KEY"
-  WEBHOOK_HMAC_SECRET: "CHANGE_ME_OUTBOX_WEBHOOK_HMAC_KEY"
+  P15_SINK_WEBHOOK_HMAC_SECRET: "CHANGE_ME_OUTBOX_WEBHOOK_HMAC_KEY"
+---
+# Dedicated Secret for Argo `onExit` HTTP callbacks — strictly isolated from
+# `p15-session-and-webhook-secrets` so workflow pods NEVER gain read access to
+# `USER_COOKIE_SECRET` or `ADMIN_COOKIE_SECRET`. In multi-namespace Profile A
+# deployments, replicate this Secret (via Vault / ExternalSecrets) into each
+# onboarded tenant namespace where `p15-ao-worker-sa` executes workflows.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: p15-argo-webhook-secret
+  namespace: test-project
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+type: Opaque
+stringData:
+  ARGO_WEBHOOK_SECRET: "CHANGE_ME_ARGO_ONEXIT_WEBHOOK_KEY"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -90,6 +106,9 @@ spec:
                 name: p15-job-manager-config
             - secretRef:
                 name: p15-session-and-webhook-secrets
+            - secretRef:
+                name: p15-argo-webhook-secret
+                optional: true
             - secretRef:
                 name: p15-s3-credentials
                 optional: true

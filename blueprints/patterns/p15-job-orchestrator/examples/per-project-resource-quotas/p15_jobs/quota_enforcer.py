@@ -40,13 +40,16 @@ import io
 import os
 from pathlib import Path
 from typing import Any, Callable
+import urllib.parse
 
 from common.redaction import redact_payload
 from common.storage import DualModeStorageAdapter, build_job_artifact_key
 from .k8s_registry import (
     EXCLUDED_NS_PREFIXES,
+    K8sPermissionError,
     compute_patch_sha256,
     discover_vm_machine_types,
+    in_cluster_api_server,
     k8s_get_items,
     load_plane2_stepping_stone_fixture,
     load_project_quota_registry_with_errors,
@@ -85,6 +88,77 @@ PLANE2_GLOBAL_ENDPOINTS: tuple[tuple[str, str], ...] = (
 
 # Combined endpoint tuple kept for backward compatibility
 PLANE2_QUOTA_ENDPOINTS: tuple[tuple[str, str], ...] = PLANE2_ZONAL_ENDPOINTS + PLANE2_GLOBAL_ENDPOINTS
+
+
+ALLOWED_CLUSTER_AUTH_ROOTS = (
+    Path("/var/run/secrets"),
+    Path("/etc/gdc-certs"),
+    Path("/etc/gdc-mgmt-auth"),
+    Path("/etc/gdc-global-auth"),
+    Path("/etc/p15-tls"),
+    Path("/etc/p15-cluster-auth"),
+)
+
+
+def _validate_cluster_api_server(api_server: str) -> str:
+    """Ensure Plane 1 `api_server` uses strict `https://` with valid host and no userinfo."""
+    cleaned = str(api_server or "").strip()
+    if not cleaned:
+        return ""
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError(f"Invalid Plane 1 cluster api_server URL (must be https:// without credentials): {cleaned!r}")
+    return cleaned
+
+
+def _validate_cluster_secret_file(path_str: str, field_name: str) -> Path | None:
+    """Confine cluster `token_file`/`ca_file` paths strictly to allowlisted secret mount roots."""
+    cleaned = str(path_str or "").strip()
+    if not cleaned:
+        return None
+    if "\x00" in cleaned or not cleaned.startswith("/"):
+        raise ValueError(f"Disallowed {field_name} path (must be absolute under allowlisted secret mount): {cleaned!r}")
+    resolved = Path(cleaned).resolve()
+    for root in ALLOWED_CLUSTER_AUTH_ROOTS:
+        root_res = root.resolve()
+        if resolved == root_res or root_res in resolved.parents:
+            return resolved
+    raise ValueError(
+        f"Disallowed {field_name} path {cleaned!r}; must reside under {[str(r) for r in ALLOWED_CLUSTER_AUTH_ROOTS]}"
+    )
+
+
+def _is_gemini_quotavalue(item: dict[str, Any]) -> bool:
+    """Return True if a `QuotaValue` CR belongs to Gemini / Vertex AI rate-limit quotas."""
+    spec = item.get("spec") or {}
+    q_ref = spec.get("quota") if isinstance(spec.get("quota"), dict) else {}
+    group = str(q_ref.get("group") or "").lower()
+    q_name = str(q_ref.get("name") or "").lower()
+    meta_name = str((item.get("metadata") or {}).get("name") or "").lower()
+    if group:
+        return any(tok in group for tok in ("gemini", "aiplatform", "vertex"))
+    if q_name:
+        return any(tok in q_name for tok in ("gemini", "chatcompletion", "generatecontent"))
+    return "gemini" in meta_name
+
+
+def write_latest_shard_pointer(
+    storage: DualModeStorageAdapter,
+    pointer_key: str,
+    pointer_doc: dict[str, Any],
+) -> bool:
+    """Atomically advance `latest.json` ONLY when `window_end` is >= the currently stored pointer."""
+    new_end = str(pointer_doc.get("window_end") or "")
+    try:
+        existing = storage.get_json(pointer_key)
+    except Exception:
+        existing = None
+    if isinstance(existing, dict):
+        old_end = str(existing.get("window_end") or "")
+        if old_end and new_end and new_end < old_end:
+            return False
+    storage.put_json(pointer_key, pointer_doc, redact=False)
+    return True
 
 
 def evaluate_project_quotas(
@@ -128,6 +202,7 @@ def evaluate_project_quotas(
     ) -> None:
         sha = compute_patch_sha256(planned_patch, rv)
         mr_payload: dict[str, Any] = {
+            "project_id": project_id,
             "gitops_repo": gitops_repo,
             "target_branch": "main",
             "source_branch": f"p15/fix-quota-{project_id}-{target_name}",
@@ -376,41 +451,77 @@ def evaluate_project_quotas(
         elif kind == "Bucket":
             totals["max_buckets"] += 1.0
         elif kind == "QuotaValue":
+            if not _is_gemini_quotavalue(item):
+                continue
             saw_quotavalue = True
             val = item.get("value", spec.get("value"))
-            if val is not None and int(val) == -1 and gemini_rpm_cap is not None:
-                _record_mr(
-                    target_plane="org-global-api",
-                    target_kind="QuotaValue",
-                    target_ns=ns,
-                    target_name=name,
-                    rv=rv,
-                    rule_id="POL-QUOTA-UNLIMITED-004",
-                    severity="high",
-                    reason=f"Gemini QuotaValue '{name}' is left on unlimited (-1); PA cap is {gemini_rpm_cap}",
-                    planned_patch={"value": int(gemini_rpm_cap)},
-                    file_path=f"projects/{project_id}/quotas/quotavalue-{name}.yaml",
-                )
+            if val is not None and gemini_rpm_cap is not None:
+                val_int = int(val)
+                cap_int = int(gemini_rpm_cap)
+                if val_int == -1:
+                    _record_mr(
+                        target_plane="org-global-api",
+                        target_kind="QuotaValue",
+                        target_ns=ns,
+                        target_name=name,
+                        rv=rv,
+                        rule_id="POL-QUOTA-UNLIMITED-004",
+                        severity="high",
+                        reason=f"Gemini QuotaValue '{name}' is left on unlimited (-1); PA cap is {cap_int}",
+                        planned_patch={"value": cap_int},
+                        file_path=f"projects/{project_id}/quotas/quotavalue-{name}.yaml",
+                    )
+                elif val_int > cap_int:
+                    _record_breach(
+                        target_plane="org-global-api",
+                        target_kind="QuotaValue",
+                        target_ns=ns,
+                        target_name=name,
+                        rv=rv,
+                        reason=f"Gemini QuotaValue '{name}' value ({val_int}) exceeds PA cap ({cap_int})",
+                        planned_patch={"value": cap_int},
+                        file_path=f"projects/{project_id}/quotas/quotavalue-{name}.yaml",
+                    )
         elif kind == "HarborProject":
             sq = extract_harbor_storage_gb(spec)
-            if sq is not None and sq == -1 and harbor_storage_gb is not None:
-                _record_mr(
-                    target_plane="org-mgmt-api",
-                    target_kind="HarborProject",
-                    target_ns=ns,
-                    target_name=name,
-                    rv=rv,
-                    rule_id="POL-QUOTA-UNLIMITED-004",
-                    severity="high",
-                    reason=(
-                        f"HarborProject '{name}' spec.harborProjectConfig.storageQuotaGB is unlimited (-1); "
-                        f"PA cap is {harbor_storage_gb} GiB (field is immutable after creation — migrate to a "
-                        "capped HarborProject)"
-                    ),
-                    planned_patch={"spec": {"harborProjectConfig": {"storageQuotaGB": int(harbor_storage_gb)}}},
-                    file_path=f"projects/{project_id}/quotas/harborproject-{name}.yaml",
-                    extra_meta={"immutable_recreate_required": True},
-                )
+            if sq is not None and harbor_storage_gb is not None:
+                cap_gb = int(harbor_storage_gb)
+                if sq == -1:
+                    _record_mr(
+                        target_plane="org-mgmt-api",
+                        target_kind="HarborProject",
+                        target_ns=ns,
+                        target_name=name,
+                        rv=rv,
+                        rule_id="POL-QUOTA-UNLIMITED-004",
+                        severity="high",
+                        reason=(
+                            f"HarborProject '{name}' spec.harborProjectConfig.storageQuotaGB is unlimited (-1); "
+                            f"PA cap is {cap_gb} GiB (field is immutable after creation — migrate to a "
+                            "capped HarborProject)"
+                        ),
+                        planned_patch={"spec": {"harborProjectConfig": {"storageQuotaGB": cap_gb}}},
+                        file_path=f"projects/{project_id}/quotas/harborproject-{name}.yaml",
+                        extra_meta={"immutable_recreate_required": True},
+                    )
+                elif sq > cap_gb:
+                    _record_mr(
+                        target_plane="org-mgmt-api",
+                        target_kind="HarborProject",
+                        target_ns=ns,
+                        target_name=name,
+                        rv=rv,
+                        rule_id="POL-QUOTA-BREACH-003",
+                        severity="critical",
+                        reason=(
+                            f"HarborProject '{name}' spec.harborProjectConfig.storageQuotaGB ({sq} GiB) exceeds "
+                            f"PA cap ({cap_gb} GiB; field is immutable after creation — migrate to a capped HarborProject)"
+                        ),
+                        planned_patch={"spec": {"harborProjectConfig": {"storageQuotaGB": cap_gb}}},
+                        file_path=f"projects/{project_id}/quotas/harborproject-{name}.yaml",
+                        ci_freeze=(breach_action == "block-ci-and-mr"),
+                        extra_meta={"immutable_recreate_required": True},
+                    )
 
     # Detect projects lacking any project-level QuotaValue override (silently inheriting -1 from quota-system)
     if check_missing_quotavalue and gemini_rpm_cap is not None and not saw_quotavalue:
@@ -557,12 +668,14 @@ def execute_project_quota_enforcement(
     plane2_fixture_override: dict[str, list[dict[str, Any]]] | None = None,
     index_store: ProjectQuotaIndexStore | None = None,
     k8s_get_fn: Callable[[str, str, str, str], dict[str, Any] | None] | None = None,
+    now_utc: datetime | None = None,
+    write_latest_pointer: bool = True,
 ) -> dict[str, Any]:
     """Execute per-project quota audit across Plane 1 ResourceQuotas & Plane 2 IaaS/PaaS resources."""
     if enforcement_mode not in ("audit", "dry-run", "hitl-approval", "enforce"):
         raise ValueError(f"Unsupported enforcement_mode: {enforcement_mode!r}")
 
-    now = datetime.now(timezone.utc)
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     run_ns = namespace or os.getenv("NAMESPACE", "platform-jobs")
     list_fn = k8s_list_fn or k8s_get_items
@@ -647,15 +760,22 @@ def execute_project_quota_enforcement(
     for proj in eligible_projects:
         pid = str(proj["project_id"])
         for cl in proj.get("plane1_clusters") or []:
-            cl_api = str(cl.get("api_server") or "").strip()
-            cl_ca = str(cl.get("ca_file") or "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
-            cl_tok_path = Path(str(cl.get("token_file") or ""))
-            if not (cl_api and (k8s_list_fn is not None or cl_tok_path.is_file())):
+            cl_api = _validate_cluster_api_server(str(cl.get("api_server") or ""))
+            cl_ca_raw = str(cl.get("ca_file") or "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+            cl_ca_path = _validate_cluster_secret_file(cl_ca_raw, "ca_file")
+            cl_ca = str(cl_ca_path) if cl_ca_path is not None else ""
+            cl_tok_raw = str(cl.get("token_file") or "")
+            cl_tok_path = _validate_cluster_secret_file(cl_tok_raw, "token_file") if cl_tok_raw else None
+            if not (cl_api and (k8s_list_fn is not None or (cl_tok_path is not None and cl_tok_path.is_file()))):
                 continue
             key = (cl_api, cl_ca)
             cluster_ns_counts[key] = cluster_ns_counts.get(key, 0) + len(cl.get("namespaces") or [pid])
             if key not in cluster_auth:
-                tok = cl_tok_path.read_text(encoding="utf-8").strip() if cl_tok_path.is_file() else "mock-token"
+                tok = (
+                    cl_tok_path.read_text(encoding="utf-8").strip()
+                    if (cl_tok_path is not None and cl_tok_path.is_file())
+                    else "mock-token"
+                )
                 cluster_auth[key] = (tok, cl_ca)
 
     for (cl_api, cl_ca), ns_count in cluster_ns_counts.items():
@@ -679,10 +799,13 @@ def execute_project_quota_enforcement(
         plane1_rqs: list[tuple[str, str, dict[str, Any]]] = []
         for cl in proj.get("plane1_clusters") or []:
             cl_name = str(cl.get("name") or "local-cluster")
-            cl_api = str(cl.get("api_server") or "").strip()
-            cl_tok_path = Path(str(cl.get("token_file") or ""))
-            cl_ca = str(cl.get("ca_file") or "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
-            if not (cl_api and (k8s_list_fn is not None or cl_tok_path.is_file())):
+            cl_api = _validate_cluster_api_server(str(cl.get("api_server") or ""))
+            cl_tok_raw = str(cl.get("token_file") or "")
+            cl_tok_path = _validate_cluster_secret_file(cl_tok_raw, "token_file") if cl_tok_raw else None
+            cl_ca_raw = str(cl.get("ca_file") or "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+            cl_ca_path = _validate_cluster_secret_file(cl_ca_raw, "ca_file")
+            cl_ca = str(cl_ca_path) if cl_ca_path is not None else ""
+            if not (cl_api and (k8s_list_fn is not None or (cl_tok_path is not None and cl_tok_path.is_file()))):
                 continue
             cached_by_ns = cluster_rq_cache.get((cl_api, cl_ca))
             if cached_by_ns is not None:
@@ -691,7 +814,11 @@ def execute_project_quota_enforcement(
                         proj_live = True
                         plane1_rqs.append((cl_name, ns, rq))
             else:
-                cl_token = cl_tok_path.read_text(encoding="utf-8").strip() if cl_tok_path.is_file() else "mock-token"
+                cl_token = (
+                    cl_tok_path.read_text(encoding="utf-8").strip()
+                    if (cl_tok_path is not None and cl_tok_path.is_file())
+                    else "mock-token"
+                )
                 for ns in cl.get("namespaces") or [project_id]:
                     for rq in list_fn(cl_api, f"/api/v1/namespaces/{ns}/resourcequotas", cl_token, cl_ca):
                         proj_live = True
@@ -746,8 +873,8 @@ def execute_project_quota_enforcement(
         all_mr_exports.extend(mrs)
         index_snapshots.append(snap)
 
-    # Local offline smoke-test fixture (only outside Kubernetes when fallback-env registry is active)
-    if not discovered_any_live and not all_headroom and registry_source == "fallback-env":
+    # Local offline smoke-test fixture (STRICTLY outside Kubernetes when fallback-env registry is active)
+    if not discovered_any_live and not all_headroom and registry_source == "fallback-env" and not in_cluster_api_server():
         demo_proj = {
             "project_id": "proj-analytics",
             "shard": shard_key,
@@ -851,7 +978,9 @@ def execute_project_quota_enforcement(
 
     result_key = build_job_artifact_key(run_ns, job_id, run_id, "result.json", ts=now)
 
-    # 3. Write Deterministic Per-Shard `latest.json` Pointer (O(shards) Dashboard Read Path)
+    # 3. Deterministic Per-Shard `latest.json` Pointer (O(shards) Dashboard Read Path)
+    # When invoked via `runner.py`, `write_latest_pointer=False` defers writing `latest.json`
+    # until AFTER `result.json` is durably persisted to Object Storage (preventing 404 races).
     pointer_key = f"wal/project-quotas/{job_id}/{shard_key}/latest.json"
     pointer_doc = redact_payload(
         {
@@ -873,7 +1002,8 @@ def execute_project_quota_enforcement(
             "finding_count": len(all_findings),
         }
     )
-    storage.put_json(pointer_key, pointer_doc, redact=False)
+    if write_latest_pointer:
+        write_latest_shard_pointer(storage, pointer_key, pointer_doc)
 
     # 4. Optional Post-WAL Upsert into PostgreSQL `platform_jobs.project_quota_index` (non-blocking)
     pg_idx = index_store or ProjectQuotaIndexStore()
@@ -883,6 +1013,9 @@ def execute_project_quota_enforcement(
     drift_count = sum(1 for f in all_findings if f["rule_id"] == "POL-QUOTA-DRIFT-001")
     unlimited_count = sum(1 for f in all_findings if f["rule_id"] == "POL-QUOTA-UNLIMITED-004")
     schema_error_count = sum(1 for f in all_findings if f["rule_id"] == "POL-QUOTA-SCHEMA-000")
+    hitl_violations = [
+        f for f in all_findings if f.get("remediation_channel") == "hitl-approval-queue"
+    ]
 
     return {
         "job_id": job_id,
@@ -895,8 +1028,8 @@ def execute_project_quota_enforcement(
         "window_start": window_start,
         "window_end": window_end,
         "items_processed": len(all_headroom),
-        # All quota remediations route strictly via GitOps MR exports (never blind prod workload deletion)
-        "violations": [],
+        # Prod quota findings export via GitOps MRs; non-prod `hitl-scale-down` findings route to Pattern 15's HITL queue
+        "violations": hitl_violations,
         "all_findings": all_findings,
         "gitops_mr_exports": all_mr_exports,
         "headroom": all_headroom,
@@ -904,6 +1037,8 @@ def execute_project_quota_enforcement(
         "watermark_end": window_end,
         "wal_uri": wal_uri,
         "csv_report_uri": csv_uri,
+        "latest_pointer_key": pointer_key,
+        "latest_pointer_doc": pointer_doc,
         "metrics": {
             "quota_checks_evaluated": len(all_headroom),
             "findings_detected": len(all_findings),

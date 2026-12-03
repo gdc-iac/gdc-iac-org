@@ -88,6 +88,8 @@ auth:
   oidcClientId: "p15-job-portal"
   oidcAdminClientId: "p15-job-admin"
   oidcAudience: ""
+  oidcRedirectUri: "" # Defaults to https://<gateway.portalDomain>/auth/oidc/callback
+  oidcAdminRedirectUri: "" # Defaults to https://<gateway.adminDomain>/auth/oidc/callback
 
 database:
   host: "p15-jobs-db"

@@ -155,7 +155,8 @@ subjects:
     name: argo-workflow-controller-sa
     namespace: test-project
 ---
-# Namespace-scoped Argo Workflows v3.6+ `workflowtaskresults` permission for `p15-pa-watcher-sa`
+# Namespace-scoped Argo Workflows v3.6+ executor & HTTP Agent permissions for `p15-pa-watcher-sa`.
+# Scopes Secret reads strictly to dedicated `p15-argo-webhook-secret` (never exposing cookie secrets).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -167,6 +168,16 @@ rules:
   - apiGroups: ["argoproj.io"]
     resources: ["workflowtaskresults"]
     verbs: ["get", "list", "watch", "create", "patch"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtasksets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtasksets/status"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["p15-argo-webhook-secret"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -260,6 +271,16 @@ rules:
   - apiGroups: ["argoproj.io"]
     resources: ["workflowtaskresults"]
     verbs: ["create", "patch"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtasksets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtasksets/status"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["p15-argo-webhook-secret"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

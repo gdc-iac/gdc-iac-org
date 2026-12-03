@@ -93,7 +93,7 @@ OIDC_ADMIN_CLIENT_ID: "p15-job-admin"
 GDC_CA_BUNDLE: "/etc/gdc-certs/ca.crt"
 ```
 
-> **Rotate Session Signing Keys Before Production Cutover:** Replace the placeholder values in `Secret/p15-session-and-webhook-secrets` (`USER_COOKIE_SECRET`, `ADMIN_COOKIE_SECRET`, and `WEBHOOK_HMAC_SECRET`) with distinct 256-bit random secrets managed via Vault (`p11-vault`). Keeping `USER_COOKIE_SECRET != ADMIN_COOKIE_SECRET` cryptographically guarantees that a `:8080` Portal cookie can never verify on `:8081`.
+> **Rotate Session & Webhook Signing Keys Before Production Cutover:** Replace the placeholder values in `Secret/p15-session-and-webhook-secrets` (`USER_COOKIE_SECRET`, `ADMIN_COOKIE_SECRET`, and `P15_SINK_WEBHOOK_HMAC_SECRET`) and the isolated `Secret/p15-argo-webhook-secret` (`ARGO_WEBHOOK_SECRET`) with distinct 256-bit random secrets managed via Vault (`p11-vault`). Keeping `USER_COOKIE_SECRET != ADMIN_COOKIE_SECRET` cryptographically guarantees that a `:8080` Portal cookie can never verify on `:8081`, and isolating `ARGO_WEBHOOK_SECRET` ensures workflow pods never read cookie signing keys.
 
 ### 2.4 Authentication (`AuthN`) Flows: CLI/CI vs. Browser Sessions
 
@@ -763,7 +763,7 @@ Because GDC-ag has no internet egress to SaaS paging services, notifications fol
 ### Registering & Verifying a Namespace Sink
 1. Confirm your `PA` has added the destination FQDN to `ALLOWED_NOTIFICATION_HOSTS` on `:8081`.
 2. Open the **`Notifications & Outbox`** tab on `:8080`, enter a **Sink Name**, select the vendor-neutral **Sink Type** (`generic-webhook`, `smtp-relay`, `chat-webhook`, `itsm-webhook` — where ServiceNow is one illustrative ITSM example, not a mandatory dependency — or `portal-feed`), and enter the internal `https://` target URL.
-3. Click **`1. Register Sink`** (`POST /api/v1/notifications/sinks`). Sink definitions persist across all HA `p15-job-manager` replicas in `platform_jobs.notification_sinks` (storing only `*_env` references, never raw secrets), and webhook sinks automatically default to `WEBHOOK_HMAC_SECRET` from `Secret/p15-session-and-webhook-secrets` when no explicit `hmac_secret_env` is passed.
+3. Click **`1. Register Sink`** (`POST /api/v1/notifications/sinks`). Sink definitions persist across all HA `p15-job-manager` replicas in `platform_jobs.notification_sinks` (storing only `P15_SINK_*` / `P15_NOTIFY_*` `*_env` references, never raw secrets), and webhook sinks automatically default to `P15_SINK_WEBHOOK_HMAC_SECRET` from `Secret/p15-session-and-webhook-secrets` when no explicit `hmac_secret_env` is passed.
 4. Click **`2. Send Test Notification`** (`POST /api/v1/notifications/sinks/{name}/test`) and confirm the green banner reports `HTTP 200` signed delivery and a **`delivered`** `OnSinkTest` row appears immediately in the **Transactional Notification Outbox Ledger** (`GET /api/v1/notifications/outbox`). If the downstream endpoint rejects or fails delivery (e.g., `HTTP 401` HMAC mismatch or connection failure), the control plane returns `HTTP 502` with the diagnostic detail.
 5. **Noise Suppression:** Identical `(job_id, event_type, error_signature)` alerts within `DEDUP_WINDOW_SECONDS` (`900s` / 15 minutes) are collapsed (`status: deduplicated`), and non-critical alerts respect `QUIET_HOURS_UTC` (`status: suppressed_quiet_hours`). Permanently failing sinks transition to `dead_letter` after retry exhaustion and increment `gdc_job_notification_dead_letter_total`.
 
@@ -788,7 +788,7 @@ On GDC-ag `v1.16.2+` (using the RaaS HA implementation, `dbcluster.dbadmin.goog/
 | **`409 Conflict` on HITL Approval (or GitOps Read-Only Export on Schedule Edit)** | Either the target KRM object's `resourceVersion` changed since planning (`TOCTOU` conflict), or the schedule carries Argo CD / Flux GitOps management annotations. | For `TOCTOU`, re-run the enforcement audit to generate a fresh plan against the current `resourceVersion`. For GitOps-managed schedules, commit the exported YAML change via GitLab Merge Request. |
 | **Schedule State Shows `Circuit-Open`** | Job hit `5` consecutive transient failures or triggered the GitOps tug-of-war detector (`< 1h` target revert). | Inspect archived logs via `GET /api/v1/runs/{run_id}/logs`, resolve the underlying failure or GitOps conflict, then reset/resume the schedule. |
 | **Run Failed Immediately After 1 Attempt (`exitCode: 2`)** | Worker exited with code `2` (non-retryable configuration or parameter validation failure). | Fix the schedule parameters or worker config before triggering a manual retry. |
-| **`502 Bad Gateway` on `POST .../sinks/{name}/test`** | Downstream webhook/SMTP/ITSM receiver returned an HTTP error (such as `HTTP 401 (invalid_hmac_signature)`), failed TLS verification, or refused connection. | Align `WEBHOOK_HMAC_SECRET` in `Secret/p15-session-and-webhook-secrets` with the receiver, check `GDC_CA_BUNDLE` trust, and verify NetworkPolicy egress. |
+| **`502 Bad Gateway` on `POST .../sinks/{name}/test`** | Downstream webhook/SMTP/ITSM receiver returned an HTTP error (such as `HTTP 401 (invalid_hmac_signature)`), failed TLS verification, or refused connection. | Align `P15_SINK_WEBHOOK_HMAC_SECRET` in `Secret/p15-session-and-webhook-secrets` with the receiver, check `GDC_CA_BUNDLE` trust, and verify NetworkPolicy egress. |
 | **Outbox Item Stuck in `dead_letter`** | Downstream webhook/SMTP/ITSM endpoint returned persistent errors or failed TLS verification after retry budget expired. | Verify internal CA bundle (`GDC_CA_BUNDLE`), endpoint availability, and `X-P15-Signature-256` secret alignment, then re-test with `POST /api/v1/notifications/sinks/{name}/test`. |
 
 ---
@@ -797,7 +797,7 @@ On GDC-ag `v1.16.2+` (using the RaaS HA implementation, `dbcluster.dbadmin.goog/
 
 | Port | Method & Endpoint | Purpose |
 | :--- | :--- | :--- |
-| `:8080` | `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /openapi.json` | Liveness, PostgreSQL readiness, Prometheus exposition, and OpenAPI 3.1 schema. |
+| `:8080` | `GET /healthz`, `GET /readyz`, `GET /openapi.json` | Liveness, PostgreSQL readiness, and OpenAPI 3.1 schema (`/metrics` is isolated strictly on `:9091`). |
 | `:8080` / `:8081` | `GET /auth/oidc/login`, `POST /auth/oidc/session`, `GET /auth/me`, `POST /auth/logout` | Initiate Keycloak PKCE (`S256`) login, exchange a verified RS256 JWT (Bearer header or JSON body) for a surface-bound `HttpOnly` cookie + CSRF token, inspect active session, or sign out. |
 | `:8080` | `POST /api/v1/schedules/preview` | Preview next 5 UTC/local fire times and DST warnings. |
 | `:8080` | `GET`, `POST /api/v1/schedules` / `GET`, `DELETE /api/v1/schedules/{job_id}` | List, register/update, inspect (with watermark), or delete schedules. |

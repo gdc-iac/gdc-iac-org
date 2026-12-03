@@ -45,7 +45,8 @@ BACKOFF_SCHEDULE_SECONDS = (30, 120, 600, 1800)
 MAX_OUTBOX_ATTEMPTS = len(BACKOFF_SCHEDULE_SECONDS)
 
 ALLOWED_SINK_SECRET_ENV_PREFIXES = ("P15_SINK_", "P15_NOTIFY_")
-ALLOWED_SINK_SECRET_ENV_EXACT = frozenset({"WEBHOOK_HMAC_SECRET"})
+ALLOWED_SINK_SECRET_ENV_EXACT = frozenset()
+DEFAULT_WEBHOOK_HMAC_SECRET_ENV = "P15_SINK_WEBHOOK_HMAC_SECRET"
 ALLOWED_CA_BUNDLE_ROOTS = (
     Path("/etc/gdc-certs"),
     Path("/etc/p15-tls"),
@@ -68,7 +69,7 @@ def validate_sink_secret_env_ref(env_name: str, field_name: str) -> str:
         return cleaned
     raise SecurityValidationError(
         f"Disallowed secret env reference {cleaned!r} in '{field_name}'; "
-        f"must be 'WEBHOOK_HMAC_SECRET' or start with {ALLOWED_SINK_SECRET_ENV_PREFIXES}"
+        f"must start with {ALLOWED_SINK_SECRET_ENV_PREFIXES}"
     )
 
 
@@ -563,9 +564,9 @@ class NotificationRouter:
             sink_type in ("generic-webhook", "chat-webhook", "itsm-webhook")
             and not hmac_secret
             and not hmac_secret_env
-            and os.getenv("WEBHOOK_HMAC_SECRET")
+            and os.getenv(DEFAULT_WEBHOOK_HMAC_SECRET_ENV)
         ):
-            hmac_secret_env = "WEBHOOK_HMAC_SECRET"
+            hmac_secret_env = DEFAULT_WEBHOOK_HMAC_SECRET_ENV
         stored = {
             **sink_cfg,
             "name": name,
@@ -677,6 +678,9 @@ class NotificationRouter:
         for s_name in targets:
             sink_cfg = self.ledger.get_sink(s_name)
             if not sink_cfg or not sink_cfg.get("enabled", True):
+                continue
+            sink_ns = str(sink_cfg.get("namespace") or "*")
+            if sink_ns != "*" and event.namespace and sink_ns != event.namespace:
                 continue
             subscribed = sink_cfg.get("events") or []
             if subscribed and event.event_type not in subscribed and event.event_type != "OnSinkTest":

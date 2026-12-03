@@ -115,6 +115,7 @@ def run_worker_contract(
             window_end=w_end,
             enforcement_mode=resolved_enforcement,
             storage=store,
+            namespace=ns,
         )
     else:
         raise ValueError(f"Unsupported worker --mode {mode!r}")

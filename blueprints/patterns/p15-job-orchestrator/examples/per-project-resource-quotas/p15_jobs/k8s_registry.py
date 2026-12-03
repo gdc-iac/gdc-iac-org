@@ -118,13 +118,17 @@ def _get_urllib3_pool(ca_path: str) -> Any | None:
 
 
 def compute_patch_sha256(planned_patch: dict[str, Any], target_resource_version: str) -> str:
-    """Compute canonical TOCTOU-bound SHA-256 matching Pattern 15's control-plane contract."""
+    """Compute canonical TOCTOU-bound SHA-256 matching Pattern 15's control-plane contract (`healing.py`)."""
     canonical = json.dumps(
-        {"patch": planned_patch, "rv": str(target_resource_version)},
+        {"patch": planned_patch, "target_resource_version": str(target_resource_version)},
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+class K8sPermissionError(RuntimeError):
+    """Raised when Kubernetes API returns HTTP 401/403 (never silently treated as empty 404)."""
 
 
 def window_slug(window_start: str, window_end: str) -> str:
@@ -135,16 +139,49 @@ def window_slug(window_start: str, window_end: str) -> str:
 
 
 def resolve_shard_key(cli_shard_key: str) -> str:
-    """Map Profile B `JOB_COMPLETION_INDEX` onto a shard key when configured."""
+    """Resolve Profile B Indexed Job `JOB_COMPLETION_INDEX` against `SHARD_KEYS_JSON` cleanly."""
     raw = (cli_shard_key or "all").strip()
+    if raw == "indexed":
+        raw_json = os.getenv("SHARD_KEYS_JSON", "").strip()
+        raw_csv = os.getenv("P15_SHARD_KEYS", "").strip()
+        raw_idx = os.getenv("JOB_COMPLETION_INDEX", "0").strip()
+        try:
+            idx = int(raw_idx)
+        except ValueError as exc:
+            raise ValueError(f"Invalid JOB_COMPLETION_INDEX={raw_idx!r}: {exc}") from exc
+        if raw_json:
+            try:
+                shards = json.loads(raw_json)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid SHARD_KEYS_JSON: {exc}") from exc
+            if not isinstance(shards, list) or not shards or idx < 0 or idx >= len(shards):
+                raise ValueError(
+                    f"JOB_COMPLETION_INDEX={raw_idx!r} out of bounds for SHARD_KEYS_JSON={raw_json!r}"
+                )
+            resolved = str(shards[idx]).strip()
+        elif raw_csv:
+            shards_csv = [s.strip() for s in raw_csv.split(",") if s.strip()]
+            if not shards_csv or idx < 0 or idx >= len(shards_csv):
+                raise ValueError(
+                    f"JOB_COMPLETION_INDEX={raw_idx!r} out of bounds for P15_SHARD_KEYS={raw_csv!r}"
+                )
+            resolved = shards_csv[idx]
+        else:
+            if idx < 0:
+                raise ValueError(f"Invalid negative JOB_COMPLETION_INDEX={raw_idx!r}")
+            resolved = f"shard-{idx:02d}"
+        if not resolved or "," in resolved:
+            raise ValueError(f"Resolved shard key {resolved!r} must be a single shard identifier")
+        return resolved
     if raw and raw != "all":
+        if "," in raw:
+            raise ValueError(
+                f"Invalid --shard-key {raw!r}: must be a single shard identifier (use Kubernetes Indexed Jobs)"
+            )
         return raw
-    idx = os.getenv("JOB_COMPLETION_INDEX", "").strip()
-    if idx.isdigit():
-        shard_list = [s.strip() for s in os.getenv("P15_SHARD_KEYS", "").split(",") if s.strip()]
-        if shard_list and int(idx) < len(shard_list):
-            return shard_list[int(idx)]
-        return f"shard-{int(idx):02d}"
+    idx_env = os.getenv("JOB_COMPLETION_INDEX", "").strip()
+    if idx_env.isdigit():
+        return resolve_shard_key("indexed")
     return raw
 
 
@@ -164,15 +201,17 @@ def k8s_get_object(
     ca_path: str,
     timeout: int = 12,
 ) -> dict[str, Any] | None:
-    """Fetch a single Kubernetes JSON object using pooled keep-alive TLS; None on 403/404."""
+    """Fetch a single Kubernetes JSON object using pooled keep-alive TLS; None on 404, raises on 401/403."""
     url = f"{api_server.rstrip('/')}{path}"
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
 
     pool = _get_urllib3_pool(ca_path)
     if pool is not None:
         resp = pool.request("GET", url, headers=headers, timeout=timeout)
-        if resp.status in (403, 404):
+        if resp.status == 404:
             return None
+        if resp.status in (401, 403):
+            raise K8sPermissionError(f"Kubernetes RBAC denied (HTTP {resp.status}) GET {path}")
         if resp.status >= 400:
             raise urllib.error.HTTPError(url, resp.status, f"HTTP {resp.status}", resp.headers, None)
         return json.loads(resp.data.decode("utf-8"))
@@ -183,8 +222,10 @@ def k8s_get_object(
         with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        if exc.code in (403, 404):
+        if exc.code == 404:
             return None
+        if exc.code in (401, 403):
+            raise K8sPermissionError(f"Kubernetes RBAC denied (HTTP {exc.code}) GET {path}") from exc
         raise
 
 
@@ -266,11 +307,16 @@ def _read_configmap_json(
     pod_ns = SA_NS_PATH.read_text(encoding="utf-8").strip() if SA_NS_PATH.is_file() else namespace
     ca = str(SA_CA_PATH) if SA_CA_PATH.is_file() else ""
     fetcher = get_object_fn or (lambda a, p, t, c: k8s_get_object(a, p, t, c))
+    primary_ns = {n for n in (namespace, pod_ns) if n}
     for candidate_ns in dict.fromkeys([namespace, pod_ns, "platform-jobs", "test-project"]):
         if not candidate_ns:
             continue
         try:
             obj = fetcher(api, f"/api/v1/namespaces/{candidate_ns}/configmaps/{cm_name}", token, ca)
+        except K8sPermissionError:
+            if candidate_ns in primary_ns:
+                raise
+            continue
         except Exception as exc:
             sys.stderr.write(f"Warning: ConfigMap/{candidate_ns}/{cm_name} lookup failed ({exc})\n")
             continue
@@ -311,6 +357,7 @@ def _load_labelled_per_project_configmaps(
         selector = f"{QUOTA_POLICY_LABEL},p15.gdc.goog/shard={shard_key}"
     encoded_sel = urllib.parse.quote(selector, safe="=,")
 
+    primary_ns = {n for n in (namespace, pod_ns) if n}
     for candidate_ns in dict.fromkeys([namespace, pod_ns, "platform-jobs", "test-project"]):
         if not candidate_ns:
             continue
@@ -321,7 +368,13 @@ def _load_labelled_per_project_configmaps(
                 token,
                 ca,
             )
+        except K8sPermissionError:
+            if candidate_ns in primary_ns:
+                raise
+            continue
         except Exception:
+            if candidate_ns in primary_ns and in_cluster_api_server():
+                raise
             continue
         if not cms:
             continue

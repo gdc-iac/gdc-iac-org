@@ -187,9 +187,21 @@ rules:
   - apiGroups: ["batch"]
     resources: ["jobs", "cronjobs"]
     verbs: ["get", "list", "watch"]
+  {{- if eq $engineMode "argo" }}
   - apiGroups: ["argoproj.io"]
     resources: ["workflowtaskresults"]
     verbs: ["create", "patch"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtasksets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtasksets/status"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["p15-argo-webhook-secret"]
+    verbs: ["get"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -236,6 +248,8 @@ data:
   OIDC_CLIENT_ID: {{ ($auth.oidcClientId | default "p15-job-portal") | quote }}
   OIDC_ADMIN_CLIENT_ID: {{ ($auth.oidcAdminClientId | default "p15-job-admin") | quote }}
   OIDC_AUDIENCE: {{ ($auth.oidcAudience | default "") | quote }}
+  OIDC_REDIRECT_URI: {{ ($auth.oidcRedirectUri | default (printf "https://%s/auth/oidc/callback" ($gateway.portalDomain | default "jobs.gdc.local"))) | quote }}
+  OIDC_ADMIN_REDIRECT_URI: {{ ($auth.oidcAdminRedirectUri | default (printf "https://%s/auth/oidc/callback" ($gateway.adminDomain | default "admin.jobs.gdc.local"))) | quote }}
   BUCKET_NAME: {{ $bucketName | quote }}
   S3_ENDPOINT: {{ $s3Endpoint | quote }}
   S3_REGION: {{ $s3Region | quote }}
@@ -333,6 +347,9 @@ spec:
                 name: p15-job-manager-config
             - secretRef:
                 name: p15-session-and-webhook-secrets
+                optional: true
+            - secretRef:
+                name: p15-argo-webhook-secret
                 optional: true
             - secretRef:
                 name: p15-s3-credentials
@@ -765,10 +782,20 @@ metadata:
   labels:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 rules:
-  # Required by Argo Workflows v3.6+ `argoexec` Emissary executor to report step status/outputs
+  # Required by Argo Workflows v3.6+ `argoexec` Emissary executor & HTTP Agent pod (`notify-job-manager-onexit`)
   - apiGroups: ["argoproj.io"]
     resources: ["workflowtaskresults"]
     verbs: ["get", "list", "watch", "create", "patch"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtasksets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtasksets/status"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["p15-argo-webhook-secret"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -887,6 +914,8 @@ data:
       passwordSecret:
         name: p15-db-credentials
         key: password
+      ssl: true
+      sslMode: verify-full
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -1346,8 +1375,8 @@ spec:
           - name: X-P15-Webhook-Secret
             valueFrom:
               secretKeyRef:
-                name: p15-session-and-webhook-secrets
-                key: WEBHOOK_HMAC_SECRET
+                name: p15-argo-webhook-secret
+                key: ARGO_WEBHOOK_SECRET
         body: {{ `'{"run_id":"{{workflow.name}}","job_id":"{{workflow.parameters.job_id}}","namespace":"{{workflow.namespace}}","phase":"{{workflow.status}}"}'` }}
 {{- else }}
 ---

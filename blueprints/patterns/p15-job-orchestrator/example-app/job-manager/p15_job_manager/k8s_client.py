@@ -20,6 +20,8 @@ import os
 from typing import Any
 from urllib.parse import quote
 
+from .security import TOCTOUConflictError
+
 
 class InClusterK8sClient:
     """Least-privilege in-cluster K8s REST client using `p15-job-manager-sa` credentials (no extra deps)."""
@@ -109,8 +111,15 @@ class InClusterK8sClient:
             self._raise_for_k8s_error(resp, f"GET {kind}/{name}")
             return resp.json()
 
-    def mutate_target(self, kind: str, namespace: str, name: str, patch: dict[str, Any]) -> dict[str, Any]:
-        """Apply a Layer-2 remediation merge-patch or restore a pre-action snapshot on the live K8s API."""
+    def mutate_target(
+        self,
+        kind: str,
+        namespace: str,
+        name: str,
+        patch: dict[str, Any],
+        expected_resource_version: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply a Layer-2 remediation merge-patch (with optimistic RV lock) or restore a snapshot."""
         url = f"{self._collection_url(kind, namespace)}/{quote(name, safe='')}"
         client, headers = self._client()
         patch_hdrs = {**headers, "Content-Type": "application/merge-patch+json"}
@@ -140,13 +149,30 @@ class InClusterK8sClient:
                         "annotations": merged_annos,
                     }
                 }
-                if "data" in snap and kind == "ConfigMap":
-                    merge_body["data"] = snap["data"]
+                if "spec" in snap and isinstance(snap["spec"], dict):
+                    merge_body["spec"] = snap["spec"]
+                if kind == "ConfigMap" and ("data" in snap or "data" in cur_obj):
+                    snap_data = dict(snap.get("data") or {})
+                    cur_data = dict(cur_obj.get("data") or {})
+                    merged_data: dict[str, Any] = {k: None for k in cur_data if k not in snap_data}
+                    merged_data.update(snap_data)
+                    merge_body["data"] = merged_data
                 p_resp = client.patch(url, headers=patch_hdrs, json=merge_body)
                 self._raise_for_k8s_error(p_resp, f"PATCH restore {kind}/{name}")
                 return p_resp.json()
 
-            p_resp = client.patch(url, headers=patch_hdrs, json=patch)
+            patch_body = dict(patch)
+            if expected_resource_version:
+                meta_patch = dict(patch_body.get("metadata") or {})
+                meta_patch["resourceVersion"] = str(expected_resource_version)
+                patch_body["metadata"] = meta_patch
+
+            p_resp = client.patch(url, headers=patch_hdrs, json=patch_body)
+            if p_resp.status_code == 409:
+                raise TOCTOUConflictError(
+                    f"Kubernetes 409 Conflict mutating {kind}/{namespace}/{name} "
+                    f"(expected resourceVersion={expected_resource_version!r})"
+                )
             self._raise_for_k8s_error(p_resp, f"PATCH {kind}/{name}")
             return p_resp.json()
 

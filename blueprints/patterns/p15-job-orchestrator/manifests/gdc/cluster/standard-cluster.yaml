@@ -57,7 +57,7 @@ spec:
     podCIDRSize: 21
     serviceCIDRSize: 23
   initialVersion:
-    kubernetesVersion: "1.28.5-gke.1200"
+    kubernetesVersion: "1.30.1000-gke.85"
   nodePools:
     - name: jobs-cpu-pool
       machineTypeName: n2-standard-4-gdc

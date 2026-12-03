@@ -100,8 +100,11 @@ class ControlPlaneConfig:
     oidc_redirect_uri: str = field(
         default_factory=lambda: os.getenv("OIDC_REDIRECT_URI", "")
     )
+    oidc_admin_redirect_uri: str = field(
+        default_factory=lambda: os.getenv("OIDC_ADMIN_REDIRECT_URI", "")
+    )
     argo_webhook_secret: str = field(
-        default_factory=lambda: os.getenv("ARGO_WEBHOOK_SECRET") or os.getenv("WEBHOOK_HMAC_SECRET", "")
+        default_factory=lambda: os.getenv("ARGO_WEBHOOK_SECRET", "")
     )
     enable_priority_classes: bool = field(
         default_factory=lambda: _env_bool("ENABLE_PRIORITY_CLASSES", True)

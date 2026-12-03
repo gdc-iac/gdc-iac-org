@@ -46,6 +46,10 @@ class SecurityValidationError(ValueError):
     """Raised when an input fails SSRF, CSRF, template, or image allowlist checks (`400`)."""
 
 
+class TOCTOUConflictError(Exception):
+    """Raised (`409 Conflict`) when a target mutated between enforcement planning and remediation/HITL."""
+
+
 FORBIDDEN_POD_SPEC_KEYS = frozenset(
     {
         "podSpec",

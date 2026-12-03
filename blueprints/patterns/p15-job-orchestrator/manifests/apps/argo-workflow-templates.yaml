@@ -207,8 +207,8 @@ spec:
           - name: X-P15-Webhook-Secret
             valueFrom:
               secretKeyRef:
-                name: p15-session-and-webhook-secrets
-                key: WEBHOOK_HMAC_SECRET
+                name: p15-argo-webhook-secret
+                key: ARGO_WEBHOOK_SECRET
         body: '{"run_id":"{{workflow.name}}","job_id":"{{workflow.parameters.job_id}}","namespace":"{{workflow.namespace}}","phase":"{{workflow.status}}"}'
 ---
 apiVersion: argoproj.io/v1alpha1

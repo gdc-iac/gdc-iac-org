@@ -111,6 +111,8 @@ data:
   OIDC_JWKS_URL: "http://keycloak.p12-keycloak.svc.cluster.local:80/realms/gdc-jobs-realm/protocol/openid-connect/certs"
   OIDC_CLIENT_ID: "p15-job-portal"
   OIDC_ADMIN_CLIENT_ID: "p15-job-admin"
+  OIDC_REDIRECT_URI: "https://jobs.gdc.local/auth/oidc/callback"
+  OIDC_ADMIN_REDIRECT_URI: "https://admin.jobs.gdc.local/auth/oidc/callback"
   BUCKET_NAME: "s3://p15-jobs-ledger"
   S3_ENDPOINT: "https://objectstorage.gdc.goog"
   S3_REGION: "zone1"

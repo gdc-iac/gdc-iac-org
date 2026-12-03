@@ -233,13 +233,16 @@ Path 2 runs **on the platform** inside `p15-job-manager` to deliver rich, signed
 To prevent Server-Side Request Forgery (`SSRF`) from tenant-configured webhooks against internal metadata or control-plane endpoints (`127.0.0.0/8`, `169.254.0.0/16`, `kubernetes.default.svc`), Application Operators **cannot** target arbitrary hostnames. A **Platform Administrator (`PA`)** must first approve outbound notification FQDNs:
 
 1. **Permit Network Egress:** Ensure your Global `ProjectNetworkPolicy` (`manifests/gdc/network/pnp-cross-project.yaml`) and namespace `NetworkPolicy` allow TCP `443` (and TCP `587` if using internal STARTTLS SMTP) to the corporate webhook/SMTP endpoints.
-2. **Mount Internal PKI Root CA & Sink Secrets:** Mount your enterprise CA bundle at `/etc/gdc-certs/ca.crt` (`GDC_CA_BUNDLE=/etc/gdc-certs/ca.crt`) and provision the shared HMAC signing secret in `Secret/p15-session-and-webhook-secrets` (`WEBHOOK_HMAC_SECRET`, rotated via Vault `p11-vault`). Webhook sinks registered via UI or API without an explicit `hmac_secret_env` automatically default to `WEBHOOK_HMAC_SECRET` when present in the pod environment, and sink configurations persist across all `p15-job-manager` HA replicas in `platform_jobs.notification_sinks` (storing only `*_env` references, never raw secrets):
+2. **Mount Internal PKI Root CA & Sink Secrets:** Mount your enterprise CA bundle at `/etc/gdc-certs/ca.crt` (`GDC_CA_BUNDLE=/etc/gdc-certs/ca.crt`), provision session secrets in `Secret/p15-session-and-webhook-secrets` (`USER_COOKIE_SECRET`, `ADMIN_COOKIE_SECRET`, and optional default sink signing secret `P15_SINK_WEBHOOK_HMAC_SECRET`, rotated via Vault `p11-vault`), and provision the isolated Argo `onExit` callback secret in `Secret/p15-argo-webhook-secret` (`ARGO_WEBHOOK_SECRET`). Webhook sinks registered via UI or API without an explicit `hmac_secret_env` automatically default to `P15_SINK_WEBHOOK_HMAC_SECRET` when present in the pod environment, and sink configurations persist across all `p15-job-manager` HA replicas in `platform_jobs.notification_sinks` (storing only `P15_SINK_*` / `P15_NOTIFY_*` `*_env` references, never raw secrets):
    ```bash
    kubectl create secret generic p15-session-and-webhook-secrets \
      --namespace platform-jobs \
      --from-literal=USER_COOKIE_SECRET="$(openssl rand -hex 32)" \
      --from-literal=ADMIN_COOKIE_SECRET="$(openssl rand -hex 32)" \
-     --from-literal=WEBHOOK_HMAC_SECRET="$(openssl rand -hex 32)"
+     --from-literal=P15_SINK_WEBHOOK_HMAC_SECRET="$(openssl rand -hex 32)"
+   kubectl create secret generic p15-argo-webhook-secret \
+     --namespace platform-jobs \
+     --from-literal=ARGO_WEBHOOK_SECRET="$(openssl rand -hex 32)"
    ```
 3. **Update `ALLOWED_NOTIFICATION_HOSTS` on `:8081` (PA Only):** Either set `notifications.allowedHosts` in `chart/values.yaml` or update dynamically via the `:8081` PA Admin Console API:
    ```bash
@@ -264,7 +267,7 @@ Pattern 15 ships five built-in sink types (`portal-feed` enabled automatically o
 
 #### Option A: Declarative Registration via `chart/values.yaml`
 
-`notifications.allowedHosts` accepts either a YAML list or a comma-separated string, and `notifications.sinks` is wired into `ConfigMap/p15-job-manager-config` (`BOOTSTRAP_NOTIFICATION_SINKS_JSON`) so `p15-job-manager` registers every declarative sink at startup. Secret env references (`*_env`) must reference `WEBHOOK_HMAC_SECRET` or `P15_SINK_*` / `P15_NOTIFY_*` environment variables projected from Kubernetes Secrets (never raw secrets in `values.yaml`):
+`notifications.allowedHosts` accepts either a YAML list or a comma-separated string, and `notifications.sinks` is wired into `ConfigMap/p15-job-manager-config` (`BOOTSTRAP_NOTIFICATION_SINKS_JSON`) so `p15-job-manager` registers every declarative sink at startup. Secret env references (`*_env`) must reference `P15_SINK_*` or `P15_NOTIFY_*` environment variables projected from Kubernetes Secrets (never raw secrets in `values.yaml`, and never control-plane cookie or Argo callback secrets):
 
 ```yaml
 notifications:
@@ -280,7 +283,7 @@ notifications:
     - name: corp-generic-webhook
       type: generic-webhook
       url: https://ops-hooks.corp.internal/v1/p15-events
-      hmac_secret_env: WEBHOOK_HMAC_SECRET
+      hmac_secret_env: P15_SINK_WEBHOOK_HMAC_SECRET
       events:
         - OnFailure
         - OnSLAExceeded
@@ -293,7 +296,7 @@ notifications:
       sender: p15-jobs@corp.internal
       recipients:
         - app-ops-team@corp.internal
-      smtp_user: svc_p15_smtp
+      smtp_username: svc_p15_smtp
       smtp_password_env: P15_SINK_SMTP_PASSWORD
       ca_bundle: /etc/gdc-certs/ca.crt
       events:
@@ -305,7 +308,7 @@ notifications:
       # Works with self-hosted Mattermost, Rocket.Chat, Element/Matrix webhook bridges, etc.
       url: https://mattermost.corp.internal/hooks/p15-ops-channel
       preset: mattermost
-      hmac_secret_env: WEBHOOK_HMAC_SECRET
+      hmac_secret_env: P15_SINK_WEBHOOK_HMAC_SECRET
 
     - name: enterprise-itsm-ticket
       type: itsm-webhook
@@ -331,13 +334,13 @@ curl -s --cacert /etc/gdc/ca-bundle.crt -X POST https://jobs.gdc.local/api/v1/no
     "namespace": "platform-jobs",
     "type": "generic-webhook",
     "url": "https://ops-hooks.corp.internal/v1/p15-events",
-    "hmac_secret_env": "WEBHOOK_HMAC_SECRET",
+    "hmac_secret_env": "P15_SINK_WEBHOOK_HMAC_SECRET",
     "events": ["OnFailure", "OnSLAExceeded", "OnApprovalRequired", "OnCircuitBreakerOpen"],
     "dedup_window_seconds": 900
   }'
 ```
 
-*(Omitting `hmac_secret_env` on webhook sinks automatically defaults to `"WEBHOOK_HMAC_SECRET"` when that variable is injected from `Secret/p15-session-and-webhook-secrets`.)*
+*(Omitting `hmac_secret_env` on webhook sinks automatically defaults to `"P15_SINK_WEBHOOK_HMAC_SECRET"` when that variable is injected from `Secret/p15-session-and-webhook-secrets`.)*
 
 ### Step 3: `[Send Test Notification]` & Receiver HMAC-SHA256 Signature Verification
 

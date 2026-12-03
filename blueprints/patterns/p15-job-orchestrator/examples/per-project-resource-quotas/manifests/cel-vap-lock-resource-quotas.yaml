@@ -55,15 +55,25 @@ spec:
         resources: ["resourcequotas", "limitranges"]
   variables:
     - name: privUsers
-      expression: "params.data['privilegedUsers'].split(',')"
+      expression: >-
+        has(params.data) && 'privilegedUsers' in params.data
+          ? params.data['privilegedUsers'].split(',')
+          : []
     - name: privGroups
-      expression: "params.data['privilegedGroups'].split(',')"
+      expression: >-
+        has(params.data) && 'privilegedGroups' in params.data
+          ? params.data['privilegedGroups'].split(',')
+          : []
+    - name: isNamespaceCleanup
+      expression: >-
+        request.operation == 'DELETE' &&
+        request.userInfo.username == 'system:serviceaccount:kube-system:namespace-controller'
     - name: isPrivileged
       expression: >-
         request.userInfo.username in variables.privUsers ||
         request.userInfo.groups.exists(g, g in variables.privGroups)
   validations:
-    - expression: "variables.isPrivileged"
+    - expression: "variables.isNamespaceCleanup || variables.isPrivileged"
       message: >-
         ResourceQuota and LimitRange objects in quota-governed project namespaces are
         PA-managed and immutable to tenant identities; submit a Platform GitOps MR to
@@ -96,31 +106,57 @@ spec:
     apiVersion: v1
     kind: ConfigMap
   matchConstraints:
-    objectSelector:
-      matchExpressions:
-        - key: p15.gdc.goog/quota-policy
-          operator: In
-          values: ["true"]
     resourceRules:
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["configmaps"]
+  matchConditions:
+    # Intercept per-project quota policies, shared tier defaults (`p15-quota-tiers`), and legacy registry
+    # across both `object` (CREATE/UPDATE) and `oldObject` (UPDATE label-stripping / DELETE).
+    - name: is-quota-managed-configmap
+      expression: >-
+        (object != null && (
+          object.metadata.name in ['p15-quota-tiers', 'p15-project-quota-registry'] ||
+          (has(object.metadata.labels) && (
+            ('p15.gdc.goog/quota-managed' in object.metadata.labels && object.metadata.labels['p15.gdc.goog/quota-managed'] == 'true') ||
+            ('p15.gdc.goog/quota-policy' in object.metadata.labels && object.metadata.labels['p15.gdc.goog/quota-policy'] == 'true') ||
+            ('p15.gdc.goog/quota-tiers' in object.metadata.labels && object.metadata.labels['p15.gdc.goog/quota-tiers'] == 'true')
+          ))
+        )) ||
+        (oldObject != null && (
+          oldObject.metadata.name in ['p15-quota-tiers', 'p15-project-quota-registry'] ||
+          (has(oldObject.metadata.labels) && (
+            ('p15.gdc.goog/quota-managed' in oldObject.metadata.labels && oldObject.metadata.labels['p15.gdc.goog/quota-managed'] == 'true') ||
+            ('p15.gdc.goog/quota-policy' in oldObject.metadata.labels && oldObject.metadata.labels['p15.gdc.goog/quota-policy'] == 'true') ||
+            ('p15.gdc.goog/quota-tiers' in oldObject.metadata.labels && oldObject.metadata.labels['p15.gdc.goog/quota-tiers'] == 'true')
+          ))
+        ))
   variables:
     - name: privUsers
-      expression: "params.data['privilegedUsers'].split(',')"
+      expression: >-
+        has(params.data) && 'privilegedUsers' in params.data
+          ? params.data['privilegedUsers'].split(',')
+          : []
     - name: privGroups
-      expression: "params.data['privilegedGroups'].split(',')"
+      expression: >-
+        has(params.data) && 'privilegedGroups' in params.data
+          ? params.data['privilegedGroups'].split(',')
+          : []
+    - name: isNamespaceCleanup
+      expression: >-
+        request.operation == 'DELETE' &&
+        request.userInfo.username == 'system:serviceaccount:kube-system:namespace-controller'
     - name: isPrivileged
       expression: >-
         request.userInfo.username in variables.privUsers ||
         request.userInfo.groups.exists(g, g in variables.privGroups)
   validations:
-    - expression: "variables.isPrivileged"
+    - expression: "variables.isNamespaceCleanup || variables.isPrivileged"
       message: >-
-        Per-project quota policy ConfigMaps (`p15.gdc.goog/quota-policy=true`) are
-        PA-governed and immutable to non-privileged callers; commit changes via
-        Platform GitOps (Argo CD / Flux).
+        Per-project quota policy and tier ConfigMaps (`p15.gdc.goog/quota-policy=true`,
+        `p15.gdc.goog/quota-tiers=true`, `p15-quota-tiers`) are PA-governed and immutable
+        to non-privileged callers; commit changes via Platform GitOps (Argo CD / Flux).
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

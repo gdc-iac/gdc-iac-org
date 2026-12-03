@@ -265,15 +265,14 @@ PYTHONPATH="examples/per-project-resource-quotas:example-app" \
 
 ## Air-Gapped GDC-ag Build, Scan & Deployment
 
-1. **Stage `common/` and Build + Trivy Scan for Harbor** *(or run `p15-job-orchestrator/scripts/package-for-gdc.sh`, which packages `p15-project-quota-job` automatically)*:
+1. **Stage `common/` (if building from dev repo) and Build + Trivy Scan for Harbor** *(or run `p15-job-orchestrator/scripts/package-for-gdc.sh`, which syncs `common/` and packages `p15-project-quota-job` automatically)*:
    ```bash
-   cp -r example-app/common examples/per-project-resource-quotas/common
+   [[ -d examples/per-project-resource-quotas/common ]] || cp -r example-app/common examples/per-project-resource-quotas/common
    docker build -t harbor.gdc.local/blueprint-images/p15-project-quota-job:v1.0.0 \
      examples/per-project-resource-quotas
    trivy image --severity HIGH,CRITICAL --ignore-unfixed \
      harbor.gdc.local/blueprint-images/p15-project-quota-job:v1.0.0
    docker push harbor.gdc.local/blueprint-images/p15-project-quota-job:v1.0.0
-   rm -rf examples/per-project-resource-quotas/common
    ```
 2. **Apply Scalable Per-Project Policy ConfigMaps, Read-Only RBAC, HA Dashboard, Native CEL Locks & Alerts (Platform GitOps / Argo CD / Flux):**
    ```bash

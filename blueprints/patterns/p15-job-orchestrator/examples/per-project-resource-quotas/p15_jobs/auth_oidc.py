@@ -33,6 +33,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import ssl
 import threading
@@ -47,6 +48,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 SESSION_COOKIE_NAME = "p15_quota_dash_session"
 PKCE_COOKIE_NAME = "p15_quota_dash_pkce"
+_DNS1123_LABEL_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+JWKS_FORCE_REFRESH_MIN_INTERVAL_SECONDS = 15.0
 
 
 class DashboardAuthError(Exception):
@@ -63,11 +66,11 @@ class DashboardPrincipal:
     email: str
     persona: str  # "PA" | "AO" | "Viewer"
     roles: tuple[str, ...]
-    allowed_projects: tuple[str, ...]  # ("*",) for PA, or explicit project_id list
+    allowed_projects: tuple[str, ...]  # ("*",) for PA, or explicit DNS-1123 project_id list
 
     @property
     def is_pa_admin(self) -> bool:
-        return "pa-job-admin" in self.roles or "*" in self.allowed_projects
+        return "pa-job-admin" in self.roles
 
     def can_view_project(self, project_id: str) -> bool:
         return self.is_pa_admin or project_id in self.allowed_projects
@@ -142,18 +145,20 @@ def derive_dashboard_principal(
     has_ao = False
     for role in roles:
         if ao_pref and role.startswith(ao_pref):
-            has_ao = True
             ns = role[len(ao_pref) :].strip()
-            if ns and ns not in projects:
-                projects.append(ns)
+            if ns and _DNS1123_LABEL_RE.match(ns):
+                has_ao = True
+                if ns not in projects:
+                    projects.append(ns)
         elif vw_pref and role.startswith(vw_pref):
             ns = role[len(vw_pref) :].strip()
-            if ns and ns not in projects:
-                projects.append(ns)
+            if ns and _DNS1123_LABEL_RE.match(ns):
+                if ns not in projects:
+                    projects.append(ns)
         elif allow_unscoped and role in ("ao-job-operator", "job-viewer"):
             if role == "ao-job-operator":
                 has_ao = True
-            if default_namespace and default_namespace not in projects:
+            if default_namespace and _DNS1123_LABEL_RE.match(default_namespace) and default_namespace not in projects:
                 projects.append(default_namespace)
 
     if not projects:
@@ -254,6 +259,7 @@ class DashboardOIDCAuthenticator:
         self._token_exchanger = token_exchanger
         self._jwks_lock = threading.Lock()
         self._cached_jwks: tuple[float, dict[str, rsa.RSAPublicKey]] | None = None
+        self._last_force_refresh_mono: float = 0.0
 
     @property
     def pkce_enabled(self) -> bool:
@@ -270,8 +276,17 @@ class DashboardOIDCAuthenticator:
     def _fetch_jwks_keys(self, force_refresh: bool = False) -> dict[str, rsa.RSAPublicKey]:
         with self._jwks_lock:
             now = time.time()
+            mono_now = time.monotonic()
             if not force_refresh and self._cached_jwks is not None and (now - self._cached_jwks[0]) < 300:
                 return self._cached_jwks[1]
+            if (
+                force_refresh
+                and self._cached_jwks is not None
+                and (mono_now - self._last_force_refresh_mono) < JWKS_FORCE_REFRESH_MIN_INTERVAL_SECONDS
+            ):
+                return self._cached_jwks[1]
+            if force_refresh:
+                self._last_force_refresh_mono = mono_now
 
             if self._jwks_fetcher is not None:
                 jwks_doc = self._jwks_fetcher()
@@ -285,23 +300,32 @@ class DashboardOIDCAuthenticator:
                 except Exception as exc:
                     raise DashboardAuthError(f"Failed to fetch OIDC JWKS from issuer: {type(exc).__name__}") from exc
 
+            if not isinstance(jwks_doc, dict):
+                raise DashboardAuthError("OIDC JWKS endpoint returned malformed JSON payload")
             keys: dict[str, rsa.RSAPublicKey] = {}
             for jwk in jwks_doc.get("keys") or []:
+                if not isinstance(jwk, dict):
+                    continue
                 if jwk.get("kty") != "RSA" or not jwk.get("n") or not jwk.get("e"):
+                    continue
+                jwk_use = jwk.get("use")
+                if jwk_use is not None and str(jwk_use).strip() != "sig":
+                    continue
+                kid = str(jwk.get("kid") or "").strip()
+                if not kid:
                     continue
                 n_int = int.from_bytes(_b64url_decode(str(jwk["n"])), "big")
                 e_int = int.from_bytes(_b64url_decode(str(jwk["e"])), "big")
                 pub_key = rsa.RSAPublicNumbers(e_int, n_int).public_key()
-                kid = str(jwk.get("kid") or f"key-{len(keys)}")
                 keys[kid] = pub_key
 
             if not keys:
-                raise DashboardAuthError("OIDC JWKS endpoint returned no RSA verification keys")
+                raise DashboardAuthError("OIDC JWKS endpoint returned no RSA signing keys with 'kid'")
             self._cached_jwks = (now, keys)
             return keys
 
-    def verify_bearer_jwt(self, token: str) -> DashboardPrincipal:
-        """Verify RS256 signature, issuer, expiry, and audience/azp claims of a Keycloak JWT."""
+    def _verify_jwt_claims(self, token: str, expected_nonce: str | None = None) -> dict[str, Any]:
+        """Verify RS256 signature, required `kid`, issuer, expiry, audience/azp, and optional nonce."""
         parts = token.strip().split(".")
         if len(parts) != 3:
             raise DashboardAuthError("Malformed OIDC JWT (expected 3 dot-separated segments)")
@@ -312,15 +336,20 @@ class DashboardOIDCAuthenticator:
         except Exception as exc:
             raise DashboardAuthError("Corrupted base64url OIDC JWT payload") from exc
 
+        if not isinstance(header, dict) or not isinstance(claims, dict):
+            raise DashboardAuthError("Malformed OIDC JWT header or claims object")
         if header.get("alg") != "RS256":
             raise DashboardAuthError(f"Disallowed JWT signing algorithm: {header.get('alg')!r}")
 
         kid = header.get("kid")
+        if not isinstance(kid, str) or not kid.strip():
+            raise DashboardAuthError("OIDC JWT header missing required 'kid'")
+        kid = kid.strip()
         keys = self._fetch_jwks_keys(force_refresh=False)
-        pub_key = keys.get(str(kid)) if kid else next(iter(keys.values()), None)
-        if pub_key is None and kid:
+        pub_key = keys.get(kid)
+        if pub_key is None:
             keys = self._fetch_jwks_keys(force_refresh=True)
-            pub_key = keys.get(str(kid))
+            pub_key = keys.get(kid)
         if pub_key is None:
             raise DashboardAuthError(f"Unknown OIDC JWKS key ID: {kid!r}")
 
@@ -349,7 +378,15 @@ class DashboardOIDCAuthenticator:
         azp = claims.get("azp")
         if azp is not None and str(azp) not in self.allowed_audiences:
             raise DashboardAuthError(f"OIDC JWT azp {azp!r} is not authorised for this dashboard")
+        if expected_nonce is not None:
+            got_nonce = claims.get("nonce")
+            if not isinstance(got_nonce, str) or not hmac.compare_digest(got_nonce, expected_nonce):
+                raise DashboardAuthError("OIDC PKCE nonce mismatch")
+        return claims
 
+    def verify_bearer_jwt(self, token: str, expected_nonce: str | None = None) -> DashboardPrincipal:
+        """Verify RS256 signature, issuer, expiry, and audience/azp claims of a Keycloak JWT."""
+        claims = self._verify_jwt_claims(token, expected_nonce=expected_nonce)
         return derive_dashboard_principal(
             claims,
             self.default_namespace,
@@ -357,14 +394,16 @@ class DashboardOIDCAuthenticator:
         )
 
     def build_pkce_login(self, redirect_uri: str) -> tuple[str, str]:
-        """Create Keycloak OIDC Authorization Code + PKCE (`S256`) redirect URL & HMAC state cookie."""
+        """Create Keycloak OIDC Authorization Code + PKCE (`S256`) redirect URL & HMAC state/nonce cookie."""
         if not self.oidc_authorize_url:
             raise DashboardAuthError("OIDC_PUBLIC_AUTHORIZE_URL is not configured for browser PKCE redirect")
         verifier, challenge = generate_pkce_pair()
         state = secrets.token_urlsafe(24)
+        nonce = secrets.token_urlsafe(24)
         eff_redirect = self.oidc_redirect_uri or redirect_uri
         pkce_payload = {
             "state": state,
+            "nonce": nonce,
             "verifier": verifier,
             "redirect_uri": eff_redirect,
             "exp": int(time.time()) + 300,
@@ -378,6 +417,7 @@ class DashboardOIDCAuthenticator:
                 "redirect_uri": eff_redirect,
                 "scope": "openid profile email",
                 "state": state,
+                "nonce": nonce,
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
             }
@@ -386,7 +426,7 @@ class DashboardOIDCAuthenticator:
         return f"{self.oidc_authorize_url}{sep}{params}", f"{raw_b64}.{sig}"
 
     def complete_pkce_callback(self, code: str, state: str, pkce_cookie: str) -> DashboardPrincipal:
-        """Validate HMAC PKCE state cookie, exchange authorization code, and verify RS256 JWT."""
+        """Validate HMAC PKCE state/nonce cookie, exchange authorization code, and verify RS256 JWT."""
         if not pkce_cookie or "." not in pkce_cookie:
             raise DashboardAuthError("Missing PKCE login state cookie")
         raw_b64, got_sig = pkce_cookie.rsplit(".", 1)
@@ -394,11 +434,14 @@ class DashboardOIDCAuthenticator:
         if not hmac.compare_digest(got_sig, exp_sig):
             raise DashboardAuthError("Invalid PKCE state cookie signature")
         payload = json.loads(_b64url_decode(raw_b64).decode("utf-8"))
-        if int(payload.get("exp", 0)) < int(time.time()):
+        if not isinstance(payload, dict) or int(payload.get("exp", 0)) < int(time.time()):
             raise DashboardAuthError("PKCE login state expired")
         if not state or not hmac.compare_digest(str(payload.get("state") or ""), state):
             raise DashboardAuthError("OIDC PKCE state mismatch")
 
+        expected_nonce = str(payload.get("nonce") or "")
+        if not expected_nonce:
+            raise DashboardAuthError("PKCE login state missing nonce")
         verifier = str(payload.get("verifier") or "")
         redirect_uri = str(payload.get("redirect_uri") or "")
         if self._token_exchanger is not None:
@@ -425,10 +468,21 @@ class DashboardOIDCAuthenticator:
             except Exception as exc:
                 raise DashboardAuthError(f"OIDC PKCE token exchange failed: {type(exc).__name__}") from exc
 
-        jwt_tok = str(token_doc.get("access_token") or token_doc.get("id_token") or "").strip()
-        if not jwt_tok:
-            raise DashboardAuthError("OIDC token endpoint returned no access_token")
-        return self.verify_bearer_jwt(jwt_tok)
+        id_tok = str(token_doc.get("id_token") or "").strip()
+        access_tok = str(token_doc.get("access_token") or "").strip()
+        if not id_tok and not access_tok:
+            raise DashboardAuthError("OIDC token endpoint returned neither id_token nor access_token")
+        if id_tok:
+            # Always cryptographically verify id_token + nonce binding
+            id_claims = self._verify_jwt_claims(id_tok, expected_nonce=expected_nonce)
+            if access_tok:
+                return self.verify_bearer_jwt(access_tok)
+            return derive_dashboard_principal(
+                id_claims,
+                self.default_namespace,
+                allow_unscoped_default_ns=self.allow_unscoped_default_ns,
+            )
+        return self.verify_bearer_jwt(access_tok, expected_nonce=expected_nonce)
 
     def issue_session_cookie(self, principal: DashboardPrincipal, ttl_seconds: int = 28800) -> tuple[str, str]:
         nonce = secrets.token_hex(16)
@@ -488,6 +542,26 @@ class DashboardOIDCAuthenticator:
             if not csrf_header or not hmac.compare_digest(csrf_header, exp_csrf):
                 raise DashboardSecurityError("Missing or invalid X-CSRF-Token")
         return principal
+
+    def derive_session_csrf(self, cookie_val: str) -> str:
+        """Return the CSRF token bound to an already-verified session cookie (for `/auth/me` hydration)."""
+        if not cookie_val or "." not in cookie_val:
+            return ""
+        raw_b64, got_sig = cookie_val.rsplit(".", 1)
+        exp_sig = hmac.new(self.cookie_secret.encode("utf-8"), raw_b64.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(got_sig, exp_sig):
+            return ""
+        try:
+            payload = json.loads(_b64url_decode(raw_b64).decode("utf-8"))
+        except Exception:
+            return ""
+        if not isinstance(payload, dict) or payload.get("surface") != "quota-dashboard":
+            return ""
+        return hmac.new(
+            self.cookie_secret.encode("utf-8"),
+            f"csrf:{payload.get('csrf', '')}:{payload.get('sub', '')}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
 
     def format_set_cookie(self, value: str, max_age: int = 28800, cookie_name: str = SESSION_COOKIE_NAME) -> str:
         attrs = [

@@ -86,7 +86,6 @@ spec:
                 secretKeyRef:
                   name: p15-dashboard-cookie-secret
                   key: DASHBOARD_COOKIE_SECRET
-                  optional: true
             - name: NAMESPACE
               valueFrom:
                 fieldRef:
@@ -131,8 +130,8 @@ spec:
         - name: tmp
           emptyDir: {}
         - name: gdc-certs
-          configMap:
-            name: gdc-ca-bundle
+          secret:
+            secretName: gdc-ca-bundle
             optional: true
 ---
 apiVersion: policy/v1

@@ -135,10 +135,16 @@ def make_handler(
             origin = (self.headers.get("Origin") or "").strip()
             if not origin:
                 return
+            parsed = urlparse(origin)
+            if not parsed.scheme or not parsed.netloc:
+                raise DashboardSecurityError(f"Cross-origin request blocked for Origin {origin!r}")
             req_host = (self.headers.get("Host") or "").strip().lower()
-            fwd_host = (self.headers.get("X-Forwarded-Host") or "").split(",")[0].strip().lower()
-            origin_netloc = urlparse(origin).netloc.lower()
-            if origin_netloc and origin_netloc not in {h for h in (req_host, fwd_host) if h}:
+            allowed_hosts = {h for h in (req_host,) if h}
+            if auth.oidc_redirect_uri:
+                redir_netloc = urlparse(auth.oidc_redirect_uri).netloc.lower()
+                if redir_netloc:
+                    allowed_hosts.add(redir_netloc)
+            if parsed.netloc.lower() not in allowed_hosts:
                 raise DashboardSecurityError(f"Cross-origin request blocked for Origin {origin!r}")
 
         def _authenticate(self, require_csrf: bool = False) -> DashboardPrincipal | None:
@@ -184,9 +190,12 @@ def make_handler(
 
             if path == "/auth/login":
                 try:
-                    scheme = (self.headers.get("X-Forwarded-Proto") or ("https" if auth.cookie_secure else "http")).split(",")[0].strip()
-                    host_hdr = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "127.0.0.1:8088").split(",")[0].strip()
-                    redirect_uri = f"{scheme}://{host_hdr}/auth/callback"
+                    if auth.oidc_redirect_uri:
+                        redirect_uri = auth.oidc_redirect_uri
+                    else:
+                        scheme = "https" if auth.cookie_secure else "http"
+                        host_hdr = (self.headers.get("Host") or "127.0.0.1:8088").strip()
+                        redirect_uri = f"{scheme}://{host_hdr}/auth/callback"
                     auth_url, pkce_cookie = auth.build_pkce_login(redirect_uri=redirect_uri)
                     self._send_redirect(
                         auth_url,
@@ -226,6 +235,8 @@ def make_handler(
                 return
 
             if path == "/auth/me":
+                sess_val = self._read_cookie(SESSION_COOKIE_NAME)
+                csrf_tok = auth.derive_session_csrf(sess_val) if sess_val else ""
                 info = (
                     {
                         "authenticated": True,
@@ -234,6 +245,7 @@ def make_handler(
                         "persona": principal.persona,
                         "is_pa_admin": principal.is_pa_admin,
                         "allowed_projects": list(principal.allowed_projects),
+                        "csrf_token": csrf_tok,
                     }
                     if principal is not None
                     else {"authenticated": False, "require_oidc_auth": False}

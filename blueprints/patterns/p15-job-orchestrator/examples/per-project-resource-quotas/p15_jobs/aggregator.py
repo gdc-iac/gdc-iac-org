@@ -464,11 +464,19 @@ class QuotaDashboardService:
         ]
         writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
+        latest_run = bundle.get("latest_run") or {}
+        default_ws = str(latest_run.get("window_start") or "")
+        default_we = str(latest_run.get("window_end") or "")
         for row in bundle["headroom_rows"]:
             pid = str(row.get("project_id") or "")
             if principal is not None and not principal.can_view_project(pid):
                 continue
-            writer.writerow(row)
+            enriched = {
+                "window_start": row.get("window_start") or default_ws,
+                "window_end": row.get("window_end") or default_we,
+                **row,
+            }
+            writer.writerow(enriched)
         return buf.getvalue()
 
     def build_overview(
@@ -507,7 +515,8 @@ class QuotaDashboardService:
 
         mrs_by_proj: dict[str, list[dict[str, Any]]] = {}
         for mr in all_mrs:
-            mrs_by_proj.setdefault(str(mr.get("target_namespace") or ""), []).append(mr)
+            mr_pid = str(mr.get("project_id") or mr.get("target_namespace") or "")
+            mrs_by_proj.setdefault(mr_pid, []).append(mr)
 
         project_cards: list[dict[str, Any]] = []
         allowed_shards: set[str] = set()

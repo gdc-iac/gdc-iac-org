@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import sys
@@ -33,13 +34,9 @@ from .cron_utils import normalize_utc_iso
 from .ledger import LedgerStore
 from .metrics import MetricsRegistry
 from .notifications import JobNotificationEvent, NotificationRouter
-from .security import AuthPrincipal, AuthorizationError
+from .security import AuthPrincipal, AuthorizationError, TOCTOUConflictError
 
 NON_RETRYABLE_EXIT_CODES = frozenset({2})
-
-
-class TOCTOUConflictError(Exception):
-    """Raised (`409 Conflict`) when a target mutated between enforcement planning and HITL approval."""
 
 
 def compute_retry_decision(
@@ -339,6 +336,29 @@ class SelfHealingAndEnforcementEngine:
         snap_key = f"snapshots/{namespace}/{kind.lower()}-{name}-rv{rv}.json"
         return self.storage.put_json(snap_key, state, redact=True)
 
+    def _invoke_mutator(
+        self,
+        kind: str,
+        namespace: str,
+        name: str,
+        patch: dict[str, Any],
+        expected_rv: str | None = None,
+    ) -> Any:
+        """Invoke `_target_mutator`, forwarding `expected_resource_version` when supported (live K8s TOCTOU)."""
+        try:
+            sig = inspect.signature(self._target_mutator)
+            params = sig.parameters
+            accepts_rv = "expected_resource_version" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_rv = False
+        if accepts_rv:
+            return self._target_mutator(
+                kind, namespace, name, patch, expected_resource_version=expected_rv
+            )
+        return self._target_mutator(kind, namespace, name, patch)
+
     def evaluate_violations(
         self,
         job_id: str,
@@ -366,6 +386,10 @@ class SelfHealingAndEnforcementEngine:
         for v in violations:
             t_kind = str(v["target_kind"])
             t_ns = str(v.get("target_namespace") or job["namespace"])
+            if job.get("persona") != "PA" and t_ns != job["namespace"]:
+                raise AuthorizationError(
+                    f"AO job '{job_id}' in namespace '{job['namespace']}' cannot target cross-namespace resource '{t_ns}'"
+                )
             t_name = str(v["target_name"])
             rule_id = str(v.get("rule_id") or "P15-POLICY-001")
             severity = str(v.get("severity") or "warning")
@@ -528,7 +552,7 @@ class SelfHealingAndEnforcementEngine:
                 continue
 
             snap_uri = self._save_snapshot(job["namespace"], t_kind, t_name, t_rv, live_state)
-            self._target_mutator(t_kind, t_ns, t_name, planned_patch)
+            self._invoke_mutator(t_kind, t_ns, t_name, planned_patch, expected_rv=t_rv)
             actions_taken += 1
             self.metrics.inc_self_heal(job["namespace"], job_id, "layer2", "auto_remediated")
             f_rec = self.ledger.upsert_finding(
@@ -636,6 +660,8 @@ class SelfHealingAndEnforcementEngine:
         if not finding:
             raise KeyError(f"Finding '{finding_id}' not found")
         approver.check_namespace_access(finding["namespace"], require_write=True)
+        if finding.get("target_namespace") and finding["target_namespace"] != finding["namespace"]:
+            approver.check_namespace_access(finding["target_namespace"], require_write=True)
 
         if finding["status"] != "pending_approval":
             raise TOCTOUConflictError(
@@ -693,11 +719,12 @@ class SelfHealingAndEnforcementEngine:
                 f"mutated after planning (expected resourceVersion={finding['target_resource_version']!r}, got {live_rv!r})"
             )
 
-        self._target_mutator(
+        self._invoke_mutator(
             finding["target_kind"],
             finding["target_namespace"],
             finding["target_name"],
             finding["planned_patch_json"],
+            expected_rv=finding["target_resource_version"],
         )
         self.metrics.inc_self_heal(finding["namespace"], finding["job_id"], "layer2", "hitl_remediated")
         updated = self.ledger.upsert_finding(
@@ -727,6 +754,8 @@ class SelfHealingAndEnforcementEngine:
         if not finding:
             raise KeyError(f"Finding '{finding_id}' not found")
         actor.check_namespace_access(finding["namespace"], require_write=True)
+        if finding.get("target_namespace") and finding["target_namespace"] != finding["namespace"]:
+            actor.check_namespace_access(finding["target_namespace"], require_write=True)
         if finding["status"] != "remediated" or not finding.get("snapshot_uri"):
             raise ValueError(f"Finding '{finding_id}' has no remediated snapshot available for rollback")
 

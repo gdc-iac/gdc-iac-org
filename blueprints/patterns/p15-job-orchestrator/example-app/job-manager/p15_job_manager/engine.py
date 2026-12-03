@@ -248,8 +248,8 @@ class DualProfileEngineCompiler:
                                     "name": "X-P15-Webhook-Secret",
                                     "valueFrom": {
                                         "secretKeyRef": {
-                                            "name": "p15-session-and-webhook-secrets",
-                                            "key": "WEBHOOK_HMAC_SECRET",
+                                            "name": "p15-argo-webhook-secret",
+                                            "key": "ARGO_WEBHOOK_SECRET",
                                         }
                                     },
                                 },

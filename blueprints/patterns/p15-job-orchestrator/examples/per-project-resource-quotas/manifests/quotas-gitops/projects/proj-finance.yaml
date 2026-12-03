@@ -20,6 +20,7 @@ metadata:
   namespace: platform-jobs # kpt-set: ${namespace}
   labels:
     app.kubernetes.io/part-of: p15-job-orchestrator
+    p15.gdc.goog/quota-managed: "true"
     p15.gdc.goog/quota-policy: "true"
     p15.gdc.goog/project: "proj-finance"
     p15.gdc.goog/tier: "tier-m"

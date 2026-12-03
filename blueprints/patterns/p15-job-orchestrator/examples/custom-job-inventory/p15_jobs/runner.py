@@ -89,12 +89,8 @@ def discover_live_k8s_services(namespace: str) -> list[dict[str, Any]] | None:
         headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
         method="GET",
     )
-    try:
-        with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:
-        sys.stderr.write(f"Warning: Kubernetes API Service discovery skipped ({exc}); using fixture.\n")
-        return None
+    with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
 
     assets: list[dict[str, Any]] = []
     for svc in payload.get("items", []):
@@ -119,7 +115,7 @@ def discover_live_k8s_services(namespace: str) -> list[dict[str, Any]] | None:
                 "cluster_ip": str((svc.get("spec") or {}).get("clusterIP") or ""),
             }
         )
-    return assets or None
+    return assets
 
 
 def _resolve_shard_key(shard_key: str) -> str:

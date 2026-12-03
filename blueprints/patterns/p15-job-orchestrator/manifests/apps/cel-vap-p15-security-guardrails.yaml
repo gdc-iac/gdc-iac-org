@@ -36,44 +36,64 @@ spec:
       matchLabels:
         p15.gdc.goog/security-enforced: "true"
     resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
       - apiGroups: ["apps"]
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
-        resources: ["deployments", "statefulsets"]
+        resources: ["deployments", "statefulsets", "daemonsets"]
       - apiGroups: ["batch"]
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
-        resources: ["jobs"]
+        resources: ["jobs", "cronjobs"]
+  variables:
+    - name: podSpec
+      expression: >-
+        object.kind == 'Pod' ? object.spec :
+        (object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec)
+    - name: allContainers
+      expression: >-
+        variables.podSpec.containers +
+        (has(variables.podSpec.initContainers) ? variables.podSpec.initContainers : []) +
+        (has(variables.podSpec.ephemeralContainers) ? variables.podSpec.ephemeralContainers : [])
   validations:
     - expression: >-
-        object.spec.template.spec.containers.all(c,
-          !c.image.endsWith(':latest') &&
-          (c.image.contains(':') || c.image.contains('@sha256:'))
+        variables.allContainers.all(c,
+          c.image.contains('@sha256:') ||
+          (
+            c.image.split('/')[size(c.image.split('/')) - 1].contains(':') &&
+            !c.image.split('/')[size(c.image.split('/')) - 1].endsWith(':latest') &&
+            !c.image.split('/')[size(c.image.split('/')) - 1].endsWith(':')
+          )
         )
-      message: "Pattern 15 workloads must use immutable pinned image tags or digests (never ':latest' or untagged)."
+      message: "Pattern 15 workloads (containers, initContainers, ephemeralContainers) must use immutable pinned image tags or digests (never ':latest' or untagged, including registry:port/image without tag)."
     - expression: >-
-        has(object.spec.template.spec.securityContext) &&
-        has(object.spec.template.spec.securityContext.runAsNonRoot) &&
-        object.spec.template.spec.securityContext.runAsNonRoot == true &&
-        has(object.spec.template.spec.securityContext.seccompProfile) &&
-        object.spec.template.spec.securityContext.seccompProfile.type == 'RuntimeDefault'
+        has(variables.podSpec.securityContext) &&
+        has(variables.podSpec.securityContext.runAsNonRoot) &&
+        variables.podSpec.securityContext.runAsNonRoot == true &&
+        has(variables.podSpec.securityContext.seccompProfile) &&
+        variables.podSpec.securityContext.seccompProfile.type == 'RuntimeDefault'
       message: "Pattern 15 pod securityContext must enforce runAsNonRoot=true and seccompProfile.type=RuntimeDefault."
     - expression: >-
-        object.spec.template.spec.containers.all(c,
+        variables.allContainers.all(c,
           has(c.securityContext) &&
           has(c.securityContext.allowPrivilegeEscalation) &&
           c.securityContext.allowPrivilegeEscalation == false &&
           has(c.securityContext.readOnlyRootFilesystem) &&
           c.securityContext.readOnlyRootFilesystem == true
         )
-      message: "Pattern 15 containers must set allowPrivilegeEscalation=false and readOnlyRootFilesystem=true."
+      message: "Pattern 15 containers (including initContainers/ephemeralContainers) must set allowPrivilegeEscalation=false and readOnlyRootFilesystem=true."
     - expression: >-
-        object.spec.template.spec.containers.all(c,
+        variables.allContainers.all(c,
           !has(c.env) || c.env.all(e,
-            !(e.name == 'ALLOW_SIMULATED_OIDC' && has(e.value) && e.value.lowerAscii() == 'true')
+            e.name != 'ALLOW_SIMULATED_OIDC' ||
+            (has(e.value) && e.value.trim().lowerAscii() in ['', 'false', '0', 'no', 'off'])
           )
         )
-      message: "ALLOW_SIMULATED_OIDC='true' is prohibited in production Pattern 15 workloads."
+      message: "ALLOW_SIMULATED_OIDC must be explicitly false/disabled in production Pattern 15 workloads (blocks true/1/yes/on/whitespace or valueFrom)."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -107,8 +127,8 @@ spec:
     - expression: >-
         !has(object.data) ||
         !('ALLOW_SIMULATED_OIDC' in object.data) ||
-        object.data['ALLOW_SIMULATED_OIDC'].lowerAscii() != 'true'
-      message: "ConfigMaps in production Pattern 15 namespaces must never set ALLOW_SIMULATED_OIDC='true'."
+        object.data['ALLOW_SIMULATED_OIDC'].trim().lowerAscii() in ['', 'false', '0', 'no', 'off']
+      message: "ConfigMaps in production Pattern 15 namespaces must never enable ALLOW_SIMULATED_OIDC (only false/0/no/off/empty allowed)."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

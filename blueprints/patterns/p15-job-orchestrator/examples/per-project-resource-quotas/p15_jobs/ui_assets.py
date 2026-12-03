@@ -898,6 +898,7 @@ def render_dashboard_html(require_oidc_auth: bool = True, pkce_enabled: bool = F
       "# 1. Standalone Per-Project Policy ConfigMap (manifests/quotas-gitops/projects/" + safeName + ".yaml)\n" +
       "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: p15-quota-" + safeName + "\n  namespace: platform-jobs\n  labels:\n" +
       "    app.kubernetes.io/part-of: p15-job-orchestrator\n" +
+      "    p15.gdc.goog/quota-managed: \"true\"\n" +
       "    p15.gdc.goog/quota-policy: \"true\"\n" +
       "    p15.gdc.goog/project: \"" + pid + "\"\n" +
       "    p15.gdc.goog/shard: \"" + shard + "\"\n" +
@@ -933,8 +934,20 @@ def render_dashboard_html(require_oidc_auth: bool = True, pkce_enabled: bool = F
     }
   }
 
+  async function hydrateSessionCsrf() {
+    if (!REQUIRE_OIDC || CSRF_TOKEN) return;
+    try {
+      const r = await fetch("/auth/me", { headers: { "Accept": "application/json" } });
+      if (r.ok) {
+        const d = await r.json().catch(function() { return {}; });
+        if (d && d.csrf_token) CSRF_TOKEN = d.csrf_token;
+      }
+    } catch (_e) {}
+  }
+
   async function signOut() {
     try {
+      if (!CSRF_TOKEN) await hydrateSessionCsrf();
       await fetch("/auth/logout", {
         method: "POST",
         headers: CSRF_TOKEN ? { "X-CSRF-Token": CSRF_TOKEN } : {}
@@ -955,6 +968,7 @@ def render_dashboard_html(require_oidc_auth: bool = True, pkce_enabled: bool = F
       }
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       STATE = await resp.json();
+      await hydrateSessionCsrf();
       render();
     } catch (err) {
       showBanner("Failed to load live quota overview: " + err.message, true);

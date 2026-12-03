@@ -120,7 +120,9 @@
         "oidcJwksUrl": { "type": "string" },
         "oidcClientId": { "type": "string" },
         "oidcAdminClientId": { "type": "string" },
-        "oidcAudience": { "type": "string" }
+        "oidcAudience": { "type": "string" },
+        "oidcRedirectUri": { "type": "string" },
+        "oidcAdminRedirectUri": { "type": "string" }
       }
     },
     "database": {
