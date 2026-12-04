@@ -1,0 +1,407 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Production High-Availability (HA) Helm values for Kyverno (chart v3.3.9 /
+# Kyverno v1.13.6 — final patch of the v1.13.x line) on Google Distributed Cloud
+# air-gapped (GDCag v1.15+ / v1.16.2).
+#
+# Version lifecycle note:
+#   These values pin Kyverno v1.13.6 (chart 3.3.9) for compatibility with
+#   kyverno.io/v1 ClusterPolicy and kyverno.io/v2 PolicyException deployments.
+#   Upstream community patch support tracks only the latest minor line (v1.20.0 /
+#   chart 3.10.0 as of late 2026), and v1.14+ transitions toward CEL-based
+#   ValidatingPolicy / ImageValidatingPolicy CRDs. Plan upgrades accordingly.
+#
+# Prerequisites:
+#   1. Mirror all Kyverno container images, the kubectl/busybox helper images,
+#      and the Kyverno Helm chart into Managed Harbor
+#      (harbor001-iac-root.org-12345.zone1.google.gdch.test).
+#   2. Create the internal CA ConfigMap in the 'kyverno' namespace containing
+#      the GDCag organization / Harbor root CA certificate bundle:
+#        kubectl -n kyverno create configmap harbor-root-ca \
+#          --from-file=harbor-root-ca.crt=/path/to/gdc-internal-ca.crt
+#   3. If Harbor projects are private, create a kubernetes.io/dockerconfigjson
+#      Secret named 'harbor-pull-secret' in the 'kyverno' namespace, uncomment
+#      imagePullSecrets below, and set features.registryClient.credentialHelpers
+#      to ["default"].
+
+global:
+  image:
+    registry: harbor001-iac-root.org-12345.zone1.google.gdch.test
+  # Verified chart v3.3.x custom CA injection (replaces non-existent per-controller
+  # extraVolumes/extraVolumeMounts keys).
+  # IMPORTANT: In Kyverno chart v3.3.x, global.caCertificates.volume mounts at
+  # /etc/ssl/certs/ca-certificates.crt WITHOUT subPath across admissionController,
+  # backgroundController, and reportsController — turning that mountPath into a
+  # directory containing 'harbor-root-ca.crt'. Each controller below sets
+  # SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt/harbor-root-ca.crt so Go's
+  # crypto/x509 loads the internal Harbor root CA bundle cleanly.
+  caCertificates:
+    volume:
+      configMap:
+        name: harbor-root-ca
+        defaultMode: 0444
+  # Alternative: embed the PEM directly via global.caCertificates.data (chart
+  # v3.3.x generates a ConfigMap mounted WITH subPath: ca-certificates.crt on all
+  # three controllers; remove the manual SSL_CERT_FILE extraEnvVars if used):
+  # caCertificates:
+  #   data: |-
+  #     -----BEGIN CERTIFICATE-----
+  #     ...
+  #     -----END CERTIFICATE-----
+
+# ---------------------------------------------------------------------------
+# Chart-native feature flags (avoids duplicate CLI args via extraArgs)
+# ---------------------------------------------------------------------------
+features:
+  policyExceptions:
+    enabled: true
+    # Restrict PolicyException evaluation strictly to the platform-managed
+    # 'kyverno' namespace (paired with GitOps-only RBAC).
+    namespace: kyverno
+  registryClient:
+    allowInsecure: false
+    # Empty list disables all cloud metadata credential helpers (google, amazon,
+    # azure, github) in air-gapped GDCag. Change to ["default"] if private Harbor
+    # projects authenticate via Kubernetes imagePullSecrets.
+    credentialHelpers: []
+    # defaultRegistry: harbor001-iac-root.org-12345.zone1.google.gdch.test
+
+# ---------------------------------------------------------------------------
+# Global Kyverno ConfigMap settings (resource filters + webhook scoping)
+# ---------------------------------------------------------------------------
+config:
+  # Eliminate default upstream 'docker.io' registry fallback in air-gapped mode.
+  defaultRegistry: harbor001-iac-root.org-12345.zone1.google.gdch.test
+  enableDefaultRegistryMutation: false
+  # Disabled because 'kyverno' is explicitly listed in the 20-namespace lists
+  # below (avoids duplicating NotIn ["kyverno"] in rendered webhooks JSON).
+  excludeKyvernoNamespace: false
+  # MUST remain empty ([]). In Kyverno chart v3.3.x, resourceFiltersExcludeNamespaces
+  # has inverted semantics and REMOVES matching ',<ns>,' entries from resourceFilters.
+  resourceFiltersExcludeNamespaces: []
+  # Exclude Kubernetes control-plane/high-churn resources and all 20 canonical
+  # GDCag excluded namespaces (17 core platform + 3 bootstrap-safety namespaces:
+  # vault, argocd, gitlab). After post-bootstrap hardening once Vault, Argo CD,
+  # and GitLab images are pre-signed in Harbor, consider removing those 3 entries.
+  resourceFilters:
+    - "[Event,*,*]"
+    - "[*,kube-system,*]"
+    - "[*,kube-public,*]"
+    - "[*,kube-node-lease,*]"
+    - "[*,kyverno,*]"
+    - "[*,gke-system,*]"
+    - "[*,gke-connect,*]"
+    - "[*,gke-mcs,*]"
+    - "[*,gdc-system,*]"
+    - "[*,anthos-identity-service,*]"
+    - "[*,config-management-system,*]"
+    - "[*,config-management-monitoring,*]"
+    - "[*,resource-group-system,*]"
+    - "[*,istio-system,*]"
+    - "[*,istio-gateways,*]"
+    - "[*,gmp-system,*]"
+    - "[*,gmp-public,*]"
+    - "[*,cert-manager,*]"
+    - "[*,vault,*]"
+    - "[*,argocd,*]"
+    - "[*,gitlab,*]"
+    - "[Node,*,*]"
+    - "[Node/status,*,*]"
+    - "[APIService,*,*]"
+    - "[TokenReview,*,*]"
+    - "[SubjectAccessReview,*,*]"
+    - "[SelfSubjectAccessReview,*,*]"
+    - "[Binding,*,*]"
+    - "[Pod/binding,*,*]"
+    - "[ReplicaSet,*,*]"
+    - "[Endpoints,*,*]"
+    - "[EndpointSlice,*,*]"
+    - "[Lease,*,*]"
+    - "[PolicyReport,*,*]"
+    - "[ClusterPolicyReport,*,*]"
+    - "[EphemeralReport,*,*]"
+    - "[ClusterEphemeralReport,*,*]"
+    - "[UpdateRequest,*,*]"
+  # Webhook-level namespaceSelector ensures kube-apiserver never routes requests
+  # for core GDCag system or bootstrap-critical namespaces to Kyverno webhooks
+  # (protects cluster boot, cold restarts, and upgrades even under failurePolicy: Fail).
+  webhooks:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - kyverno
+            - gke-system
+            - gke-connect
+            - gke-mcs
+            - gdc-system
+            - anthos-identity-service
+            - config-management-system
+            - config-management-monitoring
+            - resource-group-system
+            - istio-system
+            - istio-gateways
+            - gmp-system
+            - gmp-public
+            - cert-manager
+            # Bootstrap-deadlock safety: remove post-bootstrap once pre-signed.
+            - vault
+            - argocd
+            - gitlab
+
+# ---------------------------------------------------------------------------
+# Admission Controller (HA: 3 replicas + PDB + PriorityClass + Anti-Affinity)
+# ---------------------------------------------------------------------------
+admissionController:
+  replicas: 3
+  priorityClassName: system-cluster-critical
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 2
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/component: admission-controller
+              app.kubernetes.io/part-of: kyverno
+          topologyKey: kubernetes.io/hostname
+  # Optional pull secret for private Harbor projects:
+  # imagePullSecrets:
+  #   - name: harbor-pull-secret
+  initContainer:
+    image:
+      registry: harbor001-iac-root.org-12345.zone1.google.gdch.test
+      repository: platform/kyverno/kyvernopre
+      tag: v1.13.6
+      pullPolicy: IfNotPresent
+  container:
+    image:
+      registry: harbor001-iac-root.org-12345.zone1.google.gdch.test
+      repository: platform/kyverno/kyverno
+      tag: v1.13.6
+      pullPolicy: IfNotPresent
+    # Uncomment only when passing imagePullSecrets for private Harbor projects
+    # (features.policyExceptions and features.registryClient are set globally above):
+    # extraArgs:
+    #   imagePullSecrets: harbor-pull-secret
+    extraEnvVars:
+      - name: SSL_CERT_FILE
+        value: /etc/ssl/certs/ca-certificates.crt/harbor-root-ca.crt
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    scrapeTimeout: 15s
+    additionalLabels:
+      release: prometheus
+
+# ---------------------------------------------------------------------------
+# Background Controller (HA: 2 replicas + PDB + Anti-Affinity)
+# ---------------------------------------------------------------------------
+backgroundController:
+  enabled: true
+  replicas: 2
+  priorityClassName: system-cluster-critical
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/component: background-controller
+              app.kubernetes.io/part-of: kyverno
+          topologyKey: kubernetes.io/hostname
+  image:
+    registry: harbor001-iac-root.org-12345.zone1.google.gdch.test
+    repository: platform/kyverno/background-controller
+    tag: v1.13.6
+    pullPolicy: IfNotPresent
+  extraEnvVars:
+    - name: SSL_CERT_FILE
+      value: /etc/ssl/certs/ca-certificates.crt/harbor-root-ca.crt
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    scrapeTimeout: 15s
+    additionalLabels:
+      release: prometheus
+
+# ---------------------------------------------------------------------------
+# Cleanup Controller (HA: 2 replicas + PDB + PolicyException TTL RBAC)
+# ---------------------------------------------------------------------------
+cleanupController:
+  enabled: true
+  replicas: 2
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/component: cleanup-controller
+              app.kubernetes.io/part-of: kyverno
+          topologyKey: kubernetes.io/hostname
+  image:
+    registry: harbor001-iac-root.org-12345.zone1.google.gdch.test
+    repository: platform/kyverno/cleanup-controller
+    tag: v1.13.6
+    pullPolicy: IfNotPresent
+  # Required so Kyverno's TTL label controller (cleanup.kyverno.io/ttl) and any
+  # companion ClusterCleanupPolicy can list/watch/delete expired PolicyExceptions.
+  # Without this grant, cleanup-controller silently skips PolicyException TTLs.
+  rbac:
+    clusterRole:
+      extraResources:
+        - apiGroups:
+            - kyverno.io
+          resources:
+            - policyexceptions
+          verbs:
+            - get
+            - list
+            - watch
+            - delete
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    scrapeTimeout: 15s
+    additionalLabels:
+      release: prometheus
+
+# ---------------------------------------------------------------------------
+# Reports Controller (HA: 2 replicas + PDB + CA Trust + Anti-Affinity)
+# ---------------------------------------------------------------------------
+reportsController:
+  enabled: true
+  replicas: 2
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/component: reports-controller
+              app.kubernetes.io/part-of: kyverno
+          topologyKey: kubernetes.io/hostname
+  image:
+    registry: harbor001-iac-root.org-12345.zone1.google.gdch.test
+    repository: platform/kyverno/reports-controller
+    tag: v1.13.6
+    pullPolicy: IfNotPresent
+  extraEnvVars:
+    - name: SSL_CERT_FILE
+      value: /etc/ssl/certs/ca-certificates.crt/harbor-root-ca.crt
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    scrapeTimeout: 15s
+    additionalLabels:
+      release: prometheus
+
+# ---------------------------------------------------------------------------
+# Hook, Cleanup Job & Helm Test Images (zero public registry references)
+# Note: Prefer mirroring upstream registry.k8s.io/kubectl (avoiding deprecated
+# public Bitnami image paths).
+# ---------------------------------------------------------------------------
+webhooksCleanup:
+  enabled: true
+  image:
+    registry: harbor001-iac-root.org-12345.zone1.google.gdch.test
+    repository: platform/kubernetes/kubectl
+    tag: v1.31.6
+    pullPolicy: IfNotPresent
+
+policyReportsCleanup:
+  enabled: true
+  image:
+    registry: harbor001-iac-root.org-12345.zone1.google.gdch.test
+    repository: platform/kubernetes/kubectl
+    tag: v1.31.6
+    pullPolicy: IfNotPresent
+
+crds:
+  install: true
+  migration:
+    image:
+      registry: harbor001-iac-root.org-12345.zone1.google.gdch.test
+      repository: platform/kyverno/kyverno-cli
+      tag: v1.13.6
+      pullPolicy: IfNotPresent
+  groups:
+    kyverno:
+      policyexceptions: true
+
+kubectl:
+  image:
+    registry: harbor001-iac-root.org-12345.zone1.google.gdch.test
+    repository: platform/kubernetes/kubectl
+    tag: v1.31.6
+    pullPolicy: IfNotPresent
+
+# Overrides Helm test pods (templates/tests/*.yaml) so they never reference
+# public Docker Hub 'busybox:1.35'.
+test:
+  image:
+    registry: harbor001-iac-root.org-12345.zone1.google.gdch.test
+    repository: platform/busybox
+    tag: "1.36.1"
+    pullPolicy: IfNotPresent
+
+# Note for GDCag Google Cloud Managed Service for Prometheus (GMP):
+# If your user cluster uses GMP PodMonitoring CRDs instead of Prometheus Operator
+# ServiceMonitors, set serviceMonitor.enabled: false above and apply a
+# monitoring.googleapis.com/v1 PodMonitoring scraping port 'metrics-port' (8000).

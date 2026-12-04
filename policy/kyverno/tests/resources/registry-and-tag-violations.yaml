@@ -1,0 +1,161 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-registry-pod
+  namespace: apps
+spec:
+  containers:
+    - name: app
+      image: docker.io/library/nginx:1.27.3
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-registry-lookalike-pod
+  namespace: apps
+spec:
+  containers:
+    - name: app
+      image: harbor.org-12345.zone1.google.gdch.test.untrusted.example/apps/demo:1.0.0
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-registry-initcontainer-pod
+  namespace: apps
+spec:
+  initContainers:
+    - name: init
+      image: quay.io/example/init:1.0.0
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-registry-ephemeral-pod
+  namespace: apps
+spec:
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+  ephemeralContainers:
+    - name: dbg
+      image: ghcr.io/example/debug:1.0.0
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bad-registry-deployment
+  namespace: apps
+spec:
+  selector:
+    matchLabels:
+      app: bad-reg
+  template:
+    metadata:
+      labels:
+        app: bad-reg
+    spec:
+      containers:
+        - name: app
+          image: gcr.io/distroless/static:nonroot
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-latest-tag-pod
+  namespace: apps
+spec:
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:latest
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-latest-initcontainer-pod
+  namespace: apps
+spec:
+  initContainers:
+    - name: init
+      image: harbor.org-12345.zone1.google.gdch.test/platform/busybox:latest
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.2.3
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-latest-ephemeral-pod
+  namespace: apps
+spec:
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.2.3
+  ephemeralContainers:
+    - name: dbg
+      image: harbor.org-12345.zone1.google.gdch.test/platform/netshoot:latest
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-missing-tag-pod
+  namespace: apps
+spec:
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bad-missing-tag-deployment
+  namespace: apps
+spec:
+  selector:
+    matchLabels:
+      app: no-tag
+  template:
+    metadata:
+      labels:
+        app: no-tag
+    spec:
+      containers:
+        - name: app
+          image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: good-digest-only-pod
+  namespace: apps
+spec:
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-missing-tag-with-port-pod
+  namespace: apps
+spec:
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test:8443/apps/demo

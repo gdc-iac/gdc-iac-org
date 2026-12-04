@@ -1,0 +1,920 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Defense-in-depth note: Pair this ClusterPolicy with Kubernetes built-in Pod
+# Security Admission (namespace label 'pod-security.kubernetes.io/enforce:
+# restricted') so restricted controls continue to be enforced even if the
+# Kyverno admission webhook is temporarily unavailable or failurePolicy: Ignore
+# is active.
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: pod-security-restricted
+  annotations:
+    policies.kyverno.io/title: Pod Security Standards (Restricted) + Read-Only RootFS
+    policies.kyverno.io/category: Pod Security Standards (Restricted)
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/subject: Pod
+    policies.kyverno.io/minversion: 1.13.0
+    pod-policies.kyverno.io/autogen-controllers: DaemonSet,Deployment,Job,StatefulSet,CronJob
+    policies.kyverno.io/description: >-
+      Enforces Kubernetes Pod Security Standards (restricted profile) plus
+      readOnlyRootFilesystem defense-in-depth across containers, initContainers,
+      and ephemeralContainers: non-root execution (runAsNonRoot: true and
+      runAsUser != 0), no privilege escalation, dropping ALL Linux capabilities
+      (allowing only optional NET_BIND_SERVICE), RuntimeDefault or Localhost
+      seccomp and AppArmor profiles, read-only root filesystem, no host
+      namespaces (hostNetwork/hostPID/hostIPC), no hostPorts, no privileged
+      containers, no hostPath volumes, strict 8-type restricted volume allowlist,
+      default procMount only, safe sysctls allowlist, restricted seLinuxOptions,
+      and no Windows hostProcess containers. Aligns with
+      docs/architecture/secret_injection_patterns.md section 1.3 (stripping
+      CAP_SYS_PTRACE and hardening distroless workloads).
+spec:
+  validationFailureAction: Enforce
+  admission: true
+  background: true
+  rules:
+    - name: require-run-as-non-root
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                # Bootstrap-deadlock safety: remove after post-bootstrap hardening
+                # once core control-plane workloads are verified compliant.
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Running as root is not allowed. Set spec.securityContext.runAsNonRoot: true
+          (without overriding to false) or set securityContext.runAsNonRoot: true on
+          every container, initContainer, and ephemeralContainer.
+        anyPattern:
+          - spec:
+              securityContext:
+                runAsNonRoot: true
+              =(ephemeralContainers):
+                - =(securityContext):
+                    =(runAsNonRoot): true
+              =(initContainers):
+                - =(securityContext):
+                    =(runAsNonRoot): true
+              containers:
+                - =(securityContext):
+                    =(runAsNonRoot): true
+          - spec:
+              =(ephemeralContainers):
+                - securityContext:
+                    runAsNonRoot: true
+              =(initContainers):
+                - securityContext:
+                    runAsNonRoot: true
+              containers:
+                - securityContext:
+                    runAsNonRoot: true
+
+    - name: disallow-run-as-user-zero
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Running with UID 0 (runAsUser: 0) is disallowed under the restricted
+          Pod Security Standard. Leave runAsUser unset or set a non-zero UID.
+        pattern:
+          spec:
+            =(securityContext):
+              =(runAsUser): ">0"
+            =(ephemeralContainers):
+              - =(securityContext):
+                  =(runAsUser): ">0"
+            =(initContainers):
+              - =(securityContext):
+                  =(runAsUser): ">0"
+            containers:
+              - =(securityContext):
+                  =(runAsUser): ">0"
+
+    - name: disallow-privilege-escalation
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Privilege escalation is disallowed. Set
+          securityContext.allowPrivilegeEscalation: false on every container,
+          initContainer, and ephemeralContainer.
+        pattern:
+          spec:
+            =(ephemeralContainers):
+              - securityContext:
+                  allowPrivilegeEscalation: false
+            =(initContainers):
+              - securityContext:
+                  allowPrivilegeEscalation: false
+            containers:
+              - securityContext:
+                  allowPrivilegeEscalation: false
+
+    - name: require-drop-all-capabilities
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Containers must drop ALL Linux capabilities
+          (securityContext.capabilities.drop must include 'ALL').
+        foreach:
+          - list: "request.object.spec.containers || `[]`"
+            deny:
+              conditions:
+                all:
+                  - key: ALL
+                    operator: AnyNotIn
+                    value: "{{ element.securityContext.capabilities.drop || `[]` }}"
+          - list: "request.object.spec.initContainers || `[]`"
+            deny:
+              conditions:
+                all:
+                  - key: ALL
+                    operator: AnyNotIn
+                    value: "{{ element.securityContext.capabilities.drop || `[]` }}"
+          - list: "request.object.spec.ephemeralContainers || `[]`"
+            deny:
+              conditions:
+                all:
+                  - key: ALL
+                    operator: AnyNotIn
+                    value: "{{ element.securityContext.capabilities.drop || `[]` }}"
+
+    - name: restrict-added-capabilities
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Only NET_BIND_SERVICE may be added in securityContext.capabilities.add
+          under the restricted Pod Security Standard.
+        pattern:
+          spec:
+            =(ephemeralContainers):
+              - =(securityContext):
+                  =(capabilities):
+                    =(add):
+                      - "NET_BIND_SERVICE"
+            =(initContainers):
+              - =(securityContext):
+                  =(capabilities):
+                    =(add):
+                      - "NET_BIND_SERVICE"
+            containers:
+              - =(securityContext):
+                  =(capabilities):
+                    =(add):
+                      - "NET_BIND_SERVICE"
+
+    - name: require-seccomp-profile
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Seccomp profile type must be explicitly set to 'RuntimeDefault' or
+          'Localhost' at the Pod level or on every container, initContainer, and
+          ephemeralContainer.
+        anyPattern:
+          - spec:
+              securityContext:
+                seccompProfile:
+                  type: "RuntimeDefault | Localhost"
+              =(ephemeralContainers):
+                - =(securityContext):
+                    =(seccompProfile):
+                      type: "RuntimeDefault | Localhost"
+              =(initContainers):
+                - =(securityContext):
+                    =(seccompProfile):
+                      type: "RuntimeDefault | Localhost"
+              containers:
+                - =(securityContext):
+                    =(seccompProfile):
+                      type: "RuntimeDefault | Localhost"
+          - spec:
+              =(securityContext):
+                =(seccompProfile):
+                  type: "RuntimeDefault | Localhost"
+              =(ephemeralContainers):
+                - securityContext:
+                    seccompProfile:
+                      type: "RuntimeDefault | Localhost"
+              =(initContainers):
+                - securityContext:
+                    seccompProfile:
+                      type: "RuntimeDefault | Localhost"
+              containers:
+                - securityContext:
+                    seccompProfile:
+                      type: "RuntimeDefault | Localhost"
+
+    - name: restrict-apparmor-profiles
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          When specified, appArmorProfile.type must be 'RuntimeDefault' or
+          'Localhost' at the Pod level and on every container, initContainer,
+          and ephemeralContainer.
+        pattern:
+          spec:
+            =(securityContext):
+              =(appArmorProfile):
+                =(type): "RuntimeDefault | Localhost"
+            =(ephemeralContainers):
+              - =(securityContext):
+                  =(appArmorProfile):
+                    =(type): "RuntimeDefault | Localhost"
+            =(initContainers):
+              - =(securityContext):
+                  =(appArmorProfile):
+                    =(type): "RuntimeDefault | Localhost"
+            containers:
+              - =(securityContext):
+                  =(appArmorProfile):
+                    =(type): "RuntimeDefault | Localhost"
+
+    - name: require-ro-rootfs
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Root filesystem must be read-only. Set
+          securityContext.readOnlyRootFilesystem: true on every container,
+          initContainer, and ephemeralContainer (mount an emptyDir volume for
+          temporary writable paths).
+        pattern:
+          spec:
+            =(ephemeralContainers):
+              - securityContext:
+                  readOnlyRootFilesystem: true
+            =(initContainers):
+              - securityContext:
+                  readOnlyRootFilesystem: true
+            containers:
+              - securityContext:
+                  readOnlyRootFilesystem: true
+
+    - name: disallow-host-namespaces
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Sharing host namespaces (hostNetwork, hostPID, or hostIPC) is
+          disallowed.
+        pattern:
+          spec:
+            =(hostNetwork): false
+            =(hostPID): false
+            =(hostIPC): false
+
+    - name: disallow-host-ports
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Use of hostPort is disallowed under the restricted Pod Security
+          Standard. Leave ports[].hostPort unset or 0 on all containers,
+          initContainers, and ephemeralContainers.
+        pattern:
+          spec:
+            =(ephemeralContainers):
+              - =(ports):
+                  - =(hostPort): 0
+            =(initContainers):
+              - =(ports):
+                  - =(hostPort): 0
+            containers:
+              - =(ports):
+                  - =(hostPort): 0
+
+    - name: disallow-privileged-containers
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Privileged mode is disallowed. securityContext.privileged must be
+          unset or false on every container, initContainer, and
+          ephemeralContainer.
+        pattern:
+          spec:
+            =(ephemeralContainers):
+              - =(securityContext):
+                  =(privileged): false
+            =(initContainers):
+              - =(securityContext):
+                  =(privileged): false
+            containers:
+              - =(securityContext):
+                  =(privileged): false
+
+    - name: disallow-host-path
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          hostPath volumes are disallowed. Use an approved restricted volume
+          type instead.
+        pattern:
+          spec:
+            =(volumes):
+              - X(hostPath): "null"
+
+    - name: restrict-volume-types
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Only the 8 Kubernetes Pod Security Standards (restricted) volume types
+          are permitted: configMap, csi, downwardAPI, emptyDir, ephemeral,
+          persistentVolumeClaim, projected, and secret.
+        deny:
+          conditions:
+            all:
+              - key: "{{ request.object.spec.volumes || `[]` | length(@) }}"
+                operator: GreaterThan
+                value: 0
+              - key: "{{ request.object.spec.volumes || `[]` | map(&keys(@), @)[] || `[]` }}"
+                operator: AnyNotIn
+                value:
+                  - name
+                  - configMap
+                  - csi
+                  - downwardAPI
+                  - emptyDir
+                  - ephemeral
+                  - persistentVolumeClaim
+                  - projected
+                  - secret
+
+    - name: disallow-proc-mount
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Changing procMount from the default is disallowed under the restricted
+          Pod Security Standard. Leave securityContext.procMount unset or set to
+          'Default'.
+        pattern:
+          spec:
+            =(ephemeralContainers):
+              - =(securityContext):
+                  =(procMount): Default
+            =(initContainers):
+              - =(securityContext):
+                  =(procMount): Default
+            containers:
+              - =(securityContext):
+                  =(procMount): Default
+
+    - name: restrict-sysctls
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Unsafe sysctl specified. Only the Kubernetes Pod Security Standards
+          safe sysctl allowlist is permitted under spec.securityContext.sysctls.
+        pattern:
+          spec:
+            =(securityContext):
+              =(sysctls):
+                - name: >-
+                    kernel.shm_rmid_forced |
+                    net.ipv4.ip_local_port_range |
+                    net.ipv4.ip_unprivileged_port_start |
+                    net.ipv4.tcp_syncookies |
+                    net.ipv4.ping_group_range |
+                    net.ipv4.ip_local_reserved_ports |
+                    net.ipv4.tcp_keepalive_time |
+                    net.ipv4.tcp_fin_timeout |
+                    net.ipv4.tcp_keepalive_intvl |
+                    net.ipv4.tcp_keepalive_probes
+
+    - name: disallow-selinux
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Setting custom SELinux user/role or an unapproved seLinuxOptions.type
+          is disallowed under the restricted Pod Security Standard. Allowed
+          types: '', container_t, container_init_t, container_kvm_t,
+          container_engine_t.
+        pattern:
+          spec:
+            =(securityContext):
+              =(seLinuxOptions):
+                =(type): "'' | container_t | container_init_t | container_kvm_t | container_engine_t"
+                =(user): ""
+                =(role): ""
+            =(ephemeralContainers):
+              - =(securityContext):
+                  =(seLinuxOptions):
+                    =(type): "'' | container_t | container_init_t | container_kvm_t | container_engine_t"
+                    =(user): ""
+                    =(role): ""
+            =(initContainers):
+              - =(securityContext):
+                  =(seLinuxOptions):
+                    =(type): "'' | container_t | container_init_t | container_kvm_t | container_engine_t"
+                    =(user): ""
+                    =(role): ""
+            containers:
+              - =(securityContext):
+                  =(seLinuxOptions):
+                    =(type): "'' | container_t | container_init_t | container_kvm_t | container_engine_t"
+                    =(user): ""
+                    =(role): ""
+
+    - name: disallow-host-process
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Windows HostProcess containers are disallowed. Leave
+          securityContext.windowsOptions.hostProcess unset or false.
+        pattern:
+          spec:
+            =(securityContext):
+              =(windowsOptions):
+                =(hostProcess): false
+            =(ephemeralContainers):
+              - =(securityContext):
+                  =(windowsOptions):
+                    =(hostProcess): false
+            =(initContainers):
+              - =(securityContext):
+                  =(windowsOptions):
+                    =(hostProcess): false
+            containers:
+              - =(securityContext):
+                  =(windowsOptions):
+                    =(hostProcess): false

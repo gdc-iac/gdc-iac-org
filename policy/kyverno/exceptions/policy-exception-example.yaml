@@ -1,0 +1,134 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Example time-bounded Kyverno v1.13+ PolicyException (kyverno.io/v2).
+#
+# Prerequisites:
+#   1. Enable PolicyExceptions in Kyverno and restrict allowed namespaces via
+#      chart-native features (see argocd/kyverno-values-airgap.yaml):
+#        features:
+#          policyExceptions:
+#            enabled: true
+#            namespace: kyverno
+#   2. Grant Kyverno's cleanup-controller RBAC (get, list, watch, delete) on
+#      kyverno.io/policyexceptions via cleanupController.rbac.clusterRole.extraResources
+#      (configured in argocd/kyverno-values-airgap.yaml). Without this RBAC, the
+#      TTL controller silently skips deleting expired PolicyExceptions.
+#
+# Schema note on expiration in Kyverno v1.13 (kyverno.io/v2):
+#   kyverno.io/v2 PolicyException does NOT define a 'spec.expires' field.
+#   Instead, automatic time-bounding is enforced natively using:
+#     1. The reserved 'cleanup.kyverno.io/ttl' metadata label (Kubernetes label
+#        values cannot contain ':', so use YYYY-MM-DD, YYYY-MM-DDTHHMMSSZ, or a
+#        relative duration such as '2160h'), processed by Kyverno's cleanup
+#        controller, AND/OR
+#     2. The optional companion kyverno.io/v2 ClusterCleanupPolicy commented at
+#        the bottom of this file, which evaluates 'policy.gdc.goog/expires-on'
+#        (RFC 3339 timestamp) on a daily schedule.
+#   When Argo CD manages this object, also remove expired exceptions via Git PR
+#   (or add 'argocd.argoproj.io/sync-options: Prune=false' and monitor expiry
+#   alerts) so Argo CD self-heal does not recreate an expired exception.
+apiVersion: kyverno.io/v2
+kind: PolicyException
+metadata:
+  name: allow-dev-workspace-exceptions
+  # Place PolicyExceptions in a platform-controlled namespace (e.g., 'kyverno' or
+  # a dedicated 'policy-exceptions' namespace) with strict GitOps-only write RBAC.
+  namespace: kyverno
+  labels:
+    app.kubernetes.io/part-of: gdc-supply-chain-security
+    policy.gdc.goog/pattern: p13-gdc-dev
+    # Native Kyverno TTL cleanup label (YYYY-MM-DD; valid Kubernetes label syntax, no ':').
+    # Update before expiry via reviewed PR or replace with relative duration (e.g., '2160h').
+    cleanup.kyverno.io/ttl: "2027-03-04"
+  annotations:
+    policy.gdc.goog/justification: >-
+      Interactive developer workspaces deployed via pattern p13-gdc-dev require
+      a writable root filesystem for local package caches and IDE extensions in
+      isolated non-production namespaces. Secret envFrom/secretKeyRef audit
+      suppression covers upstream dev-workspace chart bootstrap variables pending
+      migration to mounted 0400 tmpfs Secret volumes.
+    policy.gdc.goog/ticket: "SEC-EXEMPT-2026-0042"
+    policy.gdc.goog/approver: "platform-security-review@org-12345.zone1.google.gdch.test"
+    policy.gdc.goog/approved-on: "2026-12-04"
+    policy.gdc.goog/expires-on: "2027-03-04T00:00:00Z"
+    policy.gdc.goog/review-cadence: "90d"
+spec:
+  # Set background: false so exempted workloads remain visible as 'Fail' in
+  # PolicyReports for continuous security audit tracking while still being
+  # admitted. Change to 'true' to report them as 'Skip' in PolicyReports.
+  background: false
+  exceptions:
+    - policyName: pod-security-restricted
+      ruleNames:
+        - require-ro-rootfs
+        - autogen-require-ro-rootfs
+    - policyName: audit-secret-envfrom
+      ruleNames:
+        - audit-secret-envfrom
+        - autogen-audit-secret-envfrom
+        - audit-secret-env-keyref
+        - autogen-audit-secret-env-keyref
+  match:
+    any:
+      - resources:
+          kinds:
+            - Pod
+            - Deployment
+            - StatefulSet
+          namespaces:
+            - p13-gdc-dev
+          selector:
+            matchLabels:
+              app.kubernetes.io/part-of: p13-gdc-dev
+              policy.gdc.goog/exception: allow-dev-workspace
+  # Optional defense-in-depth admission deadline: stops matching immediately at
+  # the expiry timestamp even if cleanup-controller is temporarily unavailable
+  # or lacks delete RBAC. Always use time_now_utc() (Kubernetes AdmissionRequest
+  # has no 'request.time' field).
+  # conditions:
+  #   all:
+  #     - key: "{{ time_before(time_now_utc(), '2027-03-04T00:00:00Z') }}"
+  #       operator: Equals
+  #       value: true
+
+# -----------------------------------------------------------------------------
+# Optional companion ClusterCleanupPolicy (kyverno.io/v2) to automatically purge
+# any PolicyException whose 'policy.gdc.goog/expires-on' RFC 3339 annotation has
+# passed, even if the 'cleanup.kyverno.io/ttl' label was omitted.
+# Uses the same cleanupController.rbac.clusterRole.extraResources RBAC grant on
+# kyverno.io/policyexceptions required by cleanup.kyverno.io/ttl above.
+# -----------------------------------------------------------------------------
+# ---
+# apiVersion: kyverno.io/v2
+# kind: ClusterCleanupPolicy
+# metadata:
+#   name: cleanup-expired-policy-exceptions
+# spec:
+#   schedule: "0 2 * * *"
+#   match:
+#     any:
+#       - resources:
+#           kinds:
+#             - kyverno.io/v2/PolicyException
+#           namespaces:
+#             - kyverno
+#   conditions:
+#     all:
+#       - key: "{{ target.metadata.annotations.\"policy.gdc.goog/expires-on\" || '' }}"
+#         operator: NotEquals
+#         value: ""
+#       - key: "{{ time_after(time_now_utc(), target.metadata.annotations.\"policy.gdc.goog/expires-on\") }}"
+#         operator: Equals
+#         value: true

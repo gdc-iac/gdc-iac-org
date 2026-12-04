@@ -1,0 +1,500 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Uses non-deprecated cli.kyverno.io/v1alpha1 '<namespace>/<name>' resource
+# notation (omitting deprecated results[].namespace removed in Kyverno v1.14+).
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: gdc-kyverno-base-policies
+policies:
+  - ../base/restrict-image-registries.yaml
+  - ../base/disallow-mutable-tags.yaml
+  - ../base/pod-security-restricted.yaml
+  - ../base/disallow-secret-subpath.yaml
+  - ../base/audit-secret-envfrom.yaml
+resources:
+  - resources/compliant-workloads.yaml
+  - resources/system-namespace-pod.yaml
+  - resources/registry-and-tag-violations.yaml
+  - resources/pod-security-violations.yaml
+  - resources/secret-mount-and-env-fixtures.yaml
+results:
+  # ---------------------------------------------------------------------------
+  # 1. restrict-image-registries (Enforce)
+  # ---------------------------------------------------------------------------
+  - policy: restrict-image-registries
+    rule: validate-registries
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-digest-only-pod
+    kind: Pod
+    result: pass
+  - policy: restrict-image-registries
+    rule: autogen-validate-registries
+    resources:
+      - apps/compliant-deployment
+    kind: Deployment
+    result: pass
+  - policy: restrict-image-registries
+    rule: validate-registries
+    resources:
+      - apps/bad-registry-pod
+      - apps/bad-registry-lookalike-pod
+      - apps/bad-registry-initcontainer-pod
+      - apps/bad-registry-ephemeral-pod
+    kind: Pod
+    result: fail
+  - policy: restrict-image-registries
+    rule: autogen-validate-registries
+    resources:
+      - apps/bad-registry-deployment
+    kind: Deployment
+    result: fail
+  - policy: restrict-image-registries
+    rule: validate-registries
+    resources:
+      - kube-system/system-controller-pod
+      - gdc-system/gdc-system-agent-pod
+      - vault/vault-bootstrap-pod
+    kind: Pod
+    result: skip
+
+  # ---------------------------------------------------------------------------
+  # 2. disallow-mutable-tags (Enforce)
+  # ---------------------------------------------------------------------------
+  - policy: disallow-mutable-tags
+    rule: require-image-tag
+    resources:
+      - apps/compliant-pod
+      - apps/good-digest-only-pod
+    kind: Pod
+    result: pass
+  - policy: disallow-mutable-tags
+    rule: disallow-latest-tag
+    resources:
+      - apps/compliant-pod
+      - apps/good-digest-only-pod
+    kind: Pod
+    result: pass
+  - policy: disallow-mutable-tags
+    rule: autogen-require-image-tag
+    resources:
+      - apps/compliant-deployment
+    kind: Deployment
+    result: pass
+  - policy: disallow-mutable-tags
+    rule: autogen-disallow-latest-tag
+    resources:
+      - apps/compliant-deployment
+    kind: Deployment
+    result: pass
+  - policy: disallow-mutable-tags
+    rule: disallow-latest-tag
+    resources:
+      - apps/bad-latest-tag-pod
+      - apps/bad-latest-initcontainer-pod
+      - apps/bad-latest-ephemeral-pod
+    kind: Pod
+    result: fail
+  - policy: disallow-mutable-tags
+    rule: require-image-tag
+    resources:
+      - apps/bad-missing-tag-pod
+      - apps/bad-missing-tag-with-port-pod
+    kind: Pod
+    result: fail
+  - policy: disallow-mutable-tags
+    rule: autogen-require-image-tag
+    resources:
+      - apps/bad-missing-tag-deployment
+    kind: Deployment
+    result: fail
+  - policy: disallow-mutable-tags
+    rule: disallow-latest-tag
+    resources:
+      - kube-system/system-controller-pod
+    kind: Pod
+    result: skip
+  - policy: disallow-mutable-tags
+    rule: require-image-tag
+    resources:
+      - gdc-system/gdc-system-agent-pod
+      - vault/vault-bootstrap-pod
+    kind: Pod
+    result: skip
+
+  # ---------------------------------------------------------------------------
+  # 3. pod-security-restricted (Enforce — full PSS restricted + readOnlyRootFS)
+  # ---------------------------------------------------------------------------
+  - policy: pod-security-restricted
+    rule: require-run-as-non-root
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: disallow-run-as-user-zero
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: disallow-privilege-escalation
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: require-drop-all-capabilities
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: restrict-added-capabilities
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: require-seccomp-profile
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: restrict-apparmor-profiles
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: require-ro-rootfs
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: disallow-host-namespaces
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: disallow-host-ports
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: disallow-privileged-containers
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: disallow-host-path
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: restrict-volume-types
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: disallow-proc-mount
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: restrict-sysctls
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: disallow-selinux
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: disallow-host-process
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-pss-safe-sysctl-and-selinux-pod
+    kind: Pod
+    result: pass
+  - policy: pod-security-restricted
+    rule: autogen-restrict-added-capabilities
+    resources:
+      - apps/compliant-deployment
+    kind: Deployment
+    result: pass
+  - policy: pod-security-restricted
+    rule: autogen-require-drop-all-capabilities
+    resources:
+      - apps/compliant-deployment
+    kind: Deployment
+    result: pass
+  - policy: pod-security-restricted
+    rule: autogen-restrict-volume-types
+    resources:
+      - apps/compliant-deployment
+    kind: Deployment
+    result: pass
+  - policy: pod-security-restricted
+    rule: require-run-as-non-root
+    resources:
+      - apps/bad-pss-run-as-root-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: disallow-run-as-user-zero
+    resources:
+      - apps/bad-pss-runasuser-zero-pod
+      - apps/bad-pss-container-runasuser-zero-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: disallow-privilege-escalation
+    resources:
+      - apps/bad-pss-priv-esc-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: require-drop-all-capabilities
+    resources:
+      - apps/bad-pss-no-drop-all-pod
+      - apps/bad-pss-ephemeral-drop-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: restrict-added-capabilities
+    resources:
+      - apps/bad-pss-add-cap-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: require-seccomp-profile
+    resources:
+      - apps/bad-pss-seccomp-unconfined-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: restrict-apparmor-profiles
+    resources:
+      - apps/bad-pss-apparmor-unconfined-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: require-ro-rootfs
+    resources:
+      - apps/bad-pss-writable-rootfs-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: disallow-host-namespaces
+    resources:
+      - apps/bad-pss-host-network-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: disallow-host-ports
+    resources:
+      - apps/bad-pss-hostport-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: disallow-privileged-containers
+    resources:
+      - apps/bad-pss-privileged-init-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: disallow-host-path
+    resources:
+      - apps/bad-pss-hostpath-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: restrict-volume-types
+    resources:
+      - apps/bad-pss-hostpath-pod
+      - apps/bad-pss-nfs-volume-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: disallow-proc-mount
+    resources:
+      - apps/bad-pss-procmount-unmasked-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: restrict-sysctls
+    resources:
+      - apps/bad-pss-unsafe-sysctl-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: disallow-selinux
+    resources:
+      - apps/bad-pss-selinux-type-pod
+      - apps/bad-pss-selinux-user-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: disallow-host-process
+    resources:
+      - apps/bad-pss-windows-hostprocess-pod
+    kind: Pod
+    result: fail
+  - policy: pod-security-restricted
+    rule: autogen-disallow-host-namespaces
+    resources:
+      - apps/bad-pss-deployment
+    kind: Deployment
+    result: fail
+  - policy: pod-security-restricted
+    rule: autogen-disallow-privileged-containers
+    resources:
+      - apps/bad-pss-deployment
+    kind: Deployment
+    result: fail
+  - policy: pod-security-restricted
+    rule: disallow-privileged-containers
+    resources:
+      - kube-system/system-controller-pod
+      - vault/vault-bootstrap-pod
+    kind: Pod
+    result: skip
+
+  # ---------------------------------------------------------------------------
+  # 4. disallow-secret-subpath (Enforce)
+  # ---------------------------------------------------------------------------
+  - policy: disallow-secret-subpath
+    rule: disallow-secret-volume-subpath
+    resources:
+      - apps/compliant-pod
+      - apps/compliant-container-level-sc-pod
+      - apps/good-configmap-and-emptydir-subpath-pod
+      - apps/good-secret-volumemount-and-cm-env-pod
+    kind: Pod
+    result: pass
+  - policy: disallow-secret-subpath
+    rule: autogen-disallow-secret-volume-subpath
+    resources:
+      - apps/compliant-deployment
+    kind: Deployment
+    result: pass
+  - policy: disallow-secret-subpath
+    rule: disallow-secret-volume-subpath
+    resources:
+      - apps/bad-secret-subpath-pod
+      - apps/bad-secret-subpathexpr-pod
+      - apps/bad-projected-secret-subpath-pod
+      - apps/bad-projected-satoken-subpath-pod
+      - apps/bad-init-secret-subpath-pod
+      - apps/bad-ephemeral-secret-subpath-pod
+    kind: Pod
+    result: fail
+  - policy: disallow-secret-subpath
+    rule: autogen-disallow-secret-volume-subpath
+    resources:
+      - apps/bad-secret-subpath-deployment
+    kind: Deployment
+    result: fail
+
+  # ---------------------------------------------------------------------------
+  # 5. audit-secret-envfrom (Audit — rule evaluates to 'fail' on violations)
+  # ---------------------------------------------------------------------------
+  - policy: audit-secret-envfrom
+    rule: audit-secret-envfrom
+    resources:
+      - apps/compliant-pod
+      - apps/good-secret-volumemount-and-cm-env-pod
+    kind: Pod
+    result: pass
+  - policy: audit-secret-envfrom
+    rule: audit-secret-env-keyref
+    resources:
+      - apps/compliant-pod
+      - apps/good-secret-volumemount-and-cm-env-pod
+    kind: Pod
+    result: pass
+  - policy: audit-secret-envfrom
+    rule: autogen-audit-secret-envfrom
+    resources:
+      - apps/compliant-deployment
+    kind: Deployment
+    result: pass
+  - policy: audit-secret-envfrom
+    rule: audit-secret-envfrom
+    resources:
+      - apps/bad-audit-envfrom-secret-pod
+      - apps/bad-audit-ephemeral-envfrom-pod
+    kind: Pod
+    result: fail
+  - policy: audit-secret-envfrom
+    rule: audit-secret-env-keyref
+    resources:
+      - apps/bad-audit-env-secretkeyref-pod
+      - apps/bad-audit-init-secretkeyref-pod
+    kind: Pod
+    result: fail
+  - policy: audit-secret-envfrom
+    rule: autogen-audit-secret-envfrom
+    resources:
+      - apps/bad-audit-envfrom-deployment
+    kind: Deployment
+    result: fail

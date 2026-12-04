@@ -1,0 +1,518 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-run-as-root-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        runAsNonRoot: false
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-priv-esc-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: true
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-no-drop-all-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - NET_RAW
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-add-cap-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+          add:
+            - SYS_PTRACE
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-seccomp-unconfined-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: Unconfined
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-writable-rootfs-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: false
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-host-network-pod
+  namespace: apps
+spec:
+  hostNetwork: true
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-privileged-init-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  initContainers:
+    - name: init
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/init:1.0.0
+      securityContext:
+        privileged: true
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-hostpath-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      volumeMounts:
+        - name: node-logs
+          mountPath: /var/log/host
+          readOnly: true
+  volumes:
+    - name: node-logs
+      hostPath:
+        path: /var/log
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-ephemeral-drop-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+  ephemeralContainers:
+    - name: dbg
+      image: harbor.org-12345.zone1.google.gdch.test/platform/netshoot:0.13
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bad-pss-deployment
+  namespace: apps
+spec:
+  selector:
+    matchLabels:
+      app: bad-pss
+  template:
+    metadata:
+      labels:
+        app: bad-pss
+    spec:
+      hostPID: true
+      containers:
+        - name: app
+          image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+          securityContext:
+            privileged: true
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-runasuser-zero-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 0
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-container-runasuser-zero-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        runAsUser: 0
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-hostport-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      ports:
+        - containerPort: 8080
+          hostPort: 8080
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-nfs-volume-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      volumeMounts:
+        - name: legacy-nfs
+          mountPath: /mnt/data
+          readOnly: true
+  volumes:
+    - name: legacy-nfs
+      nfs:
+        server: 10.0.0.10
+        path: /export/data
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-procmount-unmasked-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        procMount: Unmasked
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-unsafe-sysctl-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+    sysctls:
+      - name: kernel.msgmax
+        value: "65536"
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: good-pss-safe-sysctl-and-selinux-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+    appArmorProfile:
+      type: RuntimeDefault
+    seLinuxOptions:
+      type: container_t
+    sysctls:
+      - name: net.ipv4.tcp_syncookies
+        value: "1"
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      ports:
+        - containerPort: 8080
+      securityContext:
+        procMount: Default
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-selinux-type-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+    seLinuxOptions:
+      type: spc_t
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-selinux-user-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        seLinuxOptions:
+          user: system_u
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-apparmor-unconfined-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+    appArmorProfile:
+      type: Unconfined
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad-pss-windows-hostprocess-pod
+  namespace: apps
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+    windowsOptions:
+      hostProcess: true
+  containers:
+    - name: app
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo:1.0.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL

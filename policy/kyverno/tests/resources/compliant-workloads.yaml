@@ -1,0 +1,146 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: v1
+kind: Pod
+metadata:
+  name: compliant-pod
+  namespace: apps
+  labels:
+    app: demo-api
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  initContainers:
+    - name: init-config
+      image: harbor.org-12345.zone1.google.gdch.test/platform/busybox:1.36.1
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      volumeMounts:
+        - name: app-config
+          mountPath: /etc/app/app.yaml
+          subPath: app.yaml
+          readOnly: true
+  containers:
+    - name: api
+      image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo-api:1.2.3@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: LOG_LEVEL
+          value: info
+      envFrom:
+        - configMapRef:
+            name: demo-api-config
+      volumeMounts:
+        - name: db-credentials
+          mountPath: /etc/secrets/db
+          readOnly: true
+        - name: tmp-dir
+          mountPath: /tmp
+  ephemeralContainers:
+    - name: debug-net
+      image: harbor.org-12345.zone1.google.gdch.test/platform/netshoot:0.13
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+  volumes:
+    - name: db-credentials
+      secret:
+        secretName: demo-api-db-secret
+        defaultMode: 0400
+    - name: app-config
+      configMap:
+        name: demo-api-config
+    - name: tmp-dir
+      emptyDir:
+        medium: Memory
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: compliant-deployment
+  namespace: apps
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: demo-web
+  template:
+    metadata:
+      labels:
+        app: demo-web
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: harbor001-iac-root.org-12345.zone1.google.gdch.test/apps/demo-web:2.4.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - NET_BIND_SERVICE
+          volumeMounts:
+            - name: tls-secret
+              mountPath: /etc/tls
+              readOnly: true
+      volumes:
+        - name: tls-secret
+          secret:
+            secretName: demo-web-tls
+            defaultMode: 0400
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: compliant-container-level-sc-pod
+  namespace: apps
+spec:
+  containers:
+    - name: worker
+      image: harbor.org-12345.zone1.google.gdch.test/apps/worker:1.0.0
+      securityContext:
+        runAsNonRoot: true
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        seccompProfile:
+          type: Localhost
+          localhostProfile: profiles/worker.json
+        capabilities:
+          drop:
+            - ALL

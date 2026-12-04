@@ -1,0 +1,198 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-mutable-tags
+  annotations:
+    policies.kyverno.io/title: Disallow Mutable Image Tags
+    policies.kyverno.io/category: Supply Chain Security
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/subject: Pod
+    policies.kyverno.io/minversion: 1.13.0
+    pod-policies.kyverno.io/autogen-controllers: DaemonSet,Deployment,Job,StatefulSet,CronJob
+    policies.kyverno.io/description: >-
+      Disallows deploying container, initContainer, and ephemeralContainer images
+      without an explicit tag/digest (including registry host:port references
+      missing a tag) or with the mutable ':latest' tag. Includes a commented
+      optional rule for auditing/enforcing immutable '@sha256:' digest pinning
+      in production namespaces.
+spec:
+  validationFailureAction: Enforce
+  admission: true
+  background: true
+  rules:
+    - name: require-image-tag
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                # Bootstrap-deadlock safety: remove after post-bootstrap hardening
+                # once core control-plane images are mirrored and pre-signed.
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          An explicit image tag (e.g., ':1.2.3') or immutable digest
+          ('@sha256:<64-hex>') is required on all containers, initContainers,
+          and ephemeralContainers (a registry port such as ':8443' does not
+          satisfy the tag requirement).
+        # Regex handles optional registry host[:port] prefixes so untagged images
+        # like 'harbor001-iac-root...:8443/apps/demo' are accurately rejected.
+        foreach:
+          - list: "request.object.spec.containers || `[]`"
+            deny:
+              conditions:
+                all:
+                  - key: "{{ regex_match('^([^/]+/)*[^/:@]+(:[^/:@]+(@sha256:[a-f0-9]{64})?|@sha256:[a-f0-9]{64})$', element.image) }}"
+                    operator: Equals
+                    value: false
+          - list: "request.object.spec.initContainers || `[]`"
+            deny:
+              conditions:
+                all:
+                  - key: "{{ regex_match('^([^/]+/)*[^/:@]+(:[^/:@]+(@sha256:[a-f0-9]{64})?|@sha256:[a-f0-9]{64})$', element.image) }}"
+                    operator: Equals
+                    value: false
+          - list: "request.object.spec.ephemeralContainers || `[]`"
+            deny:
+              conditions:
+                all:
+                  - key: "{{ regex_match('^([^/]+/)*[^/:@]+(:[^/:@]+(@sha256:[a-f0-9]{64})?|@sha256:[a-f0-9]{64})$', element.image) }}"
+                    operator: Equals
+                    value: false
+
+    - name: disallow-latest-tag
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - kyverno
+                - gke-system
+                - gke-connect
+                - gke-mcs
+                - gdc-system
+                - anthos-identity-service
+                - config-management-system
+                - config-management-monitoring
+                - resource-group-system
+                - istio-system
+                - istio-gateways
+                - gmp-system
+                - gmp-public
+                - cert-manager
+                # Bootstrap-deadlock safety: remove after post-bootstrap hardening
+                # once core control-plane images are mirrored and pre-signed.
+                - vault
+                - argocd
+                - gitlab
+      validate:
+        message: >-
+          Using the mutable ':latest' image tag is disallowed. Pin a semantic
+          version tag or immutable '@sha256:' digest instead.
+        pattern:
+          spec:
+            =(ephemeralContainers):
+              - image: "!*:latest"
+            =(initContainers):
+              - image: "!*:latest"
+            containers:
+              - image: "!*:latest"
+
+    # -------------------------------------------------------------------------
+    # Optional rule (Audit -> Enforce): Require immutable @sha256: digest pinning
+    # in production namespaces. Recommended alongside verify-image-signature so
+    # Argo CD manifests remain in sync without mutateDigest drift.
+    #
+    # Uncomment on Kyverno v1.13+ (supports per-rule validate.failureAction) or
+    # deploy as a standalone ClusterPolicy with spec.validationFailureAction: Audit.
+    # -------------------------------------------------------------------------
+    # - name: require-image-digest-prod
+    #   match:
+    #     any:
+    #       - resources:
+    #           kinds:
+    #             - Pod
+    #           namespaceSelector:
+    #             matchLabels:
+    #               environment: production
+    #   exclude:
+    #     any:
+    #       - resources:
+    #           namespaces:
+    #             - kube-system
+    #             - kube-public
+    #             - kube-node-lease
+    #             - kyverno
+    #             - gke-system
+    #             - gke-connect
+    #             - gke-mcs
+    #             - gdc-system
+    #             - anthos-identity-service
+    #             - config-management-system
+    #             - config-management-monitoring
+    #             - resource-group-system
+    #             - istio-system
+    #             - istio-gateways
+    #             - gmp-system
+    #             - gmp-public
+    #             - cert-manager
+    #             - vault
+    #             - argocd
+    #             - gitlab
+    #   validate:
+    #     failureAction: Audit
+    #     message: >-
+    #       Production workloads should pin images by immutable '@sha256:' digest
+    #       (e.g., harbor001-iac-root.org-12345.zone1.google.gdch.test/app/svc:1.2.3@sha256:...).
+    #     pattern:
+    #       spec:
+    #         =(ephemeralContainers):
+    #           - image: "*@sha256:*"
+    #         =(initContainers):
+    #           - image: "*@sha256:*"
+    #         containers:
+    #           - image: "*@sha256:*"
