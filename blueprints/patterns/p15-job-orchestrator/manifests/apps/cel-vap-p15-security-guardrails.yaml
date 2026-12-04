@@ -1,0 +1,142 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ==============================================================================
+# Native Kubernetes 1.30+ CEL Admission Controls for Pattern 15 (Stage 5)
+# Enforces baseline air-gapped security invariants natively in `kube-apiserver`
+# (zero external webhook pods):
+#   1. Prohibits `:latest` or untagged container images in Pattern 15 pods/jobs.
+#   2. Enforces PSS Restricted container invariants (`runAsNonRoot`,
+#      `readOnlyRootFilesystem`, `allowPrivilegeEscalation: false`, `RuntimeDefault`).
+#   3. Blocks `ALLOW_SIMULATED_OIDC="true"` in production ConfigMaps or Deployments.
+#
+# Apply to namespaces labelled `p15.gdc.goog/security-enforced: "true"`.
+# ==============================================================================
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: gdc-p15-security-guardrails
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        p15.gdc.goog/security-enforced: "true"
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "statefulsets", "daemonsets"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs", "cronjobs"]
+  variables:
+    - name: podSpec
+      expression: >-
+        object.kind == 'Pod' ? object.spec :
+        (object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec)
+    - name: allContainers
+      expression: >-
+        variables.podSpec.containers +
+        (has(variables.podSpec.initContainers) ? variables.podSpec.initContainers : []) +
+        (has(variables.podSpec.ephemeralContainers) ? variables.podSpec.ephemeralContainers : [])
+  validations:
+    - expression: >-
+        variables.allContainers.all(c,
+          c.image.contains('@sha256:') ||
+          (
+            c.image.split('/')[size(c.image.split('/')) - 1].contains(':') &&
+            !c.image.split('/')[size(c.image.split('/')) - 1].endsWith(':latest') &&
+            !c.image.split('/')[size(c.image.split('/')) - 1].endsWith(':')
+          )
+        )
+      message: "Pattern 15 workloads (containers, initContainers, ephemeralContainers) must use immutable pinned image tags or digests (never ':latest' or untagged, including registry:port/image without tag)."
+    - expression: >-
+        has(variables.podSpec.securityContext) &&
+        has(variables.podSpec.securityContext.runAsNonRoot) &&
+        variables.podSpec.securityContext.runAsNonRoot == true &&
+        has(variables.podSpec.securityContext.seccompProfile) &&
+        variables.podSpec.securityContext.seccompProfile.type == 'RuntimeDefault'
+      message: "Pattern 15 pod securityContext must enforce runAsNonRoot=true and seccompProfile.type=RuntimeDefault."
+    - expression: >-
+        variables.allContainers.all(c,
+          has(c.securityContext) &&
+          has(c.securityContext.allowPrivilegeEscalation) &&
+          c.securityContext.allowPrivilegeEscalation == false &&
+          has(c.securityContext.readOnlyRootFilesystem) &&
+          c.securityContext.readOnlyRootFilesystem == true
+        )
+      message: "Pattern 15 containers (including initContainers/ephemeralContainers) must set allowPrivilegeEscalation=false and readOnlyRootFilesystem=true."
+    - expression: >-
+        variables.allContainers.all(c,
+          !has(c.env) || c.env.all(e,
+            e.name != 'ALLOW_SIMULATED_OIDC' ||
+            (has(e.value) && e.value.trim().lowerAscii() in ['', 'false', '0', 'no', 'off'])
+          )
+        )
+      message: "ALLOW_SIMULATED_OIDC must be explicitly false/disabled in production Pattern 15 workloads (blocks true/1/yes/on/whitespace or valueFrom)."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: gdc-p15-security-guardrails-binding
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+spec:
+  policyName: gdc-p15-security-guardrails
+  validationActions:
+    - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: gdc-p15-block-simulated-oidc-configmap
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        p15.gdc.goog/security-enforced: "true"
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["configmaps"]
+  validations:
+    - expression: >-
+        !has(object.data) ||
+        !('ALLOW_SIMULATED_OIDC' in object.data) ||
+        object.data['ALLOW_SIMULATED_OIDC'].trim().lowerAscii() in ['', 'false', '0', 'no', 'off']
+      message: "ConfigMaps in production Pattern 15 namespaces must never enable ALLOW_SIMULATED_OIDC (only false/0/no/off/empty allowed)."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: gdc-p15-block-simulated-oidc-configmap-binding
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+spec:
+  policyName: gdc-p15-block-simulated-oidc-configmap
+  validationActions:
+    - Deny

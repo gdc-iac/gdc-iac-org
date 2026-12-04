@@ -1,0 +1,62 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ==============================================================================
+# GDC Air-Gapped Observability (`monitoring.gdc.goog/v1` MonitoringRule):
+# Dead-Man's Switch, Breach Surge & Circuit-Breaker Alerts for the Per-Project
+# Resource Quota Enforcement Job (`pa-project-quota-audit-15m`).
+# ==============================================================================
+apiVersion: monitoring.gdc.goog/v1
+kind: MonitoringRule
+metadata:
+  name: p15-project-quota-governance-alerts
+  namespace: platform-jobs # kpt-set: ${namespace}
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+spec:
+  interval: 60s
+  limit: 0
+  alertRules:
+    - alert: P15QuotaAuditJobDeadManSwitch
+      expr: >-
+        (time() - max(gdc_job_last_success_timestamp_seconds{job_name="pa-project-quota-audit-15m"})) > 2700
+        or absent(gdc_job_last_success_timestamp_seconds{job_name="pa-project-quota-audit-15m"})
+      for: 5m
+      labels:
+        severity: critical
+        code: P15_QUOTA_DEAD_MANS_SWITCH
+        resource: p15-project-quota-job
+      annotations:
+        summary: "Per-project resource quota job has not succeeded in >45 minutes"
+        description: "Verify Pattern 15 leader Lease, PostgreSQL DBCluster, and Argo/CronJob schedule."
+    - alert: P15QuotaAuditCircuitBreakerOpen
+      expr: max(gdc_job_circuit_breaker_open{job_name="pa-project-quota-audit-15m"}) == 1
+      for: 2m
+      labels:
+        severity: critical
+        code: P15_QUOTA_CIRCUIT_BREAKER_OPEN
+        resource: p15-project-quota-job
+      annotations:
+        summary: "Circuit breaker OPEN for pa-project-quota-audit-15m"
+        description: "Inspect Pattern 15 Portal (:8080) failure logs and clear the circuit breaker after remediation."
+    - alert: P15ProjectQuotaBreachDetected
+      expr: sum(increase(gdc_job_enforcement_violations_total{job_name="pa-project-quota-audit-15m",severity="critical"}[1h])) > 0
+      for: 1m
+      labels:
+        severity: error
+        code: P15_QUOTA_BREACH_DETECTED
+        resource: p15-project-quota-job
+      annotations:
+        summary: "Critical per-project resource quota breach detected"
+        description: "Review project-quota-headroom.csv and exported GitOps MR payloads in Object Storage."
