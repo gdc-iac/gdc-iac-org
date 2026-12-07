@@ -1,0 +1,65 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ==============================================================================
+# Strictly Read-Only RBAC for Per-Project Labelled Quota Policy ConfigMaps
+# Grants `get`/`list` on ConfigMaps inside the PA orchestrator namespace ONLY
+# (ZERO Secret access, ZERO write verbs) + cluster-wide metadata-only read of
+# ResourceQuotas across onboarded namespaces.
+# ==============================================================================
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: p15-quota-policy-reader-role
+  namespace: platform-jobs # kpt-set: ${namespace}
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: p15-quota-policy-reader-binding
+  namespace: platform-jobs # kpt-set: ${namespace}
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: p15-quota-policy-reader-role
+subjects:
+  - kind: ServiceAccount
+    name: p15-ao-worker-sa
+    namespace: platform-jobs # kpt-set: ${namespace}
+  - kind: ServiceAccount
+    name: p15-pa-watcher-sa
+    namespace: platform-jobs # kpt-set: ${namespace}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: p15-quota-worker-read-binding
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: p15-pa-metadata-watcher-role
+subjects:
+  - kind: ServiceAccount
+    name: p15-ao-worker-sa
+    namespace: platform-jobs # kpt-set: ${namespace}

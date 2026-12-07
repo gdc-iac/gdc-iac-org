@@ -1464,4 +1464,65 @@ kubectl apply -f p14-antigravity-dev/manifests/gdc/network-policy-ai.yaml
 kubectl apply -f p14-antigravity-dev/manifests/gdc/gdc-dev-phase3-deployment.yaml
 ```
 
+---
+
+## **Pattern 15: GDC-ag Generic Job Management & Orchestration Platform (`p15-job-orchestrator`)**
+
+> **Version:** 1.4  
+> **Target Environment:** Google Distributed Cloud Air-Gapped (`GDC-ag` `v1.16.2+`)  
+> **Status:** Production Reference Implementation  
+> **Default Configuration:** Dual-Profile Execution Engine (**Profile A**: Argo Workflows `v3.6.2` HA with 2-replica `workflow-controller` & `argo-server` + **Profile B**: Kubernetes-Native `CronJob`/`Job` fallback), FastAPI Control Plane (`p15-job-manager`, 2 replicas, dual-port `8080` AO Portal / `8081` PA Admin Console), Keycloak OIDC PKCE (`p12-keycloak`), Native K8s `1.30+` CEL `ValidatingAdmissionPolicy` Guardrails, GDC Managed PostgreSQL (`DBCluster` `postgresql.dbadmin.gdc.goog/v1`, opt-in `enableHighAvailability: true` + default `enableAutoFailover: true` on RaaS HA `dbcluster.dbadmin.goog/raasEnabled: "true"`), GDC S3 Object Storage (`Bucket` `object.gdc.goog/v1`), Two-Layer Self-Healing & Notification Outbox, and optional Scalable Per-Project Quota Management (`examples/per-project-resource-quotas/` + HA `:8088` OIDC Dashboard).
+
+Use Case: Providing a unified, air-gapped job scheduling, execution, self-healing, audit archival, alerting, and org-wide per-project resource quota governance control plane on `GDC-ag` for both Platform Administrators (`PA`) and Application Operators (`AO`), supporting declarative GitOps (`Argo CD`, `Flux`, or GitLab CI / Helmfile) alongside interactive AO/PA portals.
+
+**Design & Resilience Strategy:**
+1. **Dual-Profile Execution Engine (Argo Workflows HA + K8s-Native Fallback):** Compiles job definitions into either Argo `ClusterWorkflowTemplate`/`CronWorkflow` manifests (Profile A, default for multi-step DAGs and dependency fan-out) or standard Kubernetes `batch/v1` `CronJob`/`Job` manifests (Profile B, `0` CRDs / `0` `ClusterRole`s for Shared Clusters) with strict `podFailurePolicy` (`restartPolicy: Never`) so non-retryable configuration errors (`exitCode: 2`) abort immediately.
+2. **Two-Layer Self-Healing & Four-Eyes HITL Governance:** Layer 1 automatically retries transient failures with bounded exponential backoff, reaps zombie pods, and trips a circuit breaker on repeated failure loops; Layer 2 requires Four-Eyes Human-in-the-Loop (`HITL`) approval with TOCTOU conflict protection (`HTTP 409`), GitOps tug-of-war detection (`argocd.argoproj.io/tracking-id`, `kustomize.toolkit.fluxcd.io/name`, `helm.toolkit.fluxcd.io/name`), and pre-action snapshot rollback.
+3. **Dual-Port Sovereign Isolation & GDC Project IAM ↔ OIDC RBAC:** Isolates the AO Job Portal (`https://jobs.gdc.local`, Port `8080`, `ao-job-operator-<ns>` / `job-viewer-<ns>`) from the PA Admin Console (`https://admin.jobs.gdc.local`, Port `8081`, `pa-job-admin`) with Keycloak RS256 OIDC JWT verification (including `aud`/`azp`, corporate AD/LDAP `groups`, and PKCE `S256` `state`/`nonce` validation), distinct session cookies, and explicit Port `8080` `/admin/*` `HTTP 403` enforcement.
+4. **PostgreSQL Ledger, S3 Audit Archival & Outbox Notifications:** Persists job definitions, execution runs (with immutable `log_uri`), HITL approvals, notification sinks (`*_env` secret references only), optional `project_quota_index` read rows, and a deduplicated transactional notification outbox (`FOR UPDATE SKIP LOCKED` with durable `in_flight` leases, `HMAC-SHA256` webhooks, ITSM, chat, SMTP, and custom adapters) in GDC Managed PostgreSQL (`DBCluster` on GDC-ag `v1.16.2+` with opt-in `enableHighAvailability: true` and automatic failover `enableAutoFailover: true` triggering after `3×30s` detection with `~2+ min` typical total RTO; [Configure high availability](https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/gdcag/application/ao-user/db-configure-ha#about-high-availability)), while archiving redacted stdout/stderr logs and JSON result summaries (`s3://.../jobs/{ns}/{job}/{YYYY}/{MM}/{run}/`) to GDC Object Storage (`Bucket`) with WAL survival across unplanned failovers and planned maintenance windows.
+5. **Native K8s `1.30+` CEL Guardrails & Scalable Per-Project Quota Enforcement:** Runs all images as non-root `65532:65532` with `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `RuntimeDefault` seccomp, explicit `ProjectNetworkPolicy` egress boundaries (zero `0.0.0.0/0`), zero-webhook native CEL admission controls (`manifests/apps/cel-vap-p15-security-guardrails.yaml` & `cel-vap-lock-resource-quotas.yaml`), and two runnable custom worker examples: AO inventory (`examples/custom-job-inventory/`) and PA org-wide Per-Project Resource Quota Enforcement (`examples/per-project-resource-quotas/` with Option C per-project GitOps `ConfigMap`s under `manifests/quotas-gitops/`, Plane 1 + Plane 2 Zonal & Global GDC KRM auditing, `O(shards)` S3 `latest.json` pointers, and HA `:8088` OIDC/PKCE Quotas Dashboard mapped to GDC IAM `ProjectRoleBinding`s).
+
+### **Required IAM & RBAC Permissions**
+* **GDC IAM Role:** `project-iam-admin` / `project-db-admin` / `project-bucket-admin` (Stage 2 Org Admin CRDs) and `cluster-developer` / `namespace-admin` (Stage 5 User Cluster workloads)
+* **Kubernetes RBAC:** ServiceAccount `p15-job-manager-sa` with least-privilege `Role` for `cronjobs`, `jobs`, `pods`, `pods/log`, `leases`, `cronworkflows`, and `workflows`, plus read-only `ClusterRole` for `clusterworkflowtemplates` and namespace-scoped `workflowtaskresults` RBAC for `p15-pa-watcher-sa`.
+
+### **Deployment Command Sequence (Production / Default)**
+
+```bash
+# 1A. Stage 2 (Global API — GLOBAL_KUBECONFIG): Apply intra-project egress FIRST and wait for Ready BEFORE disabling DEP or applying cross-project rules
+kubectl --kubeconfig="${GLOBAL_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/manifests/gdc/network/pnp-intra-project-egress.yaml
+kubectl --kubeconfig="${GLOBAL_KUBECONFIG}" wait --for=condition=Ready \
+  projectnetworkpolicy/allow-p15-intra-project-egress -n <target-gdc-project-id> --timeout=120s
+# (Disable project DEP here if required, then apply cross-project PNP and IAM)
+kubectl --kubeconfig="${GLOBAL_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/manifests/gdc/network/pnp-cross-project.yaml
+kubectl --kubeconfig="${GLOBAL_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/manifests/gdc/iam/permissions.yaml
+
+# 1B. Stage 2 (Zonal Management API — MANAGEMENT_KUBECONFIG): Provision PostgreSQL HA DBCluster (apply postgres.yaml explicitly — NEVER apply Day-2 failover.yaml on Day 0), Bucket & Observability CRDs
+kubectl --kubeconfig="${MANAGEMENT_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/manifests/gdc/db/postgres.yaml
+kubectl --kubeconfig="${MANAGEMENT_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/manifests/gdc/storage/bucket.yaml
+kubectl --kubeconfig="${MANAGEMENT_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/manifests/gdc/monitoring/
+
+# 2. Stage 5 (User Cluster — Helm Wrapper Chart, Default Profile A: Argo Workflows HA)
+helm upgrade --install p15-job-orchestrator ./blueprints/patterns/p15-job-orchestrator/chart \
+  --kubeconfig="${USER_CLUSTER_KUBECONFIG}" \
+  --namespace <target-namespace> \
+  --set global.projectId=<target-gdc-project-id> \
+  --set global.namespace=<target-namespace> \
+  --set global.registry=harbor.gdc.local/blueprint-images \
+  --set gdc.enabled=false \
+  --set apps.enabled=true \
+  --set auth.oidcIssuer=https://keycloak.gdc.local/realms/gdc-jobs-realm \
+  --set gateway.portalDomain=jobs.gdc.local \
+  --set gateway.adminDomain=admin.jobs.gdc.local
+
+# 3. Optional PA Cluster-Scoped Native CEL Guardrails & Scalable Per-Project Quota Management
+kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/manifests/apps/cel-vap-p15-security-guardrails.yaml
+kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/examples/per-project-resource-quotas/manifests/quotas-gitops/tiers-configmap.yaml
+kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/examples/per-project-resource-quotas/manifests/quotas-gitops/projects/
+kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/examples/per-project-resource-quotas/manifests/quotas-gitops/rbac.yaml
+kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/examples/per-project-resource-quotas/manifests/cel-vap-lock-resource-quotas.yaml
+kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" apply -f blueprints/patterns/p15-job-orchestrator/examples/per-project-resource-quotas/manifests/quota-dashboard.yaml
+```
+
+
 
