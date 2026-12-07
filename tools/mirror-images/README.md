@@ -4,6 +4,24 @@ This guide explains how to mirror container images from Kubernetes manifests or 
 
 ---
 
+## Comparison with Open-Source Mirroring Tools
+
+Before adopting [`mirror_images.py`](mirror_images.py), consider established open-source OCI mirroring and air-gap packaging tools. Most of them run without a Docker daemon, preserve multi-architecture digests, deduplicate shared blobs inside OCI layouts or bundles, and handle supply-chain metadata natively. [`mirror_images.py`](mirror_images.py) is a trivial, dependency-free (Python 3 standard library + Docker CLI) alternative if none of these tools suit your use case or if you require complete control over the mirroring tool's source code.
+
+| Tool | Direct Mirroring | Air-Gap Save / Load | Bulk Image List | K8s Manifest Edit | Layer Deduplication | Signatures / Referrers | Private CA support | Best Fit |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **[`mirror_images.py`](mirror_images.py)** (this repo) | Yes (`docker pull` / `tag` / `push`) | Yes (per-image `.tar.gz` + `images.index`) | Yes (`--images-file`) | No (extracts via regex on `--manifest`; manual `sed` rewrite) | No (no cross-archive deduplication) | No | Via Docker daemon CA trust | Trivial alternative when no existing tool suits the use case or you require complete control over the source code |
+| **`regclient` (`regctl` / `regsync`)** | Yes | Yes (`ocidir://`) | Yes (`regsync.yaml` + `regsync once`) | No | Yes (within a shared `ocidir://`) | OCI 1.1 `referrers` and legacy Cosign `digestTags` (`.sig` / `.att`) | Yes (per-registry TLS CA config) | Full-featured declarative mirroring into Harbor, especially alongside Cosign signatures, attestations, and SBOMs |
+| **`skopeo` (`skopeo sync`)** | Yes (`--src yaml --dest docker`) | Yes (`--src yaml --dest dir` -> `--src dir --dest docker`) | Yes (Skopeo YAML schema) | No | No (with `dir:` transport across separate images) | Partial (more limited for combined referrer and Cosign flows) | Yes (`--dest-cert-dir`) | Widely available enterprise Linux CLI; flattens paths by default (or preserves them with `--scoped`) |
+| **`oras`** | Yes (`oras cp`) | Yes (`--to-oci-layout` / `--from-oci-layout`) | No (single ref per call; needs a wrapper loop) | No | Yes (within a shared OCI layout directory) | OCI 1.1 referrers (`-r`); no legacy Cosign `.sig` tags | Yes (`--to-ca-file`) | Lightweight backend inside a wrapper when standardizing on OCI artifacts (images, Helm charts, policies, SBOMs) |
+| **`crane` (`go-containerregistry`)** | Yes (`crane copy`) | Yes (`crane pull --format=oci` / `push`; also Docker tar) | No (single ref per call; needs a wrapper loop) | No | Yes (within a shared OCI layout directory) | Basic image focus (pair with `cosign copy`) | Yes (system CA / `SSL_CERT_FILE`) | Minimal single Go binary when scripting plain container image mirroring |
+| **Carvel `imgpkg` + `kbld`** | Yes | Yes (single deduplicated `--to-tar` / `--tar` bundle) | Yes (`--lock` lockfile) | Yes (`kbld` resolves digests and rewrites manifests) | Yes (within the exported bundle archive) | Relocates artifacts by digest | Yes (`--registry-ca-cert-path`) | End-to-end immutable manifest relocation (consolidates relocated images under one target repository) |
+| **`hauler` / `zarf`** | Optional | Yes (single versioned bundle archive) | Yes | `zarf`: yes; `hauler`: bundle/serve only | Yes (within the bundle store / archive) | Supported (e.g., Cosign integration) | Yes (system CA / custom TLS config) | Full air-gap release bundles combining images, Helm charts, raw files/binaries, and an optional embedded high-side registry |
+
+> **Note:** `mirror_images.py` flattens image paths to `<registry>/<image_base>:<tag>`, which avoids nested repository management (similar to `skopeo sync` without `--scoped`) but can cause tag collisions if two upstream images share the same final path segment.
+
+---
+
 ## Architecture & Operating Modes
 
 `mirror_images.py` supports two primary operating modes (plus a combined archive-and-push mode) depending on whether a single bastion can reach both source and destination registries or an air-gap boundary separates them:
