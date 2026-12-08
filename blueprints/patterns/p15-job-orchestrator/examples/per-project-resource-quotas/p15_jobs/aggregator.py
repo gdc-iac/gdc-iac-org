@@ -68,7 +68,35 @@ class QuotaDashboardService:
             else float(os.getenv("DASHBOARD_CACHE_TTL_SECONDS", "20"))
         )
         self._cache_lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self._cached_bundle: tuple[float, dict[str, Any]] | None = None
+        self._cache_hits = 0
+        self._cache_misses = 0
+        self._shard_captured_epoch: dict[str, float] = {}
+
+    def get_cache_and_shard_stats(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of cache hit/miss counts and shard epoch timestamps."""
+        with self._cache_lock:
+            return {
+                "cache_hits": self._cache_hits,
+                "cache_misses": self._cache_misses,
+                "shard_captured_epoch": dict(self._shard_captured_epoch),
+            }
+
+    @staticmethod
+    def _parse_iso_epoch(raw_ts: str) -> float | None:
+        cleaned = str(raw_ts or "").strip()
+        if not cleaned:
+            return None
+        try:
+            if cleaned.endswith("Z"):
+                cleaned = cleaned[:-1] + "+00:00"
+            dt = datetime.fromisoformat(cleaned)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
 
     def invalidate_cache(self) -> None:
         with self._cache_lock:
@@ -355,97 +383,118 @@ class QuotaDashboardService:
         return merged_headroom, merged_findings, merged_mrs, shard_status, latest_run_summary, run_history[:12]
 
     def _load_unscoped_bundle(self, force_refresh: bool = False) -> dict[str, Any]:
-        """Load & cache the org-wide raw bundle (policy + multi-shard artifacts) with TTL."""
+        """Load & cache the org-wide raw bundle (policy + multi-shard artifacts) with single-flight TTL."""
         now = time.monotonic()
         if not force_refresh and self.cache_ttl_seconds > 0:
             with self._cache_lock:
                 if self._cached_bundle is not None and (now - self._cached_bundle[0]) < self.cache_ttl_seconds:
+                    self._cache_hits += 1
                     return self._cached_bundle[1]
 
-        projects, registry_source, schema_errors = load_project_quota_registry_with_errors(
-            shard_key="all",
-            namespace=self.namespace,
-            fallback_namespaces=[self.namespace],
-            registry_override=self.registry_override,
-        )
-        known_shards = sorted({str(p.get("shard") or "all") for p in projects})
-
-        # Optional fast PostgreSQL index read when enabled & populated
-        pg_rows = self.index_store.query_portfolio(allowed_projects=("*",)) if self.index_store.enabled else None
-        if pg_rows:
-            headroom_rows: list[dict[str, Any]] = []
-            all_findings: list[dict[str, Any]] = []
-            all_mrs: list[dict[str, Any]] = []
-            shards_map: dict[str, dict[str, Any]] = {}
-            newest_ts = ""
-            latest_run: dict[str, Any] | None = None
-            for row in pg_rows:
-                headroom_rows.extend(row.get("headroom") or [])
-                all_findings.extend(row.get("findings") or [])
-                all_mrs.extend(row.get("mr_exports") or [])
-                sk = str(row.get("shard_key") or "all")
-                st = shards_map.setdefault(
-                    sk,
-                    {
-                        "shard_key": sk,
-                        "run_id": str(row.get("last_run_id") or ""),
-                        "captured_at_utc": str(row.get("updated_at") or ""),
-                        "projects_count": 0,
-                        "finding_count": 0,
-                        "data_source": "postgresql-index",
-                        "read_mode": "postgresql-index",
-                    },
-                )
-                st["projects_count"] += 1
-                st["finding_count"] += int(row.get("finding_count") or 0)
-                if str(row.get("updated_at") or "") >= newest_ts:
-                    newest_ts = str(row.get("updated_at") or "")
-                    latest_run = {
-                        "run_id": str(row.get("last_run_id") or ""),
-                        "shard_key": sk,
-                        "status": "Succeeded",
-                        "data_source": "postgresql-index",
-                        "window_start": "",
-                        "window_end": newest_ts,
-                    }
-            shard_status = sorted(shards_map.values(), key=lambda s: s["shard_key"])
-            run_history = [
-                {
-                    "shard_key": s["shard_key"],
-                    "run_id": s["run_id"],
-                    "captured_at_utc": s["captured_at_utc"],
-                    "finding_count": s["finding_count"],
-                    "data_source": "postgresql-index",
-                }
-                for s in shard_status
-            ]
-            read_backend = "postgresql-index"
-        else:
-            headroom_rows, all_findings, all_mrs, shard_status, latest_run, run_history = (
-                self._find_latest_multi_shard_artifacts(known_shards=known_shards)
-            )
-            read_backend = (
-                shard_status[0].get("read_mode", "object-storage")
-                if shard_status
-                else "object-storage"
-            )
-
-        bundle = {
-            "projects": projects,
-            "registry_source": registry_source,
-            "schema_errors": schema_errors,
-            "headroom_rows": headroom_rows,
-            "all_findings": all_findings,
-            "all_mrs": all_mrs,
-            "shard_status": shard_status,
-            "latest_run": latest_run,
-            "run_history": run_history,
-            "read_backend": read_backend,
-        }
-        if self.cache_ttl_seconds > 0:
+        # Single-flight lock prevents cache stampede / thundering herd when TTL expires under concurrency
+        with self._refresh_lock:
+            now = time.monotonic()
+            if not force_refresh and self.cache_ttl_seconds > 0:
+                with self._cache_lock:
+                    if self._cached_bundle is not None and (now - self._cached_bundle[0]) < self.cache_ttl_seconds:
+                        self._cache_hits += 1
+                        return self._cached_bundle[1]
             with self._cache_lock:
-                self._cached_bundle = (now, bundle)
-        return bundle
+                self._cache_misses += 1
+
+            projects, registry_source, schema_errors = load_project_quota_registry_with_errors(
+                shard_key="all",
+                namespace=self.namespace,
+                fallback_namespaces=[self.namespace],
+                registry_override=self.registry_override,
+            )
+            known_shards = sorted({str(p.get("shard") or "all") for p in projects})
+
+            # Optional fast PostgreSQL index read when enabled & populated
+            pg_rows = self.index_store.query_portfolio(allowed_projects=("*",)) if self.index_store.enabled else None
+            if pg_rows:
+                headroom_rows: list[dict[str, Any]] = []
+                all_findings: list[dict[str, Any]] = []
+                all_mrs: list[dict[str, Any]] = []
+                shards_map: dict[str, dict[str, Any]] = {}
+                newest_ts = ""
+                latest_run: dict[str, Any] | None = None
+                for row in pg_rows:
+                    headroom_rows.extend(row.get("headroom") or [])
+                    all_findings.extend(row.get("findings") or [])
+                    all_mrs.extend(row.get("mr_exports") or [])
+                    sk = str(row.get("shard_key") or "all")
+                    st = shards_map.setdefault(
+                        sk,
+                        {
+                            "shard_key": sk,
+                            "run_id": str(row.get("last_run_id") or ""),
+                            "captured_at_utc": str(row.get("updated_at") or ""),
+                            "projects_count": 0,
+                            "finding_count": 0,
+                            "data_source": "postgresql-index",
+                            "read_mode": "postgresql-index",
+                        },
+                    )
+                    st["projects_count"] += 1
+                    st["finding_count"] += int(row.get("finding_count") or 0)
+                    if str(row.get("updated_at") or "") >= newest_ts:
+                        newest_ts = str(row.get("updated_at") or "")
+                        latest_run = {
+                            "run_id": str(row.get("last_run_id") or ""),
+                            "shard_key": sk,
+                            "status": "Succeeded",
+                            "data_source": "postgresql-index",
+                            "window_start": "",
+                            "window_end": newest_ts,
+                        }
+                shard_status = sorted(shards_map.values(), key=lambda s: s["shard_key"])
+                run_history = [
+                    {
+                        "shard_key": s["shard_key"],
+                        "run_id": s["run_id"],
+                        "captured_at_utc": s["captured_at_utc"],
+                        "finding_count": s["finding_count"],
+                        "data_source": "postgresql-index",
+                    }
+                    for s in shard_status
+                ]
+                read_backend = "postgresql-index"
+            else:
+                headroom_rows, all_findings, all_mrs, shard_status, latest_run, run_history = (
+                    self._find_latest_multi_shard_artifacts(known_shards=known_shards)
+                )
+                read_backend = (
+                    shard_status[0].get("read_mode", "object-storage")
+                    if shard_status
+                    else "object-storage"
+                )
+
+            bundle = {
+                "projects": projects,
+                "registry_source": registry_source,
+                "schema_errors": schema_errors,
+                "headroom_rows": headroom_rows,
+                "all_findings": all_findings,
+                "all_mrs": all_mrs,
+                "shard_status": shard_status,
+                "latest_run": latest_run,
+                "run_history": run_history,
+                "read_backend": read_backend,
+            }
+            shard_epochs: dict[str, float] = {}
+            for entry in shard_status:
+                sk = str(entry.get("shard_key") or "").strip()
+                ep = self._parse_iso_epoch(str(entry.get("captured_at_utc") or ""))
+                if sk and ep is not None:
+                    prev = shard_epochs.get(sk)
+                    if prev is None or ep > prev:
+                        shard_epochs[sk] = ep
+            with self._cache_lock:
+                self._shard_captured_epoch = shard_epochs
+                if self.cache_ttl_seconds > 0:
+                    self._cached_bundle = (time.monotonic(), bundle)
+            return bundle
 
     def get_latest_csv(self, principal: DashboardPrincipal | None = None, force_refresh: bool = False) -> str:
         bundle = self._load_unscoped_bundle(force_refresh=force_refresh)

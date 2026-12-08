@@ -33,6 +33,12 @@
             "enabled": { "type": "boolean" }
           }
         },
+        "observability": {
+          "type": ["object", "null"],
+          "properties": {
+            "enabled": { "type": "boolean" }
+          }
+        },
         "failover": {
           "type": ["object", "null"],
           "properties": {
@@ -197,6 +203,47 @@
           "type": ["object", "null"],
           "properties": {
             "enabled": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "celGuardrails": {
+      "type": ["object", "null"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "paramsNamespace": { "type": "string" },
+        "privilegedUsers": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "privilegedGroups": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "quotas": {
+      "type": ["object", "null"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "createDefaultTiers": { "type": "boolean" },
+        "jobId": { "type": "string" },
+        "dashboard": {
+          "type": ["object", "null"],
+          "properties": {
+            "replicas": { "type": "integer", "minimum": 1 },
+            "imageRepository": { "type": "string" },
+            "imageTag": { "type": "string" },
+            "serviceAccountName": { "type": "string" },
+            "cookieSecretName": { "type": "string" },
+            "cacheTtlSeconds": { "type": "integer", "minimum": 0 },
+            "metricsPort": { "type": "integer", "minimum": 0, "maximum": 65535 },
+            "corsAllowedOrigins": {
+              "oneOf": [
+                { "type": "string" },
+                { "type": "array", "items": { "type": "string" } }
+              ]
+            }
           }
         }
       }

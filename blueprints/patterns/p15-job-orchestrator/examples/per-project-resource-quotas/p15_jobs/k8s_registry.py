@@ -491,19 +491,40 @@ def load_project_quota_registry_with_errors(
                 schema_errors.append({"source": f"file:{reg_path}", "project_id": pid, "error": str(exc)})
         return _filter_by_shard(_attach_local_cluster_defaults(resolved), shard_key), f"file:{reg_path}", schema_errors
 
-    # Option C scalable default: per-project labelled K8s ConfigMaps + p15-quota-tiers
-    labelled = _load_labelled_per_project_configmaps(
-        shard_key=shard_key,
-        namespace=namespace,
-        list_fn=k8s_list_fn,
-        get_object_fn=k8s_get_fn,
-    )
+    # Option C scalable default: per-project labelled K8s ConfigMaps + p15-quota-tiers.
+    # If the pod carries legacy single-ConfigMap RBAC only (`resourceNames: [p15-project-quota-registry]`),
+    # HTTP 403 on `p15-quota-tiers` or labelled ConfigMap listing triggers a fail-closed check of
+    # the legacy single ConfigMap; if that read also fails with 403 or is absent, re-raise the error.
+    cm_name = os.getenv("PROJECT_QUOTA_REGISTRY_CONFIGMAP", "p15-project-quota-registry").strip()
+    labelled_perm_err: K8sPermissionError | None = None
+    labelled = None
+    try:
+        labelled = _load_labelled_per_project_configmaps(
+            shard_key=shard_key,
+            namespace=namespace,
+            list_fn=k8s_list_fn,
+            get_object_fn=k8s_get_fn,
+        )
+    except K8sPermissionError as exc:
+        labelled_perm_err = exc
+        sys.stderr.write(
+            json.dumps(
+                {
+                    "event": "p15-quota-labelled-registry-forbidden-fallback",
+                    "namespace": namespace,
+                    "shard_key": shard_key,
+                    "fallback_configmap": cm_name,
+                    "error": str(exc),
+                },
+                sort_keys=True,
+            )
+            + "\n"
+        )
     if labelled is not None:
         l_projects, l_source, l_errors = labelled
         return _filter_by_shard(_attach_local_cluster_defaults(l_projects), shard_key), l_source, l_errors
 
-    # Legacy single-ConfigMap compatibility fallback
-    cm_name = os.getenv("PROJECT_QUOTA_REGISTRY_CONFIGMAP", "p15-project-quota-registry").strip()
+    # Legacy single-ConfigMap compatibility fallback (strictly fail-closed when Option C returned 403)
     cm_data = _read_configmap_json(cm_name, "project-quotas.json", namespace, get_object_fn=k8s_get_fn)
     if cm_data is not None:
         tiers = dict(cm_data.get("tiers") or {})
@@ -515,6 +536,8 @@ def load_project_quota_registry_with_errors(
                 pid = str(raw_p.get("project_id") or f"entry-{idx}") if isinstance(raw_p, dict) else f"entry-{idx}"
                 schema_errors.append({"source": f"configmap:{cm_name}", "project_id": pid, "error": str(exc)})
         return _filter_by_shard(_attach_local_cluster_defaults(resolved), shard_key), f"configmap:{cm_name}", schema_errors
+    if labelled_perm_err is not None:
+        raise labelled_perm_err
 
     local_api = in_cluster_api_server()
     fallback_projects = [

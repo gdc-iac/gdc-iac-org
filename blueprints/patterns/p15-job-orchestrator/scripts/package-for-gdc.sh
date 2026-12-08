@@ -46,7 +46,6 @@ if [[ -d "${PATTERN_DIR}/example-app/common" ]]; then
   for ctx in \
     "${PATTERN_DIR}/example-app/job-manager" \
     "${PATTERN_DIR}/example-app/jobs" \
-    "${PATTERN_DIR}/example-app/mock-notifier" \
     "${PATTERN_DIR}/examples/custom-job-inventory" \
     "${PATTERN_DIR}/examples/per-project-resource-quotas"; do
     if [[ -d "${ctx}" ]]; then
@@ -98,6 +97,7 @@ mkdir -p "${PACKAGE_DIR}"
     cd "${PATTERN_DIR}"
     find "manifests/gdc" "manifests/apps" "external_images.txt" \
          $( [[ -d "chart" ]] && echo "chart" ) \
+         $( [[ -d "examples/per-project-resource-quotas/manifests" ]] && echo "examples/per-project-resource-quotas/manifests" ) \
          -type f 2>/dev/null | sort | xargs -r sha256sum
   )
 } > "${BOM_FILE}"

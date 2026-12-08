@@ -1,0 +1,286 @@
+{{/*
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+*/ -}}
+{{- $cel := .Values.celGuardrails | default dict -}}
+{{- if and .Values.apps.enabled $cel.enabled }}
+{{- $paramsNs := default "kube-system" $cel.paramsNamespace -}}
+{{- $privUsers := $cel.privilegedUsers | default (list "system:admin" "system:serviceaccount:argocd:argocd-application-controller" "system:serviceaccount:flux-system:kustomize-controller" "system:serviceaccount:kube-system:p15-platform-gitops-sa") -}}
+{{- $privGroups := $cel.privilegedGroups | default (list "system:masters" "gdc-platform-admins") -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: gdc-p15-security-guardrails
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        p15.gdc.goog/security-enforced: "true"
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "statefulsets", "daemonsets"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs", "cronjobs"]
+  variables:
+    - name: podSpec
+      expression: >-
+        object.kind == 'Pod' ? object.spec :
+        (object.kind == 'CronJob' ? object.spec.jobTemplate.spec.template.spec :
+        object.spec.template.spec)
+    - name: allContainers
+      expression: >-
+        variables.podSpec.containers +
+        (has(variables.podSpec.initContainers) ? variables.podSpec.initContainers : []) +
+        (has(variables.podSpec.ephemeralContainers) ? variables.podSpec.ephemeralContainers : [])
+  validations:
+    - expression: >-
+        variables.allContainers.all(c,
+          c.image.contains('@sha256:') ||
+          (
+            c.image.split('/')[size(c.image.split('/')) - 1].contains(':') &&
+            !c.image.split('/')[size(c.image.split('/')) - 1].endsWith(':latest') &&
+            !c.image.split('/')[size(c.image.split('/')) - 1].endsWith(':')
+          )
+        )
+      message: "Pattern 15 workloads (containers, initContainers, ephemeralContainers) must use immutable pinned image tags or digests (never ':latest' or untagged)."
+    - expression: >-
+        has(variables.podSpec.securityContext) &&
+        has(variables.podSpec.securityContext.runAsNonRoot) &&
+        variables.podSpec.securityContext.runAsNonRoot == true &&
+        has(variables.podSpec.securityContext.seccompProfile) &&
+        variables.podSpec.securityContext.seccompProfile.type == 'RuntimeDefault'
+      message: "Pattern 15 pod securityContext must enforce runAsNonRoot=true and seccompProfile.type=RuntimeDefault."
+    - expression: >-
+        variables.allContainers.all(c,
+          has(c.securityContext) &&
+          has(c.securityContext.allowPrivilegeEscalation) &&
+          c.securityContext.allowPrivilegeEscalation == false &&
+          has(c.securityContext.readOnlyRootFilesystem) &&
+          c.securityContext.readOnlyRootFilesystem == true
+        )
+      message: "Pattern 15 containers (including initContainers/ephemeralContainers) must set allowPrivilegeEscalation=false and readOnlyRootFilesystem=true."
+    - expression: >-
+        variables.allContainers.all(c,
+          !has(c.env) || c.env.all(e,
+            e.name != 'ALLOW_SIMULATED_OIDC' ||
+            (has(e.value) && e.value.trim().lowerAscii() in ['', 'false', '0', 'no', 'off'])
+          )
+        )
+      message: "ALLOW_SIMULATED_OIDC must be explicitly false/disabled in production Pattern 15 workloads."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: gdc-p15-security-guardrails-binding
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  policyName: gdc-p15-security-guardrails
+  validationActions:
+    - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: gdc-p15-block-simulated-oidc-configmap
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        p15.gdc.goog/security-enforced: "true"
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["configmaps"]
+  validations:
+    - expression: >-
+        !has(object.data) ||
+        !('ALLOW_SIMULATED_OIDC' in object.data) ||
+        object.data['ALLOW_SIMULATED_OIDC'].trim().lowerAscii() in ['', 'false', '0', 'no', 'off']
+      message: "ConfigMaps in production Pattern 15 namespaces must never enable ALLOW_SIMULATED_OIDC."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: gdc-p15-block-simulated-oidc-configmap-binding
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  policyName: gdc-p15-block-simulated-oidc-configmap
+  validationActions:
+    - Deny
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: p15-quota-policy-params
+  namespace: {{ $paramsNs }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+data:
+  privilegedUsers: {{ join "," $privUsers | quote }}
+  privilegedGroups: {{ join "," $privGroups | quote }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: gdc-lock-project-resource-quotas
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        p15.gdc.goog/quota-enforced: "true"
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["resourcequotas", "limitranges"]
+  variables:
+    - name: privUsers
+      expression: >-
+        has(params.data) && 'privilegedUsers' in params.data
+          ? params.data['privilegedUsers'].split(',')
+          : []
+    - name: privGroups
+      expression: >-
+        has(params.data) && 'privilegedGroups' in params.data
+          ? params.data['privilegedGroups'].split(',')
+          : []
+    - name: isNamespaceCleanup
+      expression: >-
+        request.operation == 'DELETE' &&
+        request.userInfo.username == 'system:serviceaccount:kube-system:namespace-controller'
+    - name: isPrivileged
+      expression: >-
+        request.userInfo.username in variables.privUsers ||
+        request.userInfo.groups.exists(g, g in variables.privGroups)
+  validations:
+    - expression: "variables.isNamespaceCleanup || variables.isPrivileged"
+      message: >-
+        ResourceQuota and LimitRange objects in quota-governed project namespaces are
+        PA-managed and immutable to tenant identities; submit a Platform GitOps MR to
+        request a quota adjustment.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: gdc-lock-project-resource-quotas-binding
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  policyName: gdc-lock-project-resource-quotas
+  paramRef:
+    name: p15-quota-policy-params
+    namespace: {{ $paramsNs }}
+    parameterNotFoundAction: Deny
+  validationActions:
+    - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: gdc-lock-quota-policy-configmaps
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["configmaps"]
+  matchConditions:
+    - name: is-quota-managed-configmap
+      expression: >-
+        (object != null && (
+          object.metadata.name in ['p15-quota-tiers', 'p15-project-quota-registry'] ||
+          (has(object.metadata.labels) && (
+            ('p15.gdc.goog/quota-managed' in object.metadata.labels && object.metadata.labels['p15.gdc.goog/quota-managed'] == 'true') ||
+            ('p15.gdc.goog/quota-policy' in object.metadata.labels && object.metadata.labels['p15.gdc.goog/quota-policy'] == 'true') ||
+            ('p15.gdc.goog/quota-tiers' in object.metadata.labels && object.metadata.labels['p15.gdc.goog/quota-tiers'] == 'true')
+          ))
+        )) ||
+        (oldObject != null && (
+          oldObject.metadata.name in ['p15-quota-tiers', 'p15-project-quota-registry'] ||
+          (has(oldObject.metadata.labels) && (
+            ('p15.gdc.goog/quota-managed' in oldObject.metadata.labels && oldObject.metadata.labels['p15.gdc.goog/quota-managed'] == 'true') ||
+            ('p15.gdc.goog/quota-policy' in oldObject.metadata.labels && oldObject.metadata.labels['p15.gdc.goog/quota-policy'] == 'true') ||
+            ('p15.gdc.goog/quota-tiers' in oldObject.metadata.labels && oldObject.metadata.labels['p15.gdc.goog/quota-tiers'] == 'true')
+          ))
+        ))
+  variables:
+    - name: privUsers
+      expression: >-
+        has(params.data) && 'privilegedUsers' in params.data
+          ? params.data['privilegedUsers'].split(',')
+          : []
+    - name: privGroups
+      expression: >-
+        has(params.data) && 'privilegedGroups' in params.data
+          ? params.data['privilegedGroups'].split(',')
+          : []
+    - name: isNamespaceCleanup
+      expression: >-
+        request.operation == 'DELETE' &&
+        request.userInfo.username == 'system:serviceaccount:kube-system:namespace-controller'
+    - name: isPrivileged
+      expression: >-
+        request.userInfo.username in variables.privUsers ||
+        request.userInfo.groups.exists(g, g in variables.privGroups)
+  validations:
+    - expression: "variables.isNamespaceCleanup || variables.isPrivileged"
+      message: >-
+        Per-project quota policy and tier ConfigMaps are PA-governed and immutable to
+        non-privileged callers; commit changes via Platform GitOps (Argo CD / Flux).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: gdc-lock-quota-policy-configmaps-binding
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  policyName: gdc-lock-quota-policy-configmaps
+  paramRef:
+    name: p15-quota-policy-params
+    namespace: {{ $paramsNs }}
+    parameterNotFoundAction: Deny
+  validationActions:
+    - Deny
+{{- end }}

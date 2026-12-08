@@ -75,24 +75,48 @@ class KubernetesAPILeaseStore:
 
     SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
     SA_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+    TOKEN_CACHE_TTL_SECONDS = 60.0
 
     def __init__(self, api_server: str | None = None) -> None:
         host = os.getenv("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc")
         port = os.getenv("KUBERNETES_SERVICE_PORT", "443")
         self.api_server = (api_server or f"https://{host}:{port}").rstrip("/")
+        self._client_lock = threading.Lock()
+        self._http_client: Any = None
+        self._token_cache: tuple[float, str] | None = None
 
-    def _client(self) -> tuple[Any, dict[str, str]]:
-        import httpx
-
+    def _read_sa_token(self) -> str:
+        now = time.monotonic()
+        with self._client_lock:
+            if self._token_cache is not None and (now - self._token_cache[0]) < self.TOKEN_CACHE_TTL_SECONDS:
+                return self._token_cache[1]
         token = ""
         if os.path.exists(self.SA_TOKEN_PATH):
             with open(self.SA_TOKEN_PATH, "r", encoding="utf-8") as f:
                 token = f.read().strip()
-        verify: str | bool = self.SA_CA_PATH if os.path.exists(self.SA_CA_PATH) else True
+        with self._client_lock:
+            self._token_cache = (now, token)
+        return token
+
+    def _client(self) -> tuple[Any, dict[str, str]]:
+        import httpx
+
+        with self._client_lock:
+            if self._http_client is None or getattr(self._http_client, "is_closed", False):
+                verify: str | bool = self.SA_CA_PATH if os.path.exists(self.SA_CA_PATH) else True
+                self._http_client = httpx.Client(
+                    timeout=5.0,
+                    follow_redirects=False,
+                    trust_env=False,
+                    verify=verify,
+                    limits=httpx.Limits(max_connections=6, max_keepalive_connections=4),
+                )
+            client = self._http_client
+        token = self._read_sa_token()
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        return httpx.Client(timeout=5.0, follow_redirects=False, trust_env=False, verify=verify), headers
+        return client, headers
 
     @staticmethod
     def _from_k8s(obj: dict[str, Any]) -> LeaseRecord:
@@ -137,33 +161,30 @@ class KubernetesAPILeaseStore:
 
     def get(self, namespace: str, name: str) -> LeaseRecord | None:
         client, headers = self._client()
-        with client:
-            url = f"{self.api_server}/apis/coordination.k8s.io/v1/namespaces/{namespace}/leases/{name}"
-            resp = client.get(url, headers=headers)
-            if resp.status_code == 404:
-                return None
-            resp.raise_for_status()
-            return self._from_k8s(resp.json())
+        url = f"{self.api_server}/apis/coordination.k8s.io/v1/namespaces/{namespace}/leases/{name}"
+        resp = client.get(url, headers=headers)
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return self._from_k8s(resp.json())
 
     def create(self, rec: LeaseRecord) -> LeaseRecord:
         client, headers = self._client()
-        with client:
-            url = f"{self.api_server}/apis/coordination.k8s.io/v1/namespaces/{rec.namespace}/leases"
-            resp = client.post(url, headers=headers, json=self._to_k8s(rec))
-            if resp.status_code == 409:
-                raise RuntimeError("409 AlreadyExists")
-            resp.raise_for_status()
-            return self._from_k8s(resp.json())
+        url = f"{self.api_server}/apis/coordination.k8s.io/v1/namespaces/{rec.namespace}/leases"
+        resp = client.post(url, headers=headers, json=self._to_k8s(rec))
+        if resp.status_code == 409:
+            raise RuntimeError("409 AlreadyExists")
+        resp.raise_for_status()
+        return self._from_k8s(resp.json())
 
     def update(self, rec: LeaseRecord) -> LeaseRecord:
         client, headers = self._client()
-        with client:
-            url = f"{self.api_server}/apis/coordination.k8s.io/v1/namespaces/{rec.namespace}/leases/{rec.name}"
-            resp = client.put(url, headers=headers, json=self._to_k8s(rec))
-            if resp.status_code == 409:
-                raise RuntimeError("409 Conflict")
-            resp.raise_for_status()
-            return self._from_k8s(resp.json())
+        url = f"{self.api_server}/apis/coordination.k8s.io/v1/namespaces/{rec.namespace}/leases/{rec.name}"
+        resp = client.put(url, headers=headers, json=self._to_k8s(rec))
+        if resp.status_code == 409:
+            raise RuntimeError("409 Conflict")
+        resp.raise_for_status()
+        return self._from_k8s(resp.json())
 
 
 class LeaseElector:

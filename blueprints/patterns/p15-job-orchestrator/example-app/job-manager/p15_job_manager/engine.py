@@ -27,17 +27,37 @@ GITOPS_MANAGED_ANNOTATIONS = (
     "kustomize.toolkit.fluxcd.io/name",
     "helm.toolkit.fluxcd.io/name",
 )
+GITOPS_MANAGED_LABELS = (
+    "kustomize.toolkit.fluxcd.io/name",
+    "helm.toolkit.fluxcd.io/name",
+    "app.kubernetes.io/instance",
+)
 
 
 def is_gitops_protected(job: dict[str, Any], gitops_mode: str) -> tuple[bool, str]:
     """Determine whether direct cluster mutation must be blocked in favour of YAML/MR export."""
     if gitops_mode == "gitops-mr":
         return True, "Namespace GITOPS_MODE='gitops-mr' requires declarative YAML / Merge Request export."
-    annotations = job.get("gitops_annotations") or {}
     if job.get("gitops_managed"):
         return True, "Schedule is flagged gitops_managed=true."
+    meta = job.get("metadata") if isinstance(job.get("metadata"), dict) else {}
+    labels: dict[str, Any] = {}
+    for src in (meta.get("labels"), job.get("labels"), job.get("gitops_labels")):
+        if isinstance(src, dict):
+            labels.update(src)
+    if labels.get("kustomize.toolkit.fluxcd.io/name"):
+        return True, "Resource carries Flux Kustomization label 'kustomize.toolkit.fluxcd.io/name'."
+    if labels.get("helm.toolkit.fluxcd.io/name"):
+        return True, "Resource carries Flux HelmRelease label 'helm.toolkit.fluxcd.io/name'."
+    if labels.get("app.kubernetes.io/instance"):
+        return True, "Resource carries Argo CD instance label 'app.kubernetes.io/instance'."
+    annotations: dict[str, Any] = {}
+    for src in (meta.get("annotations"), job.get("annotations"), job.get("gitops_annotations")):
+        if isinstance(src, dict):
+            annotations.update(src)
     if annotations.get("argocd.argoproj.io/tracking-id"):
         return True, "Resource carries Argo CD annotation 'argocd.argoproj.io/tracking-id'."
+    # Retain legacy annotation fallback for pre-existing persisted schedules.
     if annotations.get("kustomize.toolkit.fluxcd.io/name"):
         return True, "Resource carries Flux Kustomization annotation 'kustomize.toolkit.fluxcd.io/name'."
     if annotations.get("helm.toolkit.fluxcd.io/name"):
@@ -119,10 +139,17 @@ def _worker_cli_args(
 class DualProfileEngineCompiler:
     """Compiles registered jobs into Profile A (`CronWorkflow`/`Workflow`) or Profile B (`CronJob`/`Job`)."""
 
+    MAX_CACHED_MANIFESTS = 512
+
     def __init__(self, config: ControlPlaneConfig, cluster_applier: Any = None) -> None:
         self.config = config
         self._cluster_applier = cluster_applier
         self.applied_manifests: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def evict_manifest(self, namespace: str, job_id: str) -> None:
+        """Evict cached schedule manifests for deleted jobs to prevent unbounded memory growth."""
+        for kind in ("CronWorkflow", "CronJob"):
+            self.applied_manifests.pop((kind, namespace, job_id), None)
 
     def validate_guardrails(self, job: dict[str, Any], shard_keys: list[str] | None = None) -> None:
         max_shards = int(job.get("max_shards", 10))
@@ -593,6 +620,8 @@ class DualProfileEngineCompiler:
 
         key = (manifest["kind"], job["namespace"], job["job_id"])
         self.applied_manifests[key] = manifest
+        while len(self.applied_manifests) > self.MAX_CACHED_MANIFESTS:
+            self.applied_manifests.pop(next(iter(self.applied_manifests)))
         applied_ok = True
         cluster_error = ""
         if self._cluster_applier is not None:

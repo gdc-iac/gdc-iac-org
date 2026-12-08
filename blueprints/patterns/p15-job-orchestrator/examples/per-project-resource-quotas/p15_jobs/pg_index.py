@@ -107,35 +107,62 @@ class ProjectQuotaIndexStore:
                 mr_exports_json = EXCLUDED.mr_exports_json,
                 updated_at = EXCLUDED.updated_at
         """
+        rows_params = [
+            (
+                str(snap["project_id"]),
+                str(snap.get("shard_key") or "all"),
+                str(snap.get("tier_ref") or ""),
+                str(snap.get("enforcement_tier") or "prod-mr-only"),
+                str(snap.get("breach_action") or "gitops-mr-export"),
+                str(snap.get("health") or "healthy"),
+                float(snap.get("peak_util_pct") or 0.0),
+                bool(snap.get("ci_freeze_recommended", False)),
+                int(snap.get("unlimited_count") or 0),
+                int(snap.get("finding_count") or 0),
+                str(snap.get("last_run_id") or ""),
+                json.dumps(snap.get("policy") or {}, sort_keys=True),
+                json.dumps(snap.get("headroom") or [], sort_keys=True),
+                json.dumps(snap.get("findings") or [], sort_keys=True),
+                json.dumps(snap.get("mr_exports") or [], sort_keys=True),
+                str(snap.get("updated_at") or now_iso),
+            )
+            for snap in snapshots
+        ]
         count = 0
         conn = None
         try:
             conn = self._connect()
             with conn:
                 with conn.cursor() as cur:
-                    for snap in snapshots:
-                        cur.execute(
-                            sql,
-                            (
-                                str(snap["project_id"]),
-                                str(snap.get("shard_key") or "all"),
-                                str(snap.get("tier_ref") or ""),
-                                str(snap.get("enforcement_tier") or "prod-mr-only"),
-                                str(snap.get("breach_action") or "gitops-mr-export"),
-                                str(snap.get("health") or "healthy"),
-                                float(snap.get("peak_util_pct") or 0.0),
-                                bool(snap.get("ci_freeze_recommended", False)),
-                                int(snap.get("unlimited_count") or 0),
-                                int(snap.get("finding_count") or 0),
-                                str(snap.get("last_run_id") or ""),
-                                json.dumps(snap.get("policy") or {}, sort_keys=True),
-                                json.dumps(snap.get("headroom") or [], sort_keys=True),
-                                json.dumps(snap.get("findings") or [], sort_keys=True),
-                                json.dumps(snap.get("mr_exports") or [], sort_keys=True),
-                                str(snap.get("updated_at") or now_iso),
-                            ),
-                        )
-                        count += 1
+                    batch_done = False
+                    if len(rows_params) > 1:
+                        try:
+                            from psycopg2.extras import execute_values  # type: ignore
+
+                            batch_sql = sql.replace(
+                                """VALUES (
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s::jsonb, %s::jsonb,
+                %s::jsonb, %s::jsonb, %s
+            )""",
+                                "VALUES %s",
+                            )
+                            execute_values(
+                                cur,
+                                batch_sql,
+                                rows_params,
+                                template="(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb,%s)",
+                                page_size=200,
+                            )
+                            count = len(rows_params)
+                            batch_done = True
+                        except Exception:
+                            batch_done = False
+                    if not batch_done:
+                        for row_vals in rows_params:
+                            cur.execute(sql, row_vals)
+                            count += 1
         except Exception:
             return 0
         finally:

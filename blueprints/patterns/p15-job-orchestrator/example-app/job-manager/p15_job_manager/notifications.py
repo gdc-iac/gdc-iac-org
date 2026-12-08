@@ -228,9 +228,23 @@ class GenericWebhookAdapter(NotificationSinkAdapter):
         sink_config: dict[str, Any],
         cp_config: ControlPlaneConfig,
         http_transport: httpx.BaseTransport | None = None,
+        http_client: httpx.Client | None = None,
     ) -> None:
         super().__init__(sink_config, cp_config)
         self._transport = http_transport
+        self._shared_client = http_client
+
+    def _post_webhook(self, url: str, body: bytes, headers: dict[str, str]) -> httpx.Response:
+        if self._shared_client is not None:
+            return self._shared_client.post(url, content=body, headers=headers)
+        with httpx.Client(
+            timeout=5.0,
+            follow_redirects=False,
+            trust_env=False,
+            verify=self._ca_verify(),
+            transport=self._transport,
+        ) as client:
+            return client.post(url, content=body, headers=headers)
 
     def validate_config(self) -> None:
         validate_notification_target(
@@ -253,14 +267,7 @@ class GenericWebhookAdapter(NotificationSinkAdapter):
             headers["X-P15-Signature-256"] = compute_hmac_signature(secret, body)
 
         try:
-            with httpx.Client(
-                timeout=5.0,
-                follow_redirects=False,
-                trust_env=False,
-                verify=self._ca_verify(),
-                transport=self._transport,
-            ) as client:
-                resp = client.post(str(self.sink_config["url"]), content=body, headers=headers)
+            resp = self._post_webhook(str(self.sink_config["url"]), body, headers)
         except httpx.HTTPError as exc:
             raise NotificationDeliveryError(f"Webhook delivery error: {type(exc).__name__}: {exc}") from exc
         if resp.status_code >= 400:
@@ -292,14 +299,7 @@ class ChatWebhookAdapter(GenericWebhookAdapter):
             headers["X-P15-Signature-256"] = compute_hmac_signature(secret, body)
 
         try:
-            with httpx.Client(
-                timeout=5.0,
-                follow_redirects=False,
-                trust_env=False,
-                verify=self._ca_verify(),
-                transport=self._transport,
-            ) as client:
-                resp = client.post(str(self.sink_config["url"]), content=body, headers=headers)
+            resp = self._post_webhook(str(self.sink_config["url"]), body, headers)
         except httpx.HTTPError as exc:
             raise NotificationDeliveryError(f"Chat webhook delivery error: {type(exc).__name__}: {exc}") from exc
         if resp.status_code >= 400:
@@ -359,14 +359,7 @@ class ItsmWebhookAdapter(GenericWebhookAdapter):
             headers["X-P15-Signature-256"] = compute_hmac_signature(secret, body)
 
         try:
-            with httpx.Client(
-                timeout=5.0,
-                follow_redirects=False,
-                trust_env=False,
-                verify=self._ca_verify(),
-                transport=self._transport,
-            ) as client:
-                resp = client.post(str(self.sink_config["url"]), content=body, headers=headers)
+            resp = self._post_webhook(str(self.sink_config["url"]), body, headers)
         except httpx.HTTPError as exc:
             raise NotificationDeliveryError(f"ITSM webhook delivery error: {type(exc).__name__}: {exc}") from exc
         if resp.status_code >= 400:
@@ -509,6 +502,26 @@ class NotificationRouter:
         self._adapter_kwargs = adapter_kwargs or {}
         self._rate_lock = threading.Lock()
         self._sink_tokens: dict[str, tuple[float, float]] = {}
+        self._http_clients_lock = threading.Lock()
+        self._http_clients: dict[tuple[str | bool, int], httpx.Client] = {}
+
+    def _get_pooled_http_client(
+        self, verify: str | bool, transport: httpx.BaseTransport | None
+    ) -> httpx.Client:
+        key = (verify, id(transport) if transport is not None else 0)
+        with self._http_clients_lock:
+            client = self._http_clients.get(key)
+            if client is None or client.is_closed:
+                client = httpx.Client(
+                    timeout=5.0,
+                    follow_redirects=False,
+                    trust_env=False,
+                    verify=verify,
+                    transport=transport,
+                    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+                )
+                self._http_clients[key] = client
+            return client
 
     def build_adapter(self, sink_cfg: dict[str, Any]) -> NotificationSinkAdapter:
         sink_type = str(sink_cfg.get("type") or "").strip().lower()
@@ -517,7 +530,11 @@ class NotificationRouter:
             raise SecurityValidationError(
                 f"Unknown notification sink type {sink_type!r}; registered: {sorted(SINK_ADAPTER_REGISTRY)}"
             )
-        extra = self._adapter_kwargs.get(sink_type, {})
+        extra = dict(self._adapter_kwargs.get(sink_type, {}))
+        if issubclass(adapter_cls, GenericWebhookAdapter) and "http_client" not in extra:
+            ca_bundle = str(sink_cfg.get("ca_bundle") or self.config.ca_bundle_path or "").strip()
+            verify: str | bool = ca_bundle if (ca_bundle and os.path.exists(ca_bundle)) else True
+            extra["http_client"] = self._get_pooled_http_client(verify, extra.get("http_transport"))
         return adapter_cls(sink_cfg, self.config, **extra)
 
     def register_sink(

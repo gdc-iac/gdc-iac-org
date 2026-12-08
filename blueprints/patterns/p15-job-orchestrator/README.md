@@ -30,6 +30,7 @@ Disconnected sovereign organisations running on **Google Distributed Cloud Air-G
 > - **Runnable Custom Job Example (`inventory-audit-report` Code-to-Run):** [`examples/custom-job-inventory/README.md`](./examples/custom-job-inventory/README.md)
 > - **Runnable Per-Project Resource Quota Example (`enforce-project-quotas` Code-to-Run):** [`examples/per-project-resource-quotas/README.md`](./examples/per-project-resource-quotas/README.md)
 > - **Air-Gapped Notification & Incident Integration Guide:** [`docs/notification-integrations.md`](./docs/notification-integrations.md)
+> - **Customer Production Customisation Guide (Job Orchestrator & Per-Project Quotas):** [`docs/production-customisation-guide.md`](./docs/production-customisation-guide.md)
 
 ---
 
@@ -241,10 +242,12 @@ p15-job-orchestrator/
 ├── external_images.txt                # Pinned 3P Argo Workflows v3.6.2 images for Harbor mirroring
 ├── chart/                             # Issue #54 Helm chart (gdc.enabled=false, apps.enabled=true)
 ├── diagrams/
-│   └── p15-job-orchestrator-arch.svg  # Scalable architecture diagram (incl. Quota Job & :8088 Dashboard)
+│   ├── p15-job-orchestrator-arch.svg  # Scalable architecture diagram (incl. Quota Job & :8088 Dashboard)
+│   └── p15-production-customisation-boundary.svg  # Base pattern vs. customer production boundary
 ├── docs/
 │   ├── user-guide.md                  # PA & AO Operator Guide (incl. Sec 2.5 IAM Auth & Sec 4.1 Examples)
-│   └── notification-integrations.md   # Dual-path air-gapped alerting & HMAC outbox guide
+│   ├── notification-integrations.md   # Dual-path air-gapped alerting & HMAC outbox guide
+│   └── production-customisation-guide.md  # 15 PA/AO/IO customisations before production go-live
 ├── example-app/
 │   ├── common/                        # Shared S3 storage adapter & secret redaction
 │   ├── job-manager/                   # Dual-port FastAPI control plane (:8080 Portal, :8081 Admin)

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hmac
@@ -157,6 +158,23 @@ class ControlPlaneHub:
             target_mutator=mutator,
         )
         self.leader = leader or LeaseElector(namespace=self.config.namespace)
+        default_reg = (
+            self.config.allowed_registry_prefixes[0]
+            if self.config.allowed_registry_prefixes
+            else "harbor.gdc.local/blueprint-images/"
+        )
+        self._admin_html_bytes = render_admin_html(
+            self.config.engine_mode,
+            allow_simulated_oidc=self.config.allow_simulated_oidc,
+        ).encode("utf-8")
+        self._portal_html_bytes = render_portal_html(
+            self.config.engine_mode,
+            self.config.gitops_mode,
+            self.config.namespace,
+            default_registry=default_reg,
+            allow_simulated_oidc=self.config.allow_simulated_oidc,
+            default_worker_tag=self.config.worker_image_tag,
+        ).encode("utf-8")
 
     def _bootstrap_declarative_sinks(self) -> None:
         """Load declarative Helm `notifications.sinks` JSON into the ledger at startup."""
@@ -194,19 +212,29 @@ class ControlPlaneHub:
         if self.k8s is None:
             return []
         reconciled: list[dict[str, Any]] = []
-        active_runs = self.ledger.list_job_runs(status="Running", limit=100) + self.ledger.list_job_runs(
-            status="Pending", limit=100
-        )
-        for run in active_runs:
+        active_runs = self.ledger.list_active_job_runs(limit=100)
+        if not active_runs:
+            return []
+
+        def _poll_status(run: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+            eng_mode = run.get("engine_mode") or self.config.engine_mode
+            try:
+                return run, self.k8s.get_run_status(eng_mode, run["namespace"], run["run_id"])
+            except Exception as exc:
+                sys.stderr.write(f"[p15-k8s] Status poll failed for {run['run_id']}: {exc}\n")
+                return run, None
+
+        if len(active_runs) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(active_runs))) as pool:
+                polled = list(pool.map(_poll_status, active_runs))
+        else:
+            polled = [_poll_status(active_runs[0])]
+
+        for run, st in polled:
             run_id = run["run_id"]
             job_id = run["job_id"]
             ns = run["namespace"]
             eng_mode = run.get("engine_mode") or self.config.engine_mode
-            try:
-                st = self.k8s.get_run_status(eng_mode, ns, run_id)
-            except Exception as exc:
-                sys.stderr.write(f"[p15-k8s] Status poll failed for {run_id}: {exc}\n")
-                continue
             if not st or st.get("phase") not in ("Succeeded", "Failed"):
                 continue
 
@@ -436,31 +464,12 @@ class ControlPlaneHub:
             if path == "/openapi.json" and method_u == "GET":
                 return self._json_response(200, build_openapi_spec(surface), req_headers)
 
-            # Offline HTML UI root
+            # Offline HTML UI root (pre-rendered once at startup)
             if path == "/" and method_u == "GET":
-                default_reg = (
-                    self.config.allowed_registry_prefixes[0]
-                    if self.config.allowed_registry_prefixes
-                    else "harbor.gdc.local/blueprint-images/"
-                )
-                html_doc = (
-                    render_admin_html(
-                        self.config.engine_mode,
-                        allow_simulated_oidc=self.config.allow_simulated_oidc,
-                    )
-                    if is_admin_surface
-                    else render_portal_html(
-                        self.config.engine_mode,
-                        self.config.gitops_mode,
-                        self.config.namespace,
-                        default_registry=default_reg,
-                        allow_simulated_oidc=self.config.allow_simulated_oidc,
-                        default_worker_tag=self.config.worker_image_tag,
-                    )
-                )
                 hdrs = dict(DEFAULT_SECURITY_HEADERS)
                 hdrs["Content-Type"] = "text/html; charset=utf-8"
-                return HTTPResponseEnvelope(200, html_doc.encode("utf-8"), hdrs)
+                body_bytes = self._admin_html_bytes if is_admin_surface else self._portal_html_bytes
+                return HTTPResponseEnvelope(200, body_bytes, hdrs)
 
             # OIDC PKCE Login Initiator (binds code_verifier, state, nonce, redirect_uri in HttpOnly cookie)
             if path == "/auth/oidc/login" and method_u == "GET":
@@ -567,7 +576,8 @@ class ControlPlaneHub:
                 c_name, c_val, csrf = self.auth.issue_session_cookie(
                     principal, admin_surface=is_admin_surface
                 )
-                session_cookie = self.auth.format_set_cookie_header(c_name, c_val)
+                session_same_site = "Strict" if is_admin_surface else "Lax"
+                session_cookie = self.auth.format_set_cookie_header(c_name, c_val, same_site=session_same_site)
                 clear_pkce = self.auth.format_set_cookie_header(
                     pkce_cookie_name, "", max_age=0, same_site="Lax"
                 )
@@ -631,7 +641,8 @@ class ControlPlaneHub:
                 c_name, c_val, csrf = self.auth.issue_session_cookie(
                     principal, admin_surface=is_admin_surface
                 )
-                set_cookie = self.auth.format_set_cookie_header(c_name, c_val)
+                session_same_site = "Strict" if is_admin_surface else "Lax"
+                set_cookie = self.auth.format_set_cookie_header(c_name, c_val, same_site=session_same_site)
                 return self._json_response(
                     200,
                     {
@@ -683,7 +694,10 @@ class ControlPlaneHub:
                 if jar.get(c_name) is not None:
                     # Require valid X-CSRF-Token when terminating an active cookie session
                     self._authenticate(method_u, req_headers, admin_surface=is_admin_surface)
-                clear_cookie = self.auth.format_set_cookie_header(c_name, "", max_age=0)
+                session_same_site = "Strict" if is_admin_surface else "Lax"
+                clear_cookie = self.auth.format_set_cookie_header(
+                    c_name, "", max_age=0, same_site=session_same_site
+                )
                 return self._json_response(
                     200,
                     {"authenticated": False, "surface": surface},
@@ -691,7 +705,7 @@ class ControlPlaneHub:
                     extra_headers={"Set-Cookie": clear_cookie},
                 )
 
-            # Stepping-Stone Simulated OIDC Login (STRICTLY gated by ALLOW_SIMULATED_OIDC)
+            # Local Evaluation Simulated OIDC Login (STRICTLY gated by ALLOW_SIMULATED_OIDC)
             if path == "/auth/simulated" and method_u == "POST":
                 if not self.config.allow_simulated_oidc:
                     raise AuthenticationError(
@@ -699,7 +713,7 @@ class ControlPlaneHub:
                     )
                 payload = json.loads(body.decode("utf-8") or "{}")
                 role = str(payload.get("role") or "ao-job-operator")
-                user = str(payload.get("username") or "stepping-stone-user").strip()
+                user = str(payload.get("username") or "local-eval-user").strip()
                 email = user if "@" in user else f"{user}@gdc.local"
                 ns = str(payload.get("namespace") or self.config.namespace)
                 if role == "pa-job-admin":
@@ -723,7 +737,8 @@ class ControlPlaneHub:
                 c_name, c_val, csrf = self.auth.issue_session_cookie(
                     principal, admin_surface=is_admin_surface
                 )
-                set_cookie = self.auth.format_set_cookie_header(c_name, c_val)
+                session_same_site = "Strict" if is_admin_surface else "Lax"
+                set_cookie = self.auth.format_set_cookie_header(c_name, c_val, same_site=session_same_site)
                 return self._json_response(
                     200,
                     {
@@ -910,9 +925,7 @@ class ControlPlaneHub:
         if path == "/admin/v1/kill-switch" and method == "POST":
             paused = bool(payload.get("paused", True))
             self.ledger.emergency_pause_all = paused
-            for job in self.ledger.list_job_definitions():
-                job["suspended"] = paused
-                self.ledger.upsert_job_definition(job)
+            self.ledger.set_all_jobs_suspended(paused)
             return self._json_response(
                 200,
                 {"emergency_pause_all": paused, "updated_by": principal.subject},
@@ -936,7 +949,7 @@ class ControlPlaneHub:
                     int(payload.get("max_shards_per_run", 25)), self.config.max_shards_per_run
                 ),
             }
-            self.ledger.namespace_quotas[ns] = quota
+            self.ledger.set_namespace_quota(ns, quota)
             return self._json_response(200, {"namespace": ns, "quota": quota}, req_headers)
 
         if path == "/admin/v1/audit-export" and method == "GET":
@@ -1011,6 +1024,8 @@ class ControlPlaneHub:
 
             existing = self.ledger.get_job_definition(job_id)
             if existing:
+                if str(existing.get("persona") or "").upper() == "PA" and not principal.is_pa_admin:
+                    raise AuthorizationError("Only PA Admins may modify PA-persona schedules")
                 principal.check_namespace_access(existing["namespace"], require_write=True)
 
             cron_preview = preview_schedule(
@@ -1051,6 +1066,10 @@ class ControlPlaneHub:
                 "gitops_annotations": payload.get(
                     "gitops_annotations", (existing or {}).get("gitops_annotations", {})
                 ),
+                "gitops_labels": payload.get(
+                    "gitops_labels",
+                    payload.get("labels", (existing or {}).get("gitops_labels", {})),
+                ),
                 "parameters": payload.get("parameters", {}),
                 "notification_sinks": payload.get("notification_sinks", ["portal-default"]),
                 "created_by": (existing or {}).get("created_by") or principal.subject,
@@ -1073,6 +1092,8 @@ class ControlPlaneHub:
                 validated_sinks.append(s_clean)
             candidate["notification_sinks"] = validated_sinks or ["portal-default"]
             reconcile = self.engine.reconcile_schedule(candidate)
+            if reconcile["gitops_protected"] and self.config.gitops_mode != "gitops-mr":
+                candidate["gitops_managed"] = True
             if reconcile["gitops_protected"] and existing is not None:
                 # Do NOT overwrite existing GitOps-managed schedule in DB or cluster!
                 return self._json_response(
@@ -1095,6 +1116,8 @@ class ControlPlaneHub:
             job = self.ledger.get_job_definition(job_id)
             if not job:
                 raise KeyError(f"Schedule '{job_id}' not found")
+            if method != "GET" and str(job.get("persona") or "").upper() == "PA" and not principal.is_pa_admin:
+                raise AuthorizationError("Only PA Admins may mutate or execute PA-persona schedules")
             principal.check_namespace_access(job["namespace"], require_write=(method != "GET"))
 
             if action is None and method == "GET":
@@ -1282,6 +1305,12 @@ class ControlPlaneHub:
             run = self.ledger.get_job_run(run_id)
             if not run:
                 raise KeyError(f"Run '{run_id}' not found")
+            job = self.ledger.get_job_definition(run["job_id"])
+            is_pa_run = str(run.get("persona") or "").upper() == "PA" or (
+                job is not None and str(job.get("persona") or "").upper() == "PA"
+            )
+            if is_pa_run and not principal.is_pa_admin:
+                raise AuthorizationError("Only PA Admins may complete runs for PA-persona schedules")
             principal.check_namespace_access(run["namespace"], require_write=True)
             exit_code = int(payload.get("exit_code", 0))
             log_text = str(payload.get("logs", ""))

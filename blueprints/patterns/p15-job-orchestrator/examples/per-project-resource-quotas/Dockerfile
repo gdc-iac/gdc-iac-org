@@ -20,9 +20,6 @@
 FROM python:3.11-slim AS builder
 
 WORKDIR /build
-RUN apt-get update && apt-get dist-upgrade -y && \
-    apt-get install -y --no-install-recommends ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade "pip>=25.1" "setuptools>=78.1.1" "wheel>=0.45.1" && \
     pip install --no-cache-dir --prefix=/install -r requirements.txt

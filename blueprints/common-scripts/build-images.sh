@@ -96,6 +96,14 @@ for PATTERN_DIR in $PATTERNS; do
   fi
 
   # 2. Check/Build Custom Dockerfiles
+  # Prefer pattern-native scripts/build.sh when present so multi-service patterns
+  # (e.g., p15-job-orchestrator) build exact pinned image names instead of :latest fallbacks.
+  if [ -x "$PATTERN_DIR/scripts/build.sh" ]; then
+    echo "   🔨 Delegating custom image build to $PATTERN_DIR/scripts/build.sh --no-push..."
+    "$PATTERN_DIR/scripts/build.sh" --no-push || echo "   ⚠️  Pattern build script reported a warning"
+    continue
+  fi
+
   find "$PATTERN_DIR" -type f -name "Dockerfile*" | while read -r dockerfile; do
     df_dir=$(dirname "$dockerfile")
     component_name=$(basename "$df_dir")

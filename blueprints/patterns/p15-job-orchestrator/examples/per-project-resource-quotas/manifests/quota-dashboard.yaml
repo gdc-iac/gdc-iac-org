@@ -61,6 +61,9 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            - name: metrics
+              containerPort: 9091
+              protocol: TCP
           envFrom:
             - configMapRef:
                 name: p15-job-manager-config
@@ -71,6 +74,8 @@ spec:
           env:
             - name: PORT
               value: "8080"
+            - name: METRICS_PORT
+              value: "9091"
             - name: REQUIRE_OIDC_AUTH
               value: "true"
             - name: COOKIE_SECURE
@@ -164,6 +169,10 @@ spec:
       port: 8088
       targetPort: 8080
       protocol: TCP
+    - name: metrics
+      port: 9091
+      targetPort: 9091
+      protocol: TCP
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -190,3 +199,13 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    # Isolated Prometheus scrape port (strictly unreachable from Gateway / tenant namespaces;
+    # apply Stage 2 Zonal Management API `MonitoringTarget` & `MonitoringRule` via
+    # `gdc-monitoring-rules.yaml` on `MANAGEMENT_KUBECONFIG`).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: platform-obs
+      ports:
+        - protocol: TCP
+          port: 9091

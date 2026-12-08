@@ -115,7 +115,7 @@ package_single_pattern() {
   SKIPPED_IMAGES=""
 
   if [ "$SKIP_IMAGES" = false ]; then
-    IMAGES=$(grep -rhE '^\s*image:\s*' "$PATTERN_DIR/manifests" | awk '{print $2}' | tr -d '"{}' | sort | uniq)
+    IMAGES=$(grep -rhE '^\s*image:\s*' "$PATTERN_DIR/manifests" "$PATTERN_DIR/examples" 2>/dev/null | awk '{print $2}' | tr -d '"{}' | grep -v '{{' | sort | uniq)
 
     # Add external images if present
     if [ -f "$PATTERN_DIR/external_images.txt" ]; then

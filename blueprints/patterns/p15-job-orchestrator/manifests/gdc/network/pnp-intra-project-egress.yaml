@@ -13,21 +13,22 @@
 # limitations under the License.
 
 # ==============================================================================
-# CRITICAL DEP ORDERING REQUIREMENT (`GLOBAL_KUBECONFIG` — APPLY STEP 1 OF 2):
+# GDC Air-Gapped Intra-Project `ProjectNetworkPolicy` (`GLOBAL_KUBECONFIG` — STEP 1 OF 2):
 #
-# Operators MUST apply this Intra-Project Egress `ProjectNetworkPolicy` FIRST BEFORE
-# disabling Data Exfiltration Protection (DEP) on the project and BEFORE applying
-# `pnp-cross-project.yaml`!
-#
-# Why: Disabling DEP on a GDC-ag project switches project-level egress enforcement to
-# default-deny. If DEP is disabled before intra-project egress is explicitly permitted,
-# all intra-project `ClusterIP` communication—including `p15-job-manager` -> `DBCluster`,
-# `workflow-controller` -> Kubernetes API, and worker -> `p15-job-manager` callbacks—will
-# be blackholed immediately.
+# Per the `networking.global.gdc.goog/v1` CRD specification:
+#   - `spec.policyType` MUST be explicitly set to `Egress` or `Ingress` (omitting it
+#     defaults to `Ingress`, which ignores/rejects egress rules). Therefore intra-project
+#     egress and ingress are defined as two separate `ProjectNetworkPolicy` resources.
+#   - While Data Exfiltration Protection (DEP) is enabled on a project, outbound egress
+#     policies are blocked. Disabling DEP removes that block and leaves any `UserWorkload`
+#     NOT matched by a global egress `ProjectNetworkPolicy` with unrestricted outbound egress.
+#   - Pre-stage a project-wide egress policy (omitting `userWorkloadSelector`) before
+#     disabling DEP, and keep `base-policy-allow-intra-project-traffic` until replacement
+#     policies report `Ready=True`.
 #
 # Safe Execution Sequence:
 #   1. kubectl --kubeconfig=${GLOBAL_KUBECONFIG} apply -f manifests/gdc/network/pnp-intra-project-egress.yaml
-#   2. Disable DEP on project `test-project` via gdcloud / Global Project policy
+#   2. Verify `Ready=True`, then disable DEP on project `test-project` (only if cross-project / external egress is required)
 #   3. kubectl --kubeconfig=${GLOBAL_KUBECONFIG} apply -f manifests/gdc/network/pnp-cross-project.yaml
 #
 # Air-Gap Security Compliance: Zero `0.0.0.0/0` CIDRs permitted.
@@ -41,6 +42,43 @@ metadata:
     app.kubernetes.io/part-of: p15-job-orchestrator
     networking.gdc.goog/step-order: "1-before-dep-disable"
 spec:
+  policyType: Egress
+  subject:
+    subjectType: UserWorkload
+  egress:
+    - to:
+        - projectSelector:
+            projects:
+              matchNames:
+                - test-project # kpt-set: ${namespace}
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 5432
+          protocol: TCP
+        - port: 6443
+          protocol: TCP
+        - port: 8080
+          protocol: TCP
+        - port: 8081
+          protocol: TCP
+        - port: 8088
+          protocol: TCP
+        - port: 9090
+          protocol: TCP
+        - port: 9091
+          protocol: TCP
+---
+apiVersion: networking.global.gdc.goog/v1
+kind: ProjectNetworkPolicy
+metadata:
+  name: allow-p15-intra-project-ingress
+  namespace: test-project # kpt-set: ${namespace}
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+    networking.gdc.goog/step-order: "1-before-dep-disable"
+spec:
+  policyType: Ingress
   subject:
     subjectType: UserWorkload
     userWorkloadSelector:
@@ -61,26 +99,7 @@ spec:
           protocol: TCP
         - port: 8081
           protocol: TCP
-        - port: 9090
-          protocol: TCP
-        - port: 9091
-          protocol: TCP
-  egress:
-    - to:
-        - projectSelector:
-            projects:
-              matchNames:
-                - test-project # kpt-set: ${namespace}
-      ports:
-        - port: 443
-          protocol: TCP
-        - port: 5432
-          protocol: TCP
-        - port: 6443
-          protocol: TCP
-        - port: 8080
-          protocol: TCP
-        - port: 8081
+        - port: 8088
           protocol: TCP
         - port: 9090
           protocol: TCP

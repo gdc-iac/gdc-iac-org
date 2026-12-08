@@ -1,0 +1,326 @@
+{{/*
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+*/ -}}
+{{- $quotas := .Values.quotas | default dict -}}
+{{- if and .Values.apps.enabled $quotas.enabled }}
+{{- $ns := include "p15-job-orchestrator.namespace" . -}}
+{{- $registry := include "p15-job-orchestrator.registry" . -}}
+{{- $dash := $quotas.dashboard | default dict -}}
+{{- $replicas := default 2 $dash.replicas -}}
+{{- $imageRepo := default "p15-project-quota-job" $dash.imageRepository -}}
+{{- $imageTag := default "v1.0.0" $dash.imageTag -}}
+{{- $saName := default "p15-ao-worker-sa" $dash.serviceAccountName -}}
+{{- $cookieSecret := default "p15-dashboard-cookie-secret" $dash.cookieSecretName -}}
+{{- $cacheTtl := 20 -}}
+{{- if hasKey $dash "cacheTtlSeconds" -}}
+{{- $cacheTtl = $dash.cacheTtlSeconds -}}
+{{- end -}}
+{{- $metricsPort := 9091 -}}
+{{- if hasKey $dash "metricsPort" -}}
+{{- $metricsPort = $dash.metricsPort -}}
+{{- end -}}
+{{- $createTiers := true -}}
+{{- if hasKey $quotas "createDefaultTiers" -}}
+{{- $createTiers = $quotas.createDefaultTiers -}}
+{{- end -}}
+{{- $jobId := default "pa-project-quota-audit-15m" $quotas.jobId -}}
+{{- $gw := .Values.gateway | default dict -}}
+{{- $allowedNs := $gw.adminAllowedNamespaces | default (list "gdc-gateway-system" "platform-admin") -}}
+{{- $corsRaw := $dash.corsAllowedOrigins -}}
+{{- $corsCsv := "" -}}
+{{- if kindIs "string" $corsRaw -}}
+{{- $corsCsv = $corsRaw -}}
+{{- else if $corsRaw -}}
+{{- $corsCsv = join "," $corsRaw -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: p15-project-quota-dashboard
+  namespace: {{ $ns }}
+  labels:
+    app: p15-project-quota-dashboard
+    app.kubernetes.io/name: p15-project-quota-dashboard
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $replicas }}
+  selector:
+    matchLabels:
+      app: p15-project-quota-dashboard
+  template:
+    metadata:
+      labels:
+        app: p15-project-quota-dashboard
+        app.kubernetes.io/name: p15-project-quota-dashboard
+        {{- include "p15-job-orchestrator.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $saName }}
+      automountServiceAccountToken: true
+      {{- include "p15-job-orchestrator.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: quota-dashboard
+          image: {{ printf "%s/%s:%s" (trimSuffix "/" $registry) $imageRepo $imageTag | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-m", "p15_jobs.dashboard"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            {{- if gt (int $metricsPort) 0 }}
+            - name: metrics
+              containerPort: {{ int $metricsPort }}
+              protocol: TCP
+            {{- end }}
+          envFrom:
+            - configMapRef:
+                name: p15-job-manager-config
+                optional: true
+            - secretRef:
+                name: p15-s3-credentials
+                optional: true
+          env:
+            - name: PORT
+              value: "8080"
+            - name: METRICS_PORT
+              value: {{ int $metricsPort | toString | quote }}
+            - name: REQUIRE_OIDC_AUTH
+              value: "true"
+            - name: COOKIE_SECURE
+              value: {{ .Values.auth.cookieSecure | toString | quote }}
+            - name: ALLOW_UNSCOPED_DEFAULT_NS_ROLES
+              value: "false"
+            - name: DASHBOARD_CACHE_TTL_SECONDS
+              value: {{ int $cacheTtl | toString | quote }}
+            - name: QUOTA_JOB_ID
+              value: {{ $jobId | quote }}
+            {{- if $corsCsv }}
+            - name: CORS_ALLOWED_ORIGINS
+              value: {{ $corsCsv | quote }}
+            {{- end }}
+            - name: DASHBOARD_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $cookieSecret }}
+                  key: DASHBOARD_COOKIE_SECRET
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: gdc-certs
+              mountPath: /etc/gdc-certs
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: gdc-certs
+          secret:
+            secretName: gdc-ca-bundle
+            optional: true
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: p15-project-quota-dashboard-pdb
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: p15-project-quota-dashboard
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: p15-project-quota-dashboard
+  namespace: {{ $ns }}
+  labels:
+    app: p15-project-quota-dashboard
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    app: p15-project-quota-dashboard
+  ports:
+    - name: http
+      port: 8088
+      targetPort: 8080
+      protocol: TCP
+    {{- if gt (int $metricsPort) 0 }}
+    - name: metrics
+      port: {{ int $metricsPort }}
+      targetPort: {{ int $metricsPort }}
+      protocol: TCP
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: p15-quota-dashboard-ingress
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: p15-project-quota-dashboard
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+        {{- range $srcNs := $allowedNs }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $srcNs }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 8080
+    {{- if gt (int $metricsPort) 0 }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: platform-obs
+      ports:
+        - protocol: TCP
+          port: {{ int $metricsPort }}
+    {{- end }}
+{{- if $createTiers }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: p15-quota-tiers
+  namespace: {{ $ns }}
+  labels:
+    p15.gdc.goog/quota-managed: "true"
+    p15.gdc.goog/quota-tiers: "true"
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+data:
+  tiers.json: |
+    {
+      "tiers": {
+        "tier-s": {
+          "enforcement_tier": "nonprod-audit",
+          "breach_action": "alert-only",
+          "warn_pct": 85,
+          "critical_pct": 95,
+          "plane1_k8s_resource_quota": {
+            "requests.cpu": "2",
+            "requests.memory": "4Gi",
+            "pods": "15"
+          },
+          "plane2_caps": {
+            "max_vm_vcpu": 8,
+            "max_vm_ram_gi": 32,
+            "max_disk_gib": 512,
+            "max_db_clusters": 1,
+            "max_db_vcpu": 2,
+            "max_cluster_nodes": 3,
+            "max_buckets": 2
+          },
+          "gemini_rpm_cap": 30,
+          "harbor_storage_gb": 50
+        },
+        "tier-m": {
+          "enforcement_tier": "prod-mr-only",
+          "breach_action": "gitops-mr-export",
+          "warn_pct": 80,
+          "critical_pct": 95,
+          "plane1_k8s_resource_quota": {
+            "requests.cpu": "8",
+            "requests.memory": "16Gi",
+            "pods": "40"
+          },
+          "plane2_caps": {
+            "max_vm_vcpu": 16,
+            "max_vm_ram_gi": 64,
+            "max_disk_gib": 1024,
+            "max_db_clusters": 2,
+            "max_db_vcpu": 8,
+            "max_cluster_nodes": 6,
+            "max_buckets": 4
+          },
+          "gemini_rpm_cap": 120,
+          "harbor_storage_gb": 250
+        },
+        "tier-l": {
+          "enforcement_tier": "prod-mr-only",
+          "breach_action": "block-ci-and-mr",
+          "warn_pct": 80,
+          "critical_pct": 95,
+          "plane1_k8s_resource_quota": {
+            "requests.cpu": "16",
+            "requests.memory": "64Gi",
+            "pods": "80"
+          },
+          "plane2_caps": {
+            "max_vm_vcpu": 64,
+            "max_vm_ram_gi": 256,
+            "max_disk_gib": 4096,
+            "max_db_clusters": 4,
+            "max_db_vcpu": 16,
+            "max_cluster_nodes": 12,
+            "max_buckets": 10
+          },
+          "gemini_rpm_cap": 300,
+          "harbor_storage_gb": 1000
+        }
+      }
+    }
+{{- end }}
+{{- end }}

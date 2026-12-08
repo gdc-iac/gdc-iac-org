@@ -33,16 +33,14 @@
 #     name: p15-ao-standard-cluster-user
 #     namespace: test-project
 #   spec:
-#     clusterSelector:
-#       matchNames:
-#         - name: p15-standard-jobs-cluster
 #     roleRef:
-#       apiGroup: iam.gdc.goog/v1
-#       kind: ClusterRole
-#       name: standard-cluster-developer
+#       apiGroup: iam.gdc.goog
+#       kind: StandardClusterRole
+#       name: cluster-admin # or a least-privilege StandardClusterRole such as namespace-admin
 #     subjects:
-#       - kind: Group
-#         name: ao-job-operator-my-gdc-project
+#       - apiGroup: rbac.authorization.k8s.io
+#         kind: Group
+#         name: idpprefix-ao-job-operator-test-project
 # ==============================================================================
 apiVersion: cluster.gdc.goog/v1
 kind: Cluster
@@ -51,7 +49,7 @@ metadata:
   namespace: test-project # kpt-set: ${namespace}
   labels:
     app.kubernetes.io/part-of: p15-job-orchestrator
-    project: my-gdc-project
+    project: test-project
 spec:
   clusterNetwork:
     podCIDRSize: 21

@@ -19,6 +19,14 @@
 {{- $projectId := include "p15-job-orchestrator.projectId" . -}}
 {{- $globalCfg := $gdc.global | default dict -}}
 {{- $zonalCfg := $gdc.zonal | default dict -}}
+{{- $obsCfg := $gdc.observability | default dict -}}
+{{- $engine := .Values.engine | default dict -}}
+{{- $engineMode := $engine.mode | default "argo" -}}
+{{- $quotas := .Values.quotas | default dict -}}
+{{- $quotasEnabled := false -}}
+{{- if hasKey $quotas "enabled" -}}
+  {{- $quotasEnabled = $quotas.enabled -}}
+{{- end -}}
 {{- $renderGlobal := true -}}
 {{- if hasKey $globalCfg "enabled" -}}
   {{- $renderGlobal = $globalCfg.enabled -}}
@@ -26,6 +34,10 @@
 {{- $renderZonal := true -}}
 {{- if hasKey $zonalCfg "enabled" -}}
   {{- $renderZonal = $zonalCfg.enabled -}}
+{{- end -}}
+{{- $obsEnabled := true -}}
+{{- if hasKey $obsCfg "enabled" -}}
+  {{- $obsEnabled = $obsCfg.enabled -}}
 {{- end -}}
 {{- $db := $gdc.db | default dict -}}
 {{- $dbName := $db.name | default "p15-jobs-db" -}}
@@ -57,7 +69,7 @@
 {{- $storage := .Values.storage | default dict -}}
 {{- $bucketName := $storage.bucketName | default "p15-jobs-ledger" -}}
 {{- $s3Region := $storage.s3Region | default "zone1" -}}
-{{- $retentionDays := $storage.retentionDays | default 400 -}}
+{{- $retentionDays := $storage.retentionDays | default 30 -}}
 
 {{- if $renderGlobal }}
 # ==============================================================================
@@ -81,7 +93,7 @@ metadata:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 spec:
   roleRef:
-    apiGroup: iam.global.gdc.goog/v1
+    apiGroup: iam.global.gdc.goog
     kind: IAMRole
     name: project-bucket-object-admin
   subjects:
@@ -97,13 +109,9 @@ metadata:
   labels:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 spec:
+  policyType: Egress
   subject:
     subjectType: UserWorkload
-    userWorkloadSelector:
-      labelSelector:
-        workloads:
-          matchLabels:
-            app.kubernetes.io/part-of: p15-job-orchestrator
   egress:
     - to:
         - projectSelector:
@@ -121,15 +129,58 @@ spec:
           protocol: TCP
         - port: 8081
           protocol: TCP
+        - port: 8088
+          protocol: TCP
+        - port: 9090
+          protocol: TCP
+        - port: 9091
+          protocol: TCP
 ---
 apiVersion: networking.global.gdc.goog/v1
 kind: ProjectNetworkPolicy
 metadata:
-  name: p15-cross-project-observability
+  name: p15-intra-project-ingress
   namespace: {{ $projectId }}
   labels:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 spec:
+  policyType: Ingress
+  subject:
+    subjectType: UserWorkload
+    userWorkloadSelector:
+      labelSelector:
+        workloads:
+          matchLabels:
+            app.kubernetes.io/part-of: p15-job-orchestrator
+  ingress:
+    - from:
+        - projectSelector:
+            projects:
+              matchNames:
+                - {{ $projectId | quote }}
+      ports:
+        - port: 5432
+          protocol: TCP
+        - port: 8080
+          protocol: TCP
+        - port: 8081
+          protocol: TCP
+        - port: 8088
+          protocol: TCP
+        - port: 9090
+          protocol: TCP
+        - port: 9091
+          protocol: TCP
+---
+apiVersion: networking.global.gdc.goog/v1
+kind: ProjectNetworkPolicy
+metadata:
+  name: p15-cross-project-observability-egress
+  namespace: {{ $projectId }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  policyType: Egress
   subject:
     subjectType: UserWorkload
     userWorkloadSelector:
@@ -143,6 +194,14 @@ spec:
             projects:
               matchNames:
                 - "platform-obs"
+      ports:
+        - port: 443
+          protocol: TCP
+        - port: 8080
+          protocol: TCP
+        - port: 9090
+          protocol: TCP
+    - to:
         - projectSelector:
             projects:
               matchNames:
@@ -154,8 +213,23 @@ spec:
           protocol: TCP
         - port: 8080
           protocol: TCP
-        - port: 9090
-          protocol: TCP
+---
+apiVersion: networking.global.gdc.goog/v1
+kind: ProjectNetworkPolicy
+metadata:
+  name: p15-cross-project-observability-ingress
+  namespace: {{ $projectId }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  policyType: Ingress
+  subject:
+    subjectType: UserWorkload
+    userWorkloadSelector:
+      labelSelector:
+        workloads:
+          matchLabels:
+            app.kubernetes.io/part-of: p15-job-orchestrator
   ingress:
     - from:
         - projectSelector:
@@ -175,7 +249,7 @@ spec:
 
 {{- if $renderZonal }}
 # ==============================================================================
-# Zonal Management API (`MANAGEMENT_KUBECONFIG` — DBCluster, BackupPlan, Bucket)
+# Zonal Management API (`MANAGEMENT_KUBECONFIG` — DBCluster, BackupPlan, Bucket, Observability)
 # ==============================================================================
 {{- if $createSecret }}
 apiVersion: v1
@@ -250,6 +324,205 @@ spec:
       enableCorsPolicy: false
     lockingPolicy:
       defaultObjectRetentionDays: {{ $retentionDays }}
+{{- if $obsEnabled }}
+---
+apiVersion: monitoring.gdc.goog/v1
+kind: MonitoringTarget
+metadata:
+  name: p15-job-manager-metrics
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app: p15-job-manager
+  podMetricsEndpoints:
+    port:
+      value: 9091
+    path:
+      value: /metrics
+    scheme:
+      value: http
+    scrapeInterval: 30s
+{{- if eq $engineMode "argo" }}
+---
+apiVersion: monitoring.gdc.goog/v1
+kind: MonitoringTarget
+metadata:
+  name: p15-argo-workflow-controller-metrics
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app: workflow-controller
+  podMetricsEndpoints:
+    port:
+      value: 9090
+    path:
+      value: /metrics
+    scheme:
+      value: http
+    scrapeInterval: 30s
+{{- end }}
+{{- if $quotasEnabled }}
+---
+apiVersion: monitoring.gdc.goog/v1
+kind: MonitoringTarget
+metadata:
+  name: p15-project-quota-dashboard-metrics
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app: p15-project-quota-dashboard
+  podMetricsEndpoints:
+    port:
+      value: 9091
+    path:
+      value: /metrics
+    scheme:
+      value: http
+    scrapeInterval: 30s
+{{- end }}
+---
+apiVersion: monitoring.gdc.goog/v1
+kind: MonitoringRule
+metadata:
+  name: p15-job-orchestrator-alerts
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  interval: 30s
+  limit: 0
+  alertRules:
+    - alert: P15JobManagerDeadMansSwitch
+      expr: absent(gdc_job_last_success_timestamp_seconds) == 1
+      for: 15m
+      labels:
+        severity: critical
+        code: P15_DEAD_MANS_SWITCH
+        resource: p15-job-manager
+      annotations:
+        summary: "p15-job-manager telemetry missing for 15m (Missing-Heartbeat)"
+        description: "No gdc_job_last_success_timestamp_seconds series scraped in namespace {{ $ns }} for 15 minutes."
+    - alert: P15JobSLAExceeded
+      expr: (time() - gdc_job_last_success_timestamp_seconds) > 1800 or increase(gdc_job_runs_total{status="TimedOut"}[15m]) > 0
+      for: 5m
+      labels:
+        severity: warning
+        code: P15_JOB_SLA_EXCEEDED
+        resource: p15-scheduled-job
+      annotations:
+        summary: "Scheduled job exceeded configured freshness or execution SLA"
+        description: "Job {{ `{{ $labels.job_id }}` }} in namespace {{ `{{ $labels.namespace }}` }} breached its SLA window or timed out."
+    - alert: P15CircuitBreakerOpen
+      expr: gdc_job_circuit_breaker_open == 1
+      for: 1m
+      labels:
+        severity: critical
+        code: P15_CIRCUIT_BREAKER_OPEN
+        resource: p15-self-healing-guardrail
+      annotations:
+        summary: "Job self-healing or GitOps conflict circuit breaker tripped"
+        description: "Circuit breaker is OPEN for job {{ `{{ $labels.job_id }}` }} in namespace {{ `{{ $labels.namespace }}` }}."
+    - alert: P15NotificationDeadLetter
+      expr: increase(gdc_job_notification_dead_letter_total[10m]) > 0
+      for: 2m
+      labels:
+        severity: warning
+        code: P15_NOTIFICATION_DEAD_LETTER
+        resource: p15-notification-outbox
+      annotations:
+        summary: "Transactional notification outbox message moved to dead_letter"
+        description: "Notification delivery exhausted retries for sink {{ `{{ $labels.sink_name }}` }}."
+{{- if $quotasEnabled }}
+    - alert: P15QuotaDashboardShardStale
+      expr: max by (shard) (p15_quota_dashboard_shard_age_seconds) > 2700
+      for: 5m
+      labels:
+        severity: warning
+        code: P15_QUOTA_DASHBOARD_SHARD_STALE
+        resource: p15-project-quota-dashboard
+      annotations:
+        summary: "Quota dashboard shard snapshot is older than 45 minutes"
+        description: "Inspect shard audit schedule and latest.json pointer freshness for the flagged shard."
+    - alert: P15QuotaDashboardAuthDenialSpike
+      expr: sum(increase(p15_quota_dashboard_auth_denials_total[15m])) > 25
+      for: 2m
+      labels:
+        severity: warning
+        code: P15_QUOTA_DASHBOARD_AUTH_DENIALS
+        resource: p15-project-quota-dashboard
+      annotations:
+        summary: "Elevated authentication or CORS denials on p15-project-quota-dashboard"
+        description: "Check OIDC JWKS reachability, expired client tokens, or CORS_ALLOWED_ORIGINS."
+{{- end }}
+---
+apiVersion: logging.gdc.goog/v1
+kind: LoggingTarget
+metadata:
+  name: p15-job-orchestrator-logs
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchPodNames:
+      - p15-job-manager
+      - workflow-controller
+      - argo-server
+      - p15-project-quota-dashboard
+      - p15-
+  parser: json
+  logAccessLevel: ao
+  serviceName: p15-job-orchestrator
+  additionalFields:
+    app: p15-job-manager
+    component: job-orchestrator
+---
+apiVersion: logging.gdc.goog/v1
+kind: LoggingRule
+metadata:
+  name: p15-job-orchestrator-log-alerts
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  source: operational
+  interval: 1m
+  alertRules:
+    - alert: P15CriticalEnforcementEscalation
+      expr: |
+        sum by (namespace) (
+          count_over_time({namespace="{{ $ns }}", app="p15-job-manager"} |= "CRITICAL_ENFORCEMENT_ESCALATION" [5m])
+        ) > 0
+      for: 0m
+      labels:
+        severity: critical
+        code: P15_CRITICAL_ENFORCEMENT_ESCALATION
+        resource: p15-enforcement-engine
+      annotations:
+        summary: "Critical compliance enforcement escalation logged by p15-job-manager"
+        description: "Structured event CRITICAL_ENFORCEMENT_ESCALATION detected in namespace {{ `{{ $labels.namespace }}` }}."
+    - alert: P15RemediationTOCTOUConflict
+      expr: |
+        sum by (namespace) (
+          count_over_time({namespace="{{ $ns }}", app="p15-job-manager"} |= "TOCTOU_CONFLICT" [5m])
+        ) > 0
+      for: 0m
+      labels:
+        severity: warning
+        code: P15_TOCTOU_CONFLICT
+        resource: p15-hitl-approval-gate
+      annotations:
+        summary: "HITL remediation blocked due to TOCTOU resourceVersion/digest drift"
+        description: "Target KRM resource mutated between finding snapshot and operator approval (409 Conflict)."
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -263,15 +536,48 @@ data:
     global:
       resolve_timeout: 5m
     route:
-      receiver: 'gdc-generic-webhook'
-      group_by: ['alertname', 'namespace', 'job_name']
+      receiver: 'airgap-generic-webhook'
+      group_by: ['alertname', 'namespace', 'code', 'resource']
       group_wait: 30s
       group_interval: 5m
       repeat_interval: 4h
     receivers:
-      - name: 'gdc-generic-webhook'
+      - name: 'airgap-generic-webhook'
         webhook_configs:
-          - url: 'https://webhooks.gdc.local/alertmanager'
+          - url: 'https://webhook-sink.internal.gdc.local/api/v1/alerts'
             send_resolved: true
+            http_config:
+              authorization:
+                type: Bearer
+                credentials_file: /etc/alertmanager/secrets/webhook-token
+              tls_config:
+                ca_file: /etc/gdc-certs/ca.crt
+                insecure_skip_verify: false
+---
+apiVersion: observability.gdc.goog/v1
+kind: ObservabilityPipeline
+metadata:
+  name: p15-observability-pipeline
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+spec:
+  alerting:
+    alertmanagerConfig: p15-alertmanager-config
+    volumes:
+      - name: gdc-ca-bundle
+        secret:
+          secretName: gdc-ca-bundle
+      - name: alertmanager-sink-secrets
+        secret:
+          secretName: p15-alertmanager-secrets
+    volumeMounts:
+      - name: gdc-ca-bundle
+        mountPath: /etc/gdc-certs
+        readOnly: true
+      - name: alertmanager-sink-secrets
+        mountPath: /etc/alertmanager/secrets
+        readOnly: true
+{{- end }}
 {{- end }}
 {{- end }}

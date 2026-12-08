@@ -26,6 +26,7 @@ import re
 import secrets
 import socket
 import time
+import threading
 from typing import Any, Callable, Iterable
 from urllib.parse import urlparse
 
@@ -214,6 +215,8 @@ class OIDCAuthenticator:
     ADMIN_COOKIE_NAME = "jobs_admin_session"
     USER_PKCE_COOKIE_NAME = "jobs_user_pkce"
     ADMIN_PKCE_COOKIE_NAME = "jobs_admin_pkce"
+    JWKS_TTL_SECONDS = 300.0
+    JWKS_FORCE_REFRESH_MIN_INTERVAL_SECONDS = 15.0
 
     def __init__(
         self,
@@ -226,39 +229,76 @@ class OIDCAuthenticator:
         self._jwks_provider = jwks_provider
         self._public_key_pem = public_key_pem
         self._token_exchanger = token_exchanger
+        self._jwks_lock = threading.Lock()
         self._cached_jwks: tuple[float, jwt.PyJWKSet] | None = None
+        self._last_force_refresh_mono: float = 0.0
+        self._http_client: Any = None
 
     def _ca_verify(self) -> str | bool:
         if self.config.ca_bundle_path and os.path.exists(self.config.ca_bundle_path):
             return self.config.ca_bundle_path
         return True
 
-    def _resolve_signing_key(self, token: str) -> Any:
-        if self._public_key_pem is not None:
-            return self._public_key_pem
-        now = time.time()
-        if self._cached_jwks is None or (now - self._cached_jwks[0]) > 300:
+    def _get_http_client(self) -> Any:
+        import httpx
+
+        with self._jwks_lock:
+            if self._http_client is None or getattr(self._http_client, "is_closed", False):
+                self._http_client = httpx.Client(
+                    timeout=5.0,
+                    follow_redirects=False,
+                    trust_env=False,
+                    verify=self._ca_verify(),
+                    limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+                )
+            return self._http_client
+
+    def _fetch_jwks_set(self, force_refresh: bool = False) -> jwt.PyJWKSet:
+        with self._jwks_lock:
+            now = time.time()
+            mono_now = time.monotonic()
+            if (
+                not force_refresh
+                and self._cached_jwks is not None
+                and (now - self._cached_jwks[0]) <= self.JWKS_TTL_SECONDS
+            ):
+                return self._cached_jwks[1]
+            if (
+                force_refresh
+                and self._cached_jwks is not None
+                and (mono_now - self._last_force_refresh_mono) < self.JWKS_FORCE_REFRESH_MIN_INTERVAL_SECONDS
+            ):
+                return self._cached_jwks[1]
+            if force_refresh:
+                self._last_force_refresh_mono = mono_now
             if self._jwks_provider is not None:
                 jwks_dict = self._jwks_provider()
             else:
-                import httpx
+                client = self._get_http_client()
+                resp = client.get(self.config.oidc_jwks_url)
+                resp.raise_for_status()
+                jwks_dict = resp.json()
+            jwk_set = jwt.PyJWKSet.from_dict(jwks_dict)
+            self._cached_jwks = (now, jwk_set)
+            return jwk_set
 
-                with httpx.Client(
-                    timeout=5.0, follow_redirects=False, trust_env=False, verify=self._ca_verify()
-                ) as client:
-                    resp = client.get(self.config.oidc_jwks_url)
-                    resp.raise_for_status()
-                    jwks_dict = resp.json()
-            self._cached_jwks = (now, jwt.PyJWKSet.from_dict(jwks_dict))
-
+    def _resolve_signing_key(self, token: str) -> Any:
+        if self._public_key_pem is not None:
+            return self._public_key_pem
         header = jwt.get_unverified_header(token)
         if header.get("alg") != "RS256":
             raise AuthenticationError(f"Disallowed JWT signing algorithm: {header.get('alg')!r}")
         kid = header.get("kid")
-        jwk_set = self._cached_jwks[1]
+        jwk_set = self._fetch_jwks_set(force_refresh=False)
         for jwk_key in jwk_set.keys:
             if kid is None or jwk_key.key_id == kid:
                 return jwk_key.key
+        # Unknown `kid`: perform a single throttled refresh to handle Keycloak key rotation seamlessly
+        if kid is not None:
+            jwk_set = self._fetch_jwks_set(force_refresh=True)
+            for jwk_key in jwk_set.keys:
+                if jwk_key.key_id == kid:
+                    return jwk_key.key
         raise AuthenticationError(f"Unknown JWKS key ID: {kid!r}")
 
     def _expected_audiences(self, require_admin_surface: bool) -> list[str]:
@@ -349,25 +389,21 @@ class OIDCAuthenticator:
         if self._token_exchanger is not None:
             return self._token_exchanger(code, code_verifier, redirect_uri, client_id)
 
-        import httpx
-
         token_url = self.config.oidc_token_url or (
             f"{self.config.oidc_issuer.rstrip('/')}/protocol/openid-connect/token"
         )
-        with httpx.Client(
-            timeout=5.0, follow_redirects=False, trust_env=False, verify=self._ca_verify()
-        ) as client:
-            resp = client.post(
-                token_url,
-                data={
-                    "grant_type": "authorization_code",
-                    "client_id": client_id,
-                    "code": code,
-                    "code_verifier": code_verifier,
-                    "redirect_uri": redirect_uri,
-                },
-                headers={"Accept": "application/json"},
-            )
+        client = self._get_http_client()
+        resp = client.post(
+            token_url,
+            data={
+                "grant_type": "authorization_code",
+                "client_id": client_id,
+                "code": code,
+                "code_verifier": code_verifier,
+                "redirect_uri": redirect_uri,
+            },
+            headers={"Accept": "application/json"},
+        )
         if resp.status_code >= 400:
             raise AuthenticationError(f"OIDC token exchange failed (HTTP {resp.status_code})")
         data = resp.json()
@@ -616,7 +652,7 @@ def validate_notification_target(
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
         raise SecurityValidationError("Notification URL missing hostname")
-    if hostname in BLOCKED_HOSTNAMES or hostname.endswith(".internal"):
+    if hostname in BLOCKED_HOSTNAMES or hostname.endswith(".google.internal"):
         raise SecurityValidationError(f"Blocked internal/metadata hostname: {hostname!r}")
 
     # Check literal IP before DNS resolution

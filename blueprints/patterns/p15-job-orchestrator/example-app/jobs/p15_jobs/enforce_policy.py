@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Starter Worker 3: `enforce-resource-policy` (3-Tier `audit` -> `hitl-approval` -> `enforce`)."""
+"""Starter Worker 3: `enforce-resource-policy` (read-only in-cluster planner; routes patches via `p15-job-manager`)."""
 
 from __future__ import annotations
 
@@ -19,15 +19,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import ssl
 import sys
 from typing import Any, Callable
 import urllib.parse
 import urllib.request
 
-_COMMON_PARENT = str(Path(__file__).resolve().parents[2])
-if _COMMON_PARENT not in sys.path:
-    sys.path.insert(0, _COMMON_PARENT)
+for _parent in Path(__file__).resolve().parents:
+    if (_parent / "common" / "storage.py").is_file():
+        if str(_parent) not in sys.path:
+            sys.path.insert(0, str(_parent))
+        break
 
 from common.storage import DualModeStorageAdapter  # noqa: E402
 
@@ -37,17 +40,50 @@ REQUIRED_LABELS = {
 }
 SA_TOKEN_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 SA_CA_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+_DNS_1123_LABEL_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 
 
-def _in_cluster_configmap_mutator(res: dict[str, Any], planned_patch: dict[str, Any]) -> None:
-    """Apply an optimistic-locked Kubernetes merge-patch in-cluster when running live."""
+def _resolve_worker_namespace(namespace: str | None) -> str:
+    """Resolve and validate the worker's single target namespace (fail closed on blank/invalid values)."""
+    if namespace is not None:
+        eff_ns = str(namespace).strip()
+    elif "NAMESPACE" in os.environ:
+        eff_ns = os.environ.get("NAMESPACE", "").strip()
+    else:
+        eff_ns = "platform-jobs"
+    if not eff_ns or not _DNS_1123_LABEL_RE.match(eff_ns):
+        raise ValueError(f"Invalid target worker namespace {eff_ns!r}; expected a non-empty DNS-1123 label")
+    return eff_ns
+
+
+def _in_cluster_configmap_mutator(
+    res: dict[str, Any],
+    planned_patch: dict[str, Any],
+    expected_namespace: str | None = None,
+) -> None:
+    """Hardened helper retained strictly for explicit opt-in callers (never auto-wired in-cluster).
+
+    By default, `execute_enforce_resource_policy()` stays strictly read-only in-cluster and emits
+    deterministic `planned_patch` payloads for `p15-job-manager` to apply behind Four-Eyes HITL,
+    TOCTOU `resourceVersion` + SHA-256 verification, and snapshot rollback.
+    """
     k8s_host = os.getenv("KUBERNETES_SERVICE_HOST", "").strip()
     if not k8s_host or not SA_TOKEN_PATH.is_file():
         raise RuntimeError("No mutator configured and in-cluster Kubernetes API credentials are unavailable")
+    if not SA_CA_PATH.is_file():
+        raise RuntimeError(f"In-cluster Kubernetes CA bundle not found at {SA_CA_PATH}")
     k8s_port = os.getenv("KUBERNETES_SERVICE_PORT", "443").strip()
     host_fmt = f"[{k8s_host}]" if ":" in k8s_host else k8s_host
-    ns = str(res["namespace"])
-    name = str(res["name"])
+    ns = str(res.get("namespace") or "").strip()
+    if not ns or not _DNS_1123_LABEL_RE.match(ns):
+        raise ValueError(f"Target resource missing valid DNS-1123 namespace: {ns!r}")
+    if expected_namespace is not None:
+        exp_ns = _resolve_worker_namespace(expected_namespace)
+        if ns != exp_ns:
+            raise ValueError(f"Cross-namespace target {ns!r} rejected (expected {exp_ns!r})")
+    name = str(res.get("name") or "").strip()
+    if not name or "/" in name or ".." in name:
+        raise ValueError(f"Target resource missing valid name: {name!r}")
     kind = str(res.get("kind", "ConfigMap"))
     if kind != "ConfigMap":
         raise RuntimeError(f"Unsupported in-cluster starter worker target kind: {kind!r}")
@@ -101,7 +137,7 @@ def execute_enforce_resource_policy(
     if enforcement_mode not in ("audit", "dry-run", "hitl-approval", "enforce"):
         raise ValueError(f"Invalid enforcement_mode: {enforcement_mode!r}")
 
-    eff_ns = (namespace or os.getenv("NAMESPACE", "platform-jobs")).strip() or "platform-jobs"
+    eff_ns = _resolve_worker_namespace(namespace)
     candidates = resources if resources is not None else [
         {
             "kind": "ConfigMap",
@@ -113,9 +149,10 @@ def execute_enforce_resource_policy(
         }
     ]
 
+    # Starter worker stays strictly read-only in-cluster: never auto-attach a live Kubernetes
+    # PATCH mutator. Emit deterministic planned patches for `p15-job-manager` to apply under
+    # Four-Eyes HITL, TOCTOU SHA-256 verification, and snapshot rollback.
     effective_mutator = mutator
-    if effective_mutator is None and enforcement_mode == "enforce" and os.getenv("KUBERNETES_SERVICE_HOST"):
-        effective_mutator = _in_cluster_configmap_mutator
 
     violations: list[dict[str, Any]] = []
     actions_taken: list[dict[str, Any]] = []
@@ -129,9 +166,21 @@ def execute_enforce_resource_policy(
         rv = str(res.get("resourceVersion", "1"))
         planned_patch = {"metadata": {"labels": missing}}
         digest = _patch_digest(planned_patch, rv)
-        ns = str(res.get("namespace") or eff_ns)
-        kind = str(res.get("kind", "ConfigMap"))
-        name = str(res.get("name", "unknown"))
+        raw_res_ns = res.get("namespace")
+        if raw_res_ns is None or (isinstance(raw_res_ns, str) and not raw_res_ns.strip()):
+            ns = eff_ns
+        else:
+            ns = str(raw_res_ns).strip()
+            if not _DNS_1123_LABEL_RE.match(ns):
+                raise ValueError(f"Invalid target resource namespace {ns!r}; expected a DNS-1123 label")
+            if ns != eff_ns:
+                raise ValueError(
+                    f"Cross-namespace target resource namespace {ns!r} rejected by worker scoped to {eff_ns!r}"
+                )
+        kind = str(res.get("kind") or "ConfigMap").strip() or "ConfigMap"
+        name = str(res.get("name") or "").strip()
+        if not name or "/" in name or ".." in name:
+            raise ValueError(f"Invalid target resource name {name!r}")
 
         snap_uri = ""
         if enforcement_mode in ("dry-run", "hitl-approval", "enforce"):
@@ -148,14 +197,16 @@ def execute_enforce_resource_policy(
             "planned_patch": planned_patch,
             "planned_patch_sha256": digest,
             "snapshot_uri": snap_uri,
+            "remediation_channel": "job-manager",
         }
         violations.append(violation_entry)
 
         if enforcement_mode == "enforce" and len(actions_taken) < max_actions_per_run:
             if effective_mutator is None:
-                # Never claim an action was executed if no mutator was provided or available
+                # Read-only in-cluster: patches execute exclusively through `p15-job-manager`.
                 continue
-            effective_mutator(res, planned_patch)
+            scoped_res = {**res, "kind": kind, "namespace": ns, "name": name}
+            effective_mutator(scoped_res, planned_patch)
             actions_taken.append(
                 {
                     "target": f"{kind}/{ns}/{name}",

@@ -30,7 +30,7 @@ Usage: ./scripts/build.sh [OPTIONS]
 Build and optionally push Pattern 15 (p15-job-orchestrator) container images:
   - p15-job-manager:${TAG}
   - p15-reference-worker:${TAG}
-  - p15-mock-notifier:${TAG}  (GKE Stepping-Stone notification verification sink)
+  - p15-project-quota-job:${TAG}  (when examples/per-project-resource-quotas is present)
 
 Note: Stages shared modules from example-app/common/ into each service build
 context prior to invoking 'docker build --platform ${PLATFORM}'.
@@ -95,7 +95,7 @@ PATTERN_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 JOB_MANAGER_IMAGE="${REGISTRY_HOST}/p15-job-manager:${TAG}"
 WORKER_IMAGE="${REGISTRY_HOST}/p15-reference-worker:${TAG}"
-MOCK_NOTIFIER_IMAGE="${REGISTRY_HOST}/p15-mock-notifier:${TAG}"
+QUOTA_JOB_IMAGE="${REGISTRY_HOST}/p15-project-quota-job:${TAG}"
 
 echo "=================================================================="
 echo " Building Pattern 15 (p15-job-orchestrator) Container Images"
@@ -109,7 +109,6 @@ echo "=================================================================="
 for target_ctx in \
   "${PATTERN_DIR}/example-app/job-manager" \
   "${PATTERN_DIR}/example-app/jobs" \
-  "${PATTERN_DIR}/example-app/mock-notifier" \
   "${PATTERN_DIR}/examples/custom-job-inventory" \
   "${PATTERN_DIR}/examples/per-project-resource-quotas"; do
   if [[ -d "${target_ctx}" ]]; then
@@ -126,13 +125,14 @@ echo "[2/3] Building ${WORKER_IMAGE}..."
 docker build --platform "${PLATFORM}" -t "${WORKER_IMAGE}" "${PATTERN_DIR}/example-app/jobs"
 
 IMAGES_TO_SAVE=("${JOB_MANAGER_IMAGE}" "${WORKER_IMAGE}")
-if [[ -d "${PATTERN_DIR}/example-app/mock-notifier" ]]; then
-  echo "[3/3] Building ${MOCK_NOTIFIER_IMAGE}..."
-  docker build --platform "${PLATFORM}" -t "${MOCK_NOTIFIER_IMAGE}" "${PATTERN_DIR}/example-app/mock-notifier"
-  IMAGES_TO_SAVE+=("${MOCK_NOTIFIER_IMAGE}")
+if [[ -f "${PATTERN_DIR}/examples/per-project-resource-quotas/Dockerfile" ]]; then
+  echo "[3/3] Building ${QUOTA_JOB_IMAGE}..."
+  docker build --platform "${PLATFORM}" -t "${QUOTA_JOB_IMAGE}" "${PATTERN_DIR}/examples/per-project-resource-quotas"
+  IMAGES_TO_SAVE+=("${QUOTA_JOB_IMAGE}")
 else
-  echo "[3/3] Skipping p15-mock-notifier (excluded from GDC-ag production staging)."
+  echo "[3/3] Skipping p15-project-quota-job (examples/per-project-resource-quotas not present)."
 fi
+
 
 if [[ "${NO_PUSH}" == "false" ]]; then
   echo "Pushing images to ${REGISTRY_HOST}..."

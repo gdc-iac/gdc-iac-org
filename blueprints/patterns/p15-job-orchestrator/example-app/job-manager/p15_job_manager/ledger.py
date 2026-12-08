@@ -158,6 +158,26 @@ CREATE TABLE IF NOT EXISTS notification_sinks (
     enabled                 INTEGER NOT NULL DEFAULT 1,
     updated_at              TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS platform_state (
+    state_key               TEXT PRIMARY KEY,
+    state_json              TEXT NOT NULL DEFAULT '{}',
+    updated_at              TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_runs_active
+    ON job_runs (status, started_at DESC)
+    WHERE status IN ('Pending', 'Running');
+
+CREATE INDEX IF NOT EXISTS idx_job_runs_ns_started
+    ON job_runs (namespace, started_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_enforcement_findings_ns_created
+    ON enforcement_findings (namespace, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_notification_outbox_dedup
+    ON notification_outbox (dedup_key, sink_name, created_at DESC)
+    WHERE status = 'delivered';
 """
 
 
@@ -193,17 +213,19 @@ class LedgerStore:
     KEEPALIVES_IDLE = 15
     KEEPALIVES_INTERVAL = 5
     KEEPALIVES_COUNT = 3
+    PRE_PING_IDLE_SECONDS = 15.0
 
     def __init__(self, config: ControlPlaneConfig) -> None:
         self.config = config
         self._lock = threading.RLock()
         self._pg_pool: Any = None
+        self._pg_conn_last_used: dict[int, float] = {}
         self._sqlite_conn: sqlite3.Connection | None = None
         self.backend = "postgres" if (config.db_dsn or config.db_host) else "sqlite"
 
-        # Runtime PA governance state (persisted in memory + exported via Admin API)
-        self.emergency_pause_all: bool = False
-        self.namespace_quotas: dict[str, dict[str, int]] = {}
+        # Runtime PA governance state (DB-backed in `platform_state` for HA replica consistency)
+        self._emergency_pause_all: bool = False
+        self._namespace_quotas: dict[str, dict[str, int]] = {}
         self.registered_sinks: dict[str, dict[str, Any]] = {
             "portal-default": {
                 "name": "portal-default",
@@ -223,6 +245,65 @@ class LedgerStore:
             }
         }
         self._init_backend()
+
+    @property
+    def emergency_pause_all(self) -> bool:
+        val = self._get_platform_state("emergency_pause_all")
+        if isinstance(val, dict) and "paused" in val:
+            self._emergency_pause_all = bool(val["paused"])
+        return self._emergency_pause_all
+
+    @emergency_pause_all.setter
+    def emergency_pause_all(self, paused: bool) -> None:
+        self._emergency_pause_all = bool(paused)
+        self._set_platform_state("emergency_pause_all", {"paused": self._emergency_pause_all})
+
+    @property
+    def namespace_quotas(self) -> dict[str, dict[str, int]]:
+        val = self._get_platform_state("namespace_quotas")
+        if isinstance(val, dict):
+            self._namespace_quotas = {str(k): dict(v) for k, v in val.items() if isinstance(v, dict)}
+        return self._namespace_quotas
+
+    @namespace_quotas.setter
+    def namespace_quotas(self, quotas: dict[str, dict[str, int]]) -> None:
+        self._namespace_quotas = {str(k): dict(v) for k, v in quotas.items()}
+        self._set_platform_state("namespace_quotas", self._namespace_quotas)
+
+    def set_namespace_quota(self, namespace: str, quota: dict[str, int]) -> dict[str, int]:
+        quotas = self.namespace_quotas
+        quotas[namespace] = dict(quota)
+        self.namespace_quotas = quotas
+        return quotas[namespace]
+
+    def _get_platform_state(self, state_key: str) -> Any:
+        try:
+            tbl = self._table("platform_state")
+            row = self._exec(f"SELECT state_json FROM {tbl} WHERE state_key = ?", (state_key,), fetch="one")
+            if row is None:
+                return None
+            return _json_loads_safe(row.get("state_json"), None)
+        except Exception:
+            return None
+
+    def _set_platform_state(self, state_key: str, state_obj: Any) -> None:
+        tbl = self._table("platform_state")
+        now = _utc_now_iso()
+        sql = f"""
+        INSERT INTO {tbl} (state_key, state_json, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT (state_key) DO UPDATE SET
+            state_json = EXCLUDED.state_json,
+            updated_at = EXCLUDED.updated_at
+        """
+        self._exec(sql, (state_key, json.dumps(state_obj, sort_keys=True), now))
+
+    def set_all_jobs_suspended(self, suspended: bool) -> None:
+        """Bulk-update `suspended` flag for all registered schedules in a single atomic SQL statement."""
+        tbl = self._table("job_definitions")
+        now = _utc_now_iso()
+        val = bool(suspended) if self.backend == "postgres" else (1 if suspended else 0)
+        self._exec(f"UPDATE {tbl} SET suspended = ?, updated_at = ?", (val, now))
 
     def _build_pg_kwargs(self) -> dict[str, Any]:
         # Strip ":5432" if projected from GDC DBCluster .status.primary.url (potential-gotchas-on-gdc-ag.md)
@@ -321,29 +402,36 @@ class LedgerStore:
 
     @contextmanager
     def _borrow_pg_conn(self) -> Iterator[Any]:
-        """Borrow a pooled PostgreSQL connection with `SELECT 1` `pool_pre_ping` & jittered retry."""
+        """Borrow a pooled PostgreSQL connection with idle-threshold `pool_pre_ping` & jittered retry."""
         last_exc: Exception | None = None
         for attempt in range(3):
             conn = self._pg_pool.getconn()
+            conn_id = id(conn)
             discard = False
-            try:
-                # pool_pre_ping: detect stale TCP sockets after DBCluster HA failover or maintenance
-                with conn.cursor() as ping_cur:
-                    ping_cur.execute("SELECT 1;")
-            except Exception as exc:
-                last_exc = exc
-                self._pg_pool.putconn(conn, close=True)
-                time.sleep(0.15 * (attempt + 1))
-                continue
+            now_mono = time.monotonic()
+            last_used = self._pg_conn_last_used.get(conn_id, 0.0)
+            if (now_mono - last_used) >= self.PRE_PING_IDLE_SECONDS or getattr(conn, "closed", 0):
+                try:
+                    # pool_pre_ping: detect stale sockets after idle periods or DBCluster HA failover
+                    with conn.cursor() as ping_cur:
+                        ping_cur.execute("SELECT 1;")
+                except Exception as exc:
+                    last_exc = exc
+                    self._pg_conn_last_used.pop(conn_id, None)
+                    self._pg_pool.putconn(conn, close=True)
+                    time.sleep(0.15 * (attempt + 1))
+                    continue
 
             try:
                 yield conn
+                self._pg_conn_last_used[conn_id] = time.monotonic()
                 return
             except Exception:
                 try:
                     conn.rollback()
                 except Exception:
                     discard = True
+                    self._pg_conn_last_used.pop(conn_id, None)
                 raise
             finally:
                 self._pg_pool.putconn(conn, close=discard)
@@ -614,6 +702,16 @@ class LedgerStore:
         tbl = self._table("job_runs")
         return self._hydrate_run(self._exec(f"SELECT * FROM {tbl} WHERE run_id = ?", (run_id,), fetch="one"))
 
+    def list_active_job_runs(self, limit: int = 200) -> list[dict[str, Any]]:
+        """Return currently active (`Pending`/`Running`) runs using `idx_job_runs_active`."""
+        tbl = self._table("job_runs")
+        rows = self._exec(
+            f"SELECT * FROM {tbl} WHERE status IN ('Pending', 'Running') ORDER BY started_at DESC LIMIT ?",
+            (int(limit),),
+            fetch="all",
+        )
+        return [item for r in rows if (item := self._hydrate_run(r)) is not None]
+
     def list_job_runs(
         self,
         job_id: str | None = None,
@@ -735,11 +833,28 @@ class LedgerStore:
                 out[col] = normalize_utc_iso(out[col])
         return out
 
+    def latest_remediated_at(self, target_ref: tuple[str, str, str]) -> str | None:
+        """Return the most recent `remediated_at` UTC ISO timestamp for a target in O(1) via index."""
+        tbl = self._table("enforcement_findings")
+        row = self._exec(
+            f"SELECT remediated_at FROM {tbl} "
+            "WHERE target_kind = ? AND target_namespace = ? AND target_name = ? "
+            "AND status = 'remediated' AND remediated_at IS NOT NULL "
+            "ORDER BY remediated_at DESC LIMIT 1",
+            target_ref,
+            fetch="one",
+        )
+        if not row or not row.get("remediated_at"):
+            return None
+        val = row["remediated_at"]
+        return normalize_utc_iso(val) if isinstance(val, datetime) else str(val)
+
     def list_findings(
         self,
         allowed_namespaces: tuple[str, ...] | None = None,
         status: str | None = None,
         target_ref: tuple[str, str, str] | None = None,
+        limit: int = 500,
     ) -> list[dict[str, Any]]:
         tbl = self._table("enforcement_findings")
         clauses: list[str] = []
@@ -757,8 +872,9 @@ class LedgerStore:
             clauses.append(f"namespace IN ({placeholders})")
             params.extend(allowed_namespaces)
         where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
         rows = self._exec(
-            f"SELECT * FROM {tbl}{where_sql} ORDER BY created_at DESC",
+            f"SELECT * FROM {tbl}{where_sql} ORDER BY created_at DESC LIMIT ?",
             tuple(params),
             fetch="all",
         )
@@ -815,16 +931,20 @@ class LedgerStore:
         assert row is not None
         return row
 
-    def list_approvals(self, job_id: str | None = None) -> list[dict[str, Any]]:
+    def list_approvals(self, job_id: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
         tbl = self._table("remediation_approvals")
         if job_id:
             rows = self._exec(
-                f"SELECT * FROM {tbl} WHERE job_id = ? ORDER BY decided_at DESC",
-                (job_id,),
+                f"SELECT * FROM {tbl} WHERE job_id = ? ORDER BY decided_at DESC LIMIT ?",
+                (job_id, int(limit)),
                 fetch="all",
             )
         else:
-            rows = self._exec(f"SELECT * FROM {tbl} ORDER BY decided_at DESC", fetch="all")
+            rows = self._exec(
+                f"SELECT * FROM {tbl} ORDER BY decided_at DESC LIMIT ?",
+                (int(limit),),
+                fetch="all",
+            )
         return [hydrated for r in rows if (hydrated := self._hydrate_approval(r)) is not None]
 
     # -------------------------------------------------------------------------
