@@ -39,3 +39,6 @@ gdc:
 # User Cluster workload execution gate (Stage 5: 5-workload-factory)
 apps:
   enabled: true
+  # GDC-ag Native Object Storage S3 endpoint (set to "" and s3Region="us-central1" on GCP Stepping-Stone)
+  s3Endpoint: "https://objectstorage.gdc.goog"
+  s3Region: "zone1"

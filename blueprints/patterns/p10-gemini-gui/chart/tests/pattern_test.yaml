@@ -30,6 +30,18 @@ tests:
       - isKind:
           of: Deployment
         documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[1].value
+          value: s3://gemini-gui-files-custom-tenant-proj
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[2].name
+          value: S3_ENDPOINT
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[2].value
+          value: https://objectstorage.gdc.goog
+        documentIndex: 0
       - isKind:
           of: Deployment
         documentIndex: 2

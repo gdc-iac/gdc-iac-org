@@ -63,16 +63,18 @@ spec:
         - name: PROJECT_ID
           value: "PROJECT_ID_PLACEHOLDER" # Placeholder
         - name: INPUT_BUCKET
-          value: "gs://INPUT_BUCKET_PLACEHOLDER" # Placeholder
+          value: "s3://INPUT_BUCKET_PLACEHOLDER" # Placeholder
+        - name: S3_ENDPOINT
+          value: "https://objectstorage.gdc.goog"
+        - name: S3_REGION
+          value: "zone1"
         - name: DATABASE_URL
           valueFrom:
             secretKeyRef:
               name: gemma-client-db-credentials
               key: connection_string
         - name: REGION
-          value: "us-central1"
-        # - name: GEMINI_ENDPOINT
-        #   value: "us-central1-aiplatform.googleapis.com" # Uncomment to override
+          value: "zone1"
         - name: GEMMA_MODEL
           value: "gemma4:26b"
         - name: GATEWAY_URL

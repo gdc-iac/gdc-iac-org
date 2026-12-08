@@ -55,14 +55,20 @@ spec:
         - name: PROJECT_ID
           value: {{ include "p10-gemini-gui.projectId" . }}
         - name: INPUT_BUCKET
-          value: gs://gemini-gui-files-{{ include "p10-gemini-gui.projectId" . }}
+          value: {{ if .Values.apps.s3Endpoint }}s3://gemini-gui-files-{{ include "p10-gemini-gui.projectId" . }}{{ else }}gs://gemini-gui-files-{{ include "p10-gemini-gui.projectId" . }}{{ end }}
+        {{- if .Values.apps.s3Endpoint }}
+        - name: S3_ENDPOINT
+          value: {{ .Values.apps.s3Endpoint | quote }}
+        {{- end }}
+        - name: S3_REGION
+          value: {{ .Values.apps.s3Region | default "zone1" | quote }}
         - name: DATABASE_URL
           valueFrom:
             secretKeyRef:
               name: gemini-gui-db-credentials
               key: connection_string
         - name: REGION
-          value: us-central1
+          value: {{ .Values.apps.s3Region | default "zone1" | quote }}
         - name: GEMINI_MODEL
           value: gemini-2.5-flash
         volumeMounts:

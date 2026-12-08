@@ -216,7 +216,6 @@ Replace the base64 placeholder in `Secret/db-pw-gemini-db` (`echo -n "${DB_ADMIN
 The application requires a specific database schema to store chat history and file metadata.
 
 **Schema Definition:**
-The schema includes three tables: `chats`, `messages`, and `files`. It also requires the `uuid-ossp` extension. You can find the reference SQL definition in `manifests/gcp/postgres-configmap.yaml`.
 
 **For GDC Production (PostgreSQL HA):**
 Connect to your GDC Database Service instance as `dbsadmin` (`PGSSLMODE=verify-ca PGSSLROOTCERT=/tmp/gemini-db-ca.crt psql -h "${DB_HOST}" -p 5432 -U dbsadmin -d postgres`) and run the following SQL commands:

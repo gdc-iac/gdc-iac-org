@@ -36,7 +36,7 @@ spec:
           type: RuntimeDefault
       containers:
       - name: p10-frontend
-        image: us-central1-docker.pkg.dev/test-project/blueprint-images/p10-frontend:latest
+        image: harbor.gdc.local/p10-frontend:latest
         imagePullPolicy: Always
         securityContext:
           allowPrivilegeEscalation: false

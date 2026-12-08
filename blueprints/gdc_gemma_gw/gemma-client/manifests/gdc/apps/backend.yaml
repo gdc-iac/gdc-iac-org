@@ -66,14 +66,18 @@ spec:
         - name: PROJECT_ID
           value: "test-project" # Placeholder
         - name: INPUT_BUCKET
-          value: "gs://gemma-client-files-test-project" # Placeholder
+          value: "s3://gemma-client-files-test-project" # Placeholder
+        - name: S3_ENDPOINT
+          value: "https://objectstorage.gdc.goog"
+        - name: S3_REGION
+          value: "zone1"
         - name: DATABASE_URL
           valueFrom:
             secretKeyRef:
               name: gemma-client-db-credentials
               key: connection_string
         - name: REGION
-          value: "us-central1"
+          value: "zone1"
         - name: GEMMA_MODEL
           value: "gemma4:26b"
         - name: GATEWAY_URL

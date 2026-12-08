@@ -72,20 +72,22 @@ spec:
         - name: PROJECT_ID
           value: {{ $projectId | quote }}
         - name: INPUT_BUCKET
-          value: {{ printf "gs://%s" $bucket | quote }}
+          value: {{ if .Values.apps.s3Endpoint }}{{ printf "s3://%s" $bucket | quote }}{{ else }}{{ printf "gs://%s" $bucket | quote }}{{ end }}
         - name: ENABLE_GCS_UPLOAD
           value: {{ .Values.apps.enableGcsUpload | default "true" | quote }}
         {{- if .Values.apps.s3Endpoint }}
         - name: S3_ENDPOINT
           value: {{ .Values.apps.s3Endpoint | quote }}
         {{- end }}
+        - name: S3_REGION
+          value: {{ .Values.apps.s3Region | default "zone1" | quote }}
         - name: DATABASE_URL
           valueFrom:
             secretKeyRef:
               name: gemma-client-db-credentials
               key: connection_string
         - name: REGION
-          value: us-central1
+          value: {{ .Values.apps.s3Region | default "zone1" | quote }}
         - name: GEMMA_MODEL
           value: gemma4:26b
         - name: GATEWAY_URL

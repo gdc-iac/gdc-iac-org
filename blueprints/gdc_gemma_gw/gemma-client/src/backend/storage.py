@@ -1,6 +1,5 @@
 import os
 from pathlib import Path
-from google.cloud import storage
 from fastapi import UploadFile, HTTPException
 
 INPUT_BUCKET = os.getenv("INPUT_BUCKET", "gemma-client-files-test-project").strip()
@@ -20,6 +19,7 @@ S3_ENDPOINT = (
 AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID", "").strip()
 AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY", "").strip()
 S3_REGION = os.getenv("S3_REGION", os.getenv("REGION", "zone1")).strip()
+S3_CA_BUNDLE = os.getenv("AWS_CA_BUNDLE") or os.getenv("REQUESTS_CA_BUNDLE") or True
 
 s3_client = None
 if ENABLE_GCS_UPLOAD and S3_ENDPOINT:
@@ -32,6 +32,7 @@ if ENABLE_GCS_UPLOAD and S3_ENDPOINT:
             endpoint_url=S3_ENDPOINT,
             aws_access_key_id=AWS_ACCESS_KEY_ID or None,
             aws_secret_access_key=AWS_SECRET_ACCESS_KEY or None,
+            verify=S3_CA_BUNDLE,
             config=Config(signature_version="s3v4", connect_timeout=5, read_timeout=10),
             region_name=S3_REGION,
         )
@@ -39,14 +40,18 @@ if ENABLE_GCS_UPLOAD and S3_ENDPOINT:
         print(f"Warning: Could not initialize GDC S3 Object Storage Client: {e}")
         s3_client = None
 
-# Initialize GCS Client (primary object storage backend on GCP / GKE Workload Identity)
-try:
-    storage_client = (
-        storage.Client() if (ENABLE_GCS_UPLOAD and not s3_client) else None
-    )
-except Exception as e:
-    print(f"Warning: Could not initialize GCS Storage Client: {e}")
-    storage_client = None
+# Initialize optional GCS Client (lazy import — GCP Stepping-Stone only; omitted in GDC-ag production images)
+storage_client = None
+if ENABLE_GCS_UPLOAD and not s3_client:
+    try:
+        from google.cloud import storage as gcs_storage  # type: ignore
+
+        storage_client = gcs_storage.Client()
+    except ImportError:
+        storage_client = None
+    except Exception as e:
+        print(f"Warning: Could not initialize GCS Storage Client: {e}")
+        storage_client = None
 
 
 def _sanitize_segment(name: str) -> str:
@@ -89,7 +94,7 @@ async def upload_file_to_gcs(file: UploadFile, user_id: str, is_shared: bool) ->
                     Body=data,
                     ContentType=file.content_type or "application/octet-stream",
                 )
-                return f"gs://{INPUT_BUCKET}/{blob_name}"
+                return f"s3://{INPUT_BUCKET}/{blob_name}"
             except Exception as e:
                 print(
                     f"Notice: GDC S3 Object Storage upload failed ({e}); using local storage for {blob_name}"

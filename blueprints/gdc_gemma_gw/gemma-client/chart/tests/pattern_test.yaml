@@ -110,6 +110,10 @@ tests:
           of: IAMRoleBinding
         documentIndex: 2
       - equal:
+          path: spec.roleRef.apiGroup
+          value: iam.global.gdc.goog
+        documentIndex: 2
+      - equal:
           path: spec.roleRef.name
           value: project-bucket-object-admin
         documentIndex: 2

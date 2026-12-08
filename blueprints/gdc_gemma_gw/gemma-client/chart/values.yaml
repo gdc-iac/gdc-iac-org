@@ -43,7 +43,9 @@ apps:
   imagePullPolicy: "IfNotPresent"
   inputBucket: ""
   enableGcsUpload: "true"
-  s3Endpoint: ""
+  # GDC-ag Native Object Storage S3 endpoint (set to "" on GCP Stepping-Stone for GCS Workload Identity)
+  s3Endpoint: "https://objectstorage.gdc.goog"
+  s3Region: "zone1"
   enableOidc: "true"
   keycloakUrl: "http://keycloak-svc:8080/auth/realms/gdc-rag-realm"
   gatewayUrl: "http://gemma-gateway/v1"

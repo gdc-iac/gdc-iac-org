@@ -37,7 +37,7 @@ spec:
           type: RuntimeDefault
       containers:
       - name: backend
-        image: us-central1-docker.pkg.dev/test-project/blueprint-images/p10-backend:latest
+        image: harbor.gdc.local/p10-backend:latest
         imagePullPolicy: Always
         securityContext:
           allowPrivilegeEscalation: false
@@ -51,16 +51,20 @@ spec:
         - name: PROJECT_ID
           value: "test-project" # Placeholder
         - name: INPUT_BUCKET
-          value: "gs://gemini-gui-files-test-project" # Placeholder
+          value: "s3://gemini-gui-files-test-project" # Placeholder
+        - name: S3_ENDPOINT
+          value: "https://objectstorage.gdc.goog"
+        - name: S3_REGION
+          value: "zone1"
         - name: DATABASE_URL
           valueFrom:
             secretKeyRef:
               name: gemini-gui-db-credentials
               key: connection_string
         - name: REGION
-          value: "us-central1"
+          value: "zone1"
         # - name: GEMINI_ENDPOINT
-        #   value: "us-central1-aiplatform.googleapis.com" # Uncomment to override
+        #   value: "<GDC_GEMINI_ENDPOINT>" # Uncomment to set GDC-ag Vertex AI / Gemini endpoint
         - name: GEMINI_MODEL
           value: "gemini-2.5-flash"
         - name: ENABLE_OIDC

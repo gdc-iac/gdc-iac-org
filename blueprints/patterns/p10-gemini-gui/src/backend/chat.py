@@ -21,7 +21,7 @@ from storage import get_blob_content
 from models import Message
 
 PROJECT_ID = os.getenv("PROJECT_ID", "test-project")
-REGION = os.getenv("REGION", "us-central1")
+REGION = os.getenv("REGION", "zone1")
 GEMINI_ENDPOINT = os.getenv("GEMINI_ENDPOINT") # Optional override
 
 # Initialize Vertex AI
