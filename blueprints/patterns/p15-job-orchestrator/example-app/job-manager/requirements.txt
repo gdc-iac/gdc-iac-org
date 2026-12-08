@@ -2,7 +2,7 @@ fastapi==0.142.2
 starlette==1.7.0
 uvicorn==0.34.0
 pydantic==2.11.1
-PyJWT[crypto]==2.14.0
+PyJWT[crypto]==2.15.0
 cryptography==50.0.0
 httpx==0.28.1
 psycopg2-binary==2.9.10
