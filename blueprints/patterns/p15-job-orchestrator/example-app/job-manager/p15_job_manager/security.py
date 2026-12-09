@@ -230,6 +230,8 @@ class OIDCAuthenticator:
         self._public_key_pem = public_key_pem
         self._token_exchanger = token_exchanger
         self._jwks_lock = threading.Lock()
+        self._jwks_fetch_lock = threading.Lock()
+        self._http_client_lock = threading.Lock()
         self._cached_jwks: tuple[float, jwt.PyJWKSet] | None = None
         self._last_force_refresh_mono: float = 0.0
         self._http_client: Any = None
@@ -242,7 +244,7 @@ class OIDCAuthenticator:
     def _get_http_client(self) -> Any:
         import httpx
 
-        with self._jwks_lock:
+        with self._http_client_lock:
             if self._http_client is None or getattr(self._http_client, "is_closed", False):
                 self._http_client = httpx.Client(
                     timeout=5.0,
@@ -252,6 +254,16 @@ class OIDCAuthenticator:
                     limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
                 )
             return self._http_client
+
+    def close(self) -> None:
+        """Close the pooled OIDC HTTP client cleanly on shutdown."""
+        with self._http_client_lock:
+            if self._http_client is not None and not getattr(self._http_client, "is_closed", True):
+                try:
+                    self._http_client.close()
+                except Exception:
+                    pass
+            self._http_client = None
 
     def _fetch_jwks_set(self, force_refresh: bool = False) -> jwt.PyJWKSet:
         with self._jwks_lock:
@@ -269,8 +281,28 @@ class OIDCAuthenticator:
                 and (mono_now - self._last_force_refresh_mono) < self.JWKS_FORCE_REFRESH_MIN_INTERVAL_SECONDS
             ):
                 return self._cached_jwks[1]
-            if force_refresh:
-                self._last_force_refresh_mono = mono_now
+
+        # Single-flight JWKS network fetch using a dedicated lock so `_http_client_lock`
+        # (used by `exchange_authorization_code`) and `_jwks_lock` are never held across I/O.
+        with self._jwks_fetch_lock:
+            with self._jwks_lock:
+                now = time.time()
+                mono_now = time.monotonic()
+                if (
+                    not force_refresh
+                    and self._cached_jwks is not None
+                    and (now - self._cached_jwks[0]) <= self.JWKS_TTL_SECONDS
+                ):
+                    return self._cached_jwks[1]
+                if (
+                    force_refresh
+                    and self._cached_jwks is not None
+                    and (mono_now - self._last_force_refresh_mono) < self.JWKS_FORCE_REFRESH_MIN_INTERVAL_SECONDS
+                ):
+                    return self._cached_jwks[1]
+                if force_refresh:
+                    self._last_force_refresh_mono = mono_now
+
             if self._jwks_provider is not None:
                 jwks_dict = self._jwks_provider()
             else:
@@ -279,7 +311,8 @@ class OIDCAuthenticator:
                 resp.raise_for_status()
                 jwks_dict = resp.json()
             jwk_set = jwt.PyJWKSet.from_dict(jwks_dict)
-            self._cached_jwks = (now, jwk_set)
+            with self._jwks_lock:
+                self._cached_jwks = (time.time(), jwk_set)
             return jwk_set
 
     def _resolve_signing_key(self, token: str) -> Any:
@@ -506,6 +539,37 @@ class OIDCAuthenticator:
             secret.encode("utf-8"), f"csrf:{csrf_nonce}:{principal.subject}".encode("utf-8"), hashlib.sha256
         ).hexdigest()
         return cookie_name, f"{raw_b64}.{sig}", csrf_token
+
+    def derive_csrf_token_from_cookie(
+        self, cookie_value: str, admin_surface: bool = False
+    ) -> str | None:
+        """Derive the session-bound `X-CSRF-Token` from a verified session cookie (for `GET /auth/me`)."""
+        if not cookie_value or "." not in cookie_value:
+            return None
+        raw_b64, got_sig = cookie_value.rsplit(".", 1)
+        secret = (
+            self.config.admin_cookie_secret if admin_surface else self.config.user_cookie_secret
+        )
+        exp_sig = hmac.new(
+            secret.encode("utf-8"), raw_b64.encode("ascii"), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(got_sig, exp_sig):
+            return None
+        pad = "=" * (-len(raw_b64) % 4)
+        try:
+            payload = json.loads(base64.urlsafe_b64decode(raw_b64 + pad).decode("utf-8"))
+        except Exception:
+            return None
+        expected_surface = "admin" if admin_surface else "portal"
+        if payload.get("surface") != expected_surface or int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        csrf_nonce = str(payload.get("csrf") or "")
+        sub = str(payload.get("sub") or "")
+        if not csrf_nonce or not sub:
+            return None
+        return hmac.new(
+            secret.encode("utf-8"), f"csrf:{csrf_nonce}:{sub}".encode("utf-8"), hashlib.sha256
+        ).hexdigest()
 
     def verify_session_cookie(
         self,

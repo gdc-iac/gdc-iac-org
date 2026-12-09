@@ -521,9 +521,9 @@ class QuotaDashboardService:
             if principal is not None and not principal.can_view_project(pid):
                 continue
             enriched = {
+                **row,
                 "window_start": row.get("window_start") or default_ws,
                 "window_end": row.get("window_end") or default_we,
-                **row,
             }
             writer.writerow(enriched)
         return buf.getvalue()

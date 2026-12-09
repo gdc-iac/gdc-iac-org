@@ -218,3 +218,6 @@ CREATE TABLE IF NOT EXISTS platform_jobs.project_quota_index (
 
 CREATE INDEX IF NOT EXISTS idx_project_quota_index_triage
     ON platform_jobs.project_quota_index (shard_key, health, peak_util_pct DESC);
+
+CREATE INDEX IF NOT EXISTS idx_project_quota_index_health_updated
+    ON platform_jobs.project_quota_index (health, updated_at DESC);

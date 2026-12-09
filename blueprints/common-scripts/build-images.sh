@@ -96,9 +96,9 @@ for PATTERN_DIR in $PATTERNS; do
   fi
 
   # 2. Check/Build Custom Dockerfiles
-  # Prefer pattern-native scripts/build.sh when present so multi-service patterns
-  # (e.g., p15-job-orchestrator) build exact pinned image names instead of :latest fallbacks.
-  if [ -x "$PATTERN_DIR/scripts/build.sh" ]; then
+  # Prefer pattern-native scripts/build.sh ONLY when it explicitly supports `--no-push`
+  # (e.g., p13, p14, p15) so legacy Patterns 1-12 retain their Dockerfile scan & --engine/--skip-llm-models logic.
+  if [ -x "$PATTERN_DIR/scripts/build.sh" ] && grep -q -- '--no-push' "$PATTERN_DIR/scripts/build.sh"; then
     echo "   🔨 Delegating custom image build to $PATTERN_DIR/scripts/build.sh --no-push..."
     "$PATTERN_DIR/scripts/build.sh" --no-push || echo "   ⚠️  Pattern build script reported a warning"
     continue

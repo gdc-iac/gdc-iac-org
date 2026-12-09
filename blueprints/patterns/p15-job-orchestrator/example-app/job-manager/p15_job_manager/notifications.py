@@ -503,25 +503,32 @@ class NotificationRouter:
         self._rate_lock = threading.Lock()
         self._sink_tokens: dict[str, tuple[float, float]] = {}
         self._http_clients_lock = threading.Lock()
-        self._http_clients: dict[tuple[str | bool, int], httpx.Client] = {}
+        self._http_clients: dict[str | bool, httpx.Client] = {}
 
-    def _get_pooled_http_client(
-        self, verify: str | bool, transport: httpx.BaseTransport | None
-    ) -> httpx.Client:
-        key = (verify, id(transport) if transport is not None else 0)
+    def _get_pooled_http_client(self, verify: str | bool) -> httpx.Client:
         with self._http_clients_lock:
-            client = self._http_clients.get(key)
+            client = self._http_clients.get(verify)
             if client is None or client.is_closed:
                 client = httpx.Client(
                     timeout=5.0,
                     follow_redirects=False,
                     trust_env=False,
                     verify=verify,
-                    transport=transport,
                     limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
                 )
-                self._http_clients[key] = client
+                self._http_clients[verify] = client
             return client
+
+    def close(self) -> None:
+        """Close all pooled outbound webhook HTTP clients cleanly."""
+        with self._http_clients_lock:
+            for client in self._http_clients.values():
+                if not client.is_closed:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+            self._http_clients.clear()
 
     def build_adapter(self, sink_cfg: dict[str, Any]) -> NotificationSinkAdapter:
         sink_type = str(sink_cfg.get("type") or "").strip().lower()
@@ -530,11 +537,20 @@ class NotificationRouter:
             raise SecurityValidationError(
                 f"Unknown notification sink type {sink_type!r}; registered: {sorted(SINK_ADAPTER_REGISTRY)}"
             )
+        # Synchronise HA DB-persisted notification host allowlist across replicas
+        self.config.allowed_notification_hosts = self.ledger.allowed_notification_hosts
         extra = dict(self._adapter_kwargs.get(sink_type, {}))
         if issubclass(adapter_cls, GenericWebhookAdapter) and "http_client" not in extra:
-            ca_bundle = str(sink_cfg.get("ca_bundle") or self.config.ca_bundle_path or "").strip()
-            verify: str | bool = ca_bundle if (ca_bundle and os.path.exists(ca_bundle)) else True
-            extra["http_client"] = self._get_pooled_http_client(verify, extra.get("http_transport"))
+            raw_ca = str(sink_cfg.get("ca_bundle") or "").strip()
+            if raw_ca:
+                validated_ca = validate_sink_ca_bundle(raw_ca)
+                verify: str | bool = validated_ca if os.path.exists(validated_ca) else True
+            else:
+                default_ca = str(self.config.ca_bundle_path or "").strip()
+                verify = default_ca if (default_ca and os.path.exists(default_ca)) else True
+            # Only pool default-transport clients; custom test transports are handled per-adapter
+            if extra.get("http_transport") is None:
+                extra["http_client"] = self._get_pooled_http_client(verify)
         return adapter_cls(sink_cfg, self.config, **extra)
 
     def register_sink(

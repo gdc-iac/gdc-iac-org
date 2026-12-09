@@ -328,8 +328,16 @@ tests:
           value: platform-obs
         documentIndex: 4
       - equal:
+          path: spec.egress[0].to[0].projectSelector.workloadSelector.labelSelector.workloads.matchLabels.app
+          value: cortex-proxy
+        documentIndex: 4
+      - equal:
           path: spec.egress[1].to[0].projectSelector.projects.matchNames[0]
           value: p12-keycloak
+        documentIndex: 4
+      - equal:
+          path: spec.egress[1].to[0].projectSelector.workloadSelector.labelSelector.workloads.matchLabels.app
+          value: keycloak
         documentIndex: 4
       - isKind:
           of: ProjectNetworkPolicy
@@ -338,6 +346,67 @@ tests:
           path: spec.policyType
           value: Ingress
         documentIndex: 5
+      - equal:
+          path: spec.ingress[0].from[0].projectSelector.workloadSelector.labelSelector.workloads.matchLabels.app
+          value: cortex-proxy
+        documentIndex: 5
+
+  - it: should omit quotas MonitoringTarget when quotas.dashboard.metricsPort is 0 and honour custom metricsPort
+    set:
+      gdc:
+        enabled: true
+        global:
+          enabled: false
+        zonal:
+          enabled: true
+        db:
+          createSecret: false
+      quotas:
+        enabled: true
+        dashboard:
+          metricsPort: 0
+    template: templates/gdc/resources.yaml
+    asserts:
+      - hasDocuments:
+          count: 10
+      - isKind:
+          of: MonitoringRule
+        documentIndex: 5
+      - matchRegex:
+          path: spec.alertRules[1].annotations.description
+          pattern: "\\$labels\\.job_name"
+        documentIndex: 5
+
+  - it: should propagate custom quotas.dashboard.metricsPort to MonitoringTarget and cross-project observability ingress
+    set:
+      gdc:
+        enabled: true
+        global:
+          enabled: true
+        zonal:
+          enabled: true
+        db:
+          createSecret: false
+      quotas:
+        enabled: true
+        dashboard:
+          metricsPort: 9199
+    template: templates/gdc/resources.yaml
+    asserts:
+      - isKind:
+          of: ProjectNetworkPolicy
+        documentIndex: 5
+      - equal:
+          path: spec.ingress[0].ports[2].port
+          value: 9199
+        documentIndex: 5
+      - isKind:
+          of: MonitoringTarget
+        documentIndex: 11
+      - equal:
+          path: spec.podMetricsEndpoints.port.value
+          value: 9199
+        documentIndex: 11
 
   - it: should render Zonal DBCluster, BackupPlan, 30d Bucket, and full GDC Observability CRDs when gdc.global.enabled is false
     set:

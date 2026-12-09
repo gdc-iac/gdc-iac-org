@@ -82,6 +82,7 @@ _ALLOWED_DENIAL_REASONS: frozenset[str] = frozenset(
         "pkce_error",
         "csrf_error",
         "cross_origin",
+        "invalid_content_type",
         "other",
     }
 )

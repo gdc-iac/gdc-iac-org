@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from typing import Any
 import yaml
 
@@ -144,12 +145,14 @@ class DualProfileEngineCompiler:
     def __init__(self, config: ControlPlaneConfig, cluster_applier: Any = None) -> None:
         self.config = config
         self._cluster_applier = cluster_applier
+        self._manifests_lock = threading.Lock()
         self.applied_manifests: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     def evict_manifest(self, namespace: str, job_id: str) -> None:
         """Evict cached schedule manifests for deleted jobs to prevent unbounded memory growth."""
-        for kind in ("CronWorkflow", "CronJob"):
-            self.applied_manifests.pop((kind, namespace, job_id), None)
+        with self._manifests_lock:
+            for kind in ("CronWorkflow", "CronJob"):
+                self.applied_manifests.pop((kind, namespace, job_id), None)
 
     def validate_guardrails(self, job: dict[str, Any], shard_keys: list[str] | None = None) -> None:
         max_shards = int(job.get("max_shards", 10))
@@ -619,9 +622,10 @@ class DualProfileEngineCompiler:
             }
 
         key = (manifest["kind"], job["namespace"], job["job_id"])
-        self.applied_manifests[key] = manifest
-        while len(self.applied_manifests) > self.MAX_CACHED_MANIFESTS:
-            self.applied_manifests.pop(next(iter(self.applied_manifests)))
+        with self._manifests_lock:
+            self.applied_manifests[key] = manifest
+            while len(self.applied_manifests) > self.MAX_CACHED_MANIFESTS:
+                self.applied_manifests.pop(next(iter(self.applied_manifests)))
         applied_ok = True
         cluster_error = ""
         if self._cluster_applier is not None:

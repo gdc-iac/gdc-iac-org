@@ -16,8 +16,14 @@
 {{- $cel := .Values.celGuardrails | default dict -}}
 {{- if and .Values.apps.enabled $cel.enabled }}
 {{- $paramsNs := default "kube-system" $cel.paramsNamespace -}}
-{{- $privUsers := $cel.privilegedUsers | default (list "system:admin" "system:serviceaccount:argocd:argocd-application-controller" "system:serviceaccount:flux-system:kustomize-controller" "system:serviceaccount:kube-system:p15-platform-gitops-sa") -}}
-{{- $privGroups := $cel.privilegedGroups | default (list "system:masters" "gdc-platform-admins") -}}
+{{- $privUsers := list "system:admin" "system:serviceaccount:argocd:argocd-application-controller" "system:serviceaccount:flux-system:kustomize-controller" "system:serviceaccount:kube-system:p15-platform-gitops-sa" -}}
+{{- if hasKey $cel "privilegedUsers" -}}
+  {{- $privUsers = $cel.privilegedUsers | default (list) -}}
+{{- end -}}
+{{- $privGroups := list "system:masters" "gdc-platform-admins" -}}
+{{- if hasKey $cel "privilegedGroups" -}}
+  {{- $privGroups = $cel.privilegedGroups | default (list) -}}
+{{- end -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -170,12 +176,12 @@ spec:
   variables:
     - name: privUsers
       expression: >-
-        has(params.data) && 'privilegedUsers' in params.data
+        has(params.data) && 'privilegedUsers' in params.data && params.data['privilegedUsers'] != ''
           ? params.data['privilegedUsers'].split(',')
           : []
     - name: privGroups
       expression: >-
-        has(params.data) && 'privilegedGroups' in params.data
+        has(params.data) && 'privilegedGroups' in params.data && params.data['privilegedGroups'] != ''
           ? params.data['privilegedGroups'].split(',')
           : []
     - name: isNamespaceCleanup
@@ -247,12 +253,12 @@ spec:
   variables:
     - name: privUsers
       expression: >-
-        has(params.data) && 'privilegedUsers' in params.data
+        has(params.data) && 'privilegedUsers' in params.data && params.data['privilegedUsers'] != ''
           ? params.data['privilegedUsers'].split(',')
           : []
     - name: privGroups
       expression: >-
-        has(params.data) && 'privilegedGroups' in params.data
+        has(params.data) && 'privilegedGroups' in params.data && params.data['privilegedGroups'] != ''
           ? params.data['privilegedGroups'].split(',')
           : []
     - name: isNamespaceCleanup

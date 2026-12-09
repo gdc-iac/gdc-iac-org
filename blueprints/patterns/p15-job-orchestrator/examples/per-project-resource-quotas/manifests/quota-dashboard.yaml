@@ -45,6 +45,7 @@ spec:
     spec:
       serviceAccountName: p15-ao-worker-sa
       automountServiceAccountToken: true
+      priorityClassName: p15-pa-critical
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -52,6 +53,15 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: p15-project-quota-dashboard
+                topologyKey: kubernetes.io/hostname
       containers:
         - name: quota-dashboard
           image: harbor.gdc.local/blueprint-images/p15-project-quota-job:v1.0.0

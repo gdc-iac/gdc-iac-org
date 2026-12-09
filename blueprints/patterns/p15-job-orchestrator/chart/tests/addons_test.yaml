@@ -80,6 +80,28 @@ tests:
           value: gdc-lock-quota-policy-configmaps
         documentIndex: 7
 
+  - it: should honour explicit empty lists [] for celGuardrails.privilegedUsers and privilegedGroups without reverting to defaults
+    set:
+      celGuardrails:
+        enabled: true
+        privilegedUsers: []
+        privilegedGroups: []
+    template: templates/apps/cel-guardrails.yaml
+    asserts:
+      - hasDocuments:
+          count: 9
+      - isKind:
+          of: ConfigMap
+        documentIndex: 4
+      - equal:
+          path: data.privilegedUsers
+          value: ""
+        documentIndex: 4
+      - equal:
+          path: data.privilegedGroups
+          value: ""
+        documentIndex: 4
+
   - it: should render hardened quotas dashboard, isolated :9091 metrics port, NetworkPolicy, PDB, and default p15-quota-tiers when enabled
     set:
       global:
@@ -99,13 +121,17 @@ tests:
     template: templates/apps/quotas-addon.yaml
     asserts:
       - hasDocuments:
-          count: 5
+          count: 7
       - isKind:
           of: Deployment
         documentIndex: 0
       - equal:
           path: spec.replicas
           value: 3
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: p15-pa-critical
         documentIndex: 0
       - equal:
           path: metadata.labels.environment
@@ -163,8 +189,26 @@ tests:
           path: metadata.labels["p15.gdc.goog/quota-managed"]
           value: "true"
         documentIndex: 4
+      - isKind:
+          of: Role
+        documentIndex: 5
+      - equal:
+          path: metadata.name
+          value: p15-quota-registry-reader-role
+        documentIndex: 5
+      - equal:
+          path: rules[0].resources[0]
+          value: configmaps
+        documentIndex: 5
+      - isKind:
+          of: RoleBinding
+        documentIndex: 6
+      - equal:
+          path: subjects[0].name
+          value: p15-ao-worker-sa
+        documentIndex: 6
 
-  - it: should omit p15-quota-tiers when quotas.createDefaultTiers is false
+  - it: should omit p15-quota-tiers when quotas.createDefaultTiers is false while keeping ConfigMap reader RBAC
     set:
       quotas:
         enabled: true
@@ -172,7 +216,13 @@ tests:
     template: templates/apps/quotas-addon.yaml
     asserts:
       - hasDocuments:
-          count: 4
+          count: 6
+      - isKind:
+          of: Role
+        documentIndex: 4
+      - isKind:
+          of: RoleBinding
+        documentIndex: 5
 
   - it: should suppress both opt-in add-ons when apps.enabled is false
     set:

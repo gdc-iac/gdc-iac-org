@@ -38,6 +38,11 @@
 {{- $jobId := default "pa-project-quota-audit-15m" $quotas.jobId -}}
 {{- $gw := .Values.gateway | default dict -}}
 {{- $allowedNs := $gw.adminAllowedNamespaces | default (list "gdc-gateway-system" "platform-admin") -}}
+{{- $pcCfg := .Values.priorityClasses | default dict -}}
+{{- $pcEnabled := true -}}
+{{- if hasKey $pcCfg "enabled" -}}
+  {{- $pcEnabled = $pcCfg.enabled -}}
+{{- end -}}
 {{- $corsRaw := $dash.corsAllowedOrigins -}}
 {{- $corsCsv := "" -}}
 {{- if kindIs "string" $corsRaw -}}
@@ -68,6 +73,9 @@ spec:
     spec:
       serviceAccountName: {{ $saName }}
       automountServiceAccountToken: true
+      {{- if $pcEnabled }}
+      priorityClassName: p15-pa-critical
+      {{- end }}
       {{- include "p15-job-orchestrator.imagePullSecrets" . | nindent 6 }}
       securityContext:
         runAsNonRoot: true
@@ -76,6 +84,15 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: p15-project-quota-dashboard
+                topologyKey: kubernetes.io/hostname
       containers:
         - name: quota-dashboard
           image: {{ printf "%s/%s:%s" (trimSuffix "/" $registry) $imageRepo $imageTag | quote }}
@@ -323,4 +340,37 @@ data:
       }
     }
 {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: p15-quota-registry-reader-role
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: p15-quota-registry-reader-binding
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: p15-quota-registry-reader-role
+subjects:
+  - kind: ServiceAccount
+    name: {{ $saName }}
+    namespace: {{ $ns }}
+  {{- if ne $saName "p15-pa-watcher-sa" }}
+  - kind: ServiceAccount
+    name: p15-pa-watcher-sa
+    namespace: {{ $ns }}
+  {{- end }}
 {{- end }}

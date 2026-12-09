@@ -682,6 +682,7 @@ def render_portal_html(
             return;
           }}
           const me = await meR.json();
+          if (me.csrf_token) {{ csrfToken = me.csrf_token; localStorage.setItem("p15_csrf", me.csrf_token); }}
           currentUser = me.principal || "";
           currentPersona = me.persona || "AO";
           document.getElementById("auth-status").textContent =
@@ -1335,6 +1336,7 @@ def render_admin_html(engine_mode: str, allow_simulated_oidc: bool = False) -> s
           return;
         }}
         const me = await meR.json();
+        if (me.csrf_token) {{ localStorage.setItem("p15_admin_csrf", me.csrf_token); }}
         statusEl.textContent = "Signed in: " + me.principal + " (" + me.persona + ")";
         panel.classList.add("hidden");
         logoutBtn.classList.remove("hidden");

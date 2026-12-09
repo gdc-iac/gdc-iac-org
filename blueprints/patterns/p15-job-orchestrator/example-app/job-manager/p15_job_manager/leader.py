@@ -19,7 +19,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import os
 import socket
+import sys
 import threading
+import time
 from typing import Any, Callable
 
 
@@ -117,6 +119,16 @@ class KubernetesAPILeaseStore:
         if token:
             headers["Authorization"] = f"Bearer {token}"
         return client, headers
+
+    def close(self) -> None:
+        """Close the pooled Kubernetes API Lease HTTP client cleanly."""
+        with self._client_lock:
+            if self._http_client is not None and not getattr(self._http_client, "is_closed", True):
+                try:
+                    self._http_client.close()
+                except Exception:
+                    pass
+            self._http_client = None
 
     @staticmethod
     def _from_k8s(obj: dict[str, Any]) -> LeaseRecord:
@@ -269,9 +281,18 @@ class LeaseElector:
 
             self._is_leader = False
             return False
-        except Exception:
+        except Exception as exc:
+            sys.stderr.write(
+                f"[p15-leader] Lease acquisition/renewal failed for {self.namespace}/{self.lease_name}: {exc}\n"
+            )
             self._is_leader = False
             return False
+
+    def close(self) -> None:
+        """Release underlying HTTP connection pool resources if supported by the Lease store."""
+        close_fn = getattr(self.store, "close", None)
+        if callable(close_fn):
+            close_fn()
 
     def run_if_leader(self, fn: Callable[[], Any]) -> tuple[bool, Any]:
         """Acquire/renew leadership before running a singleton background loop tick."""

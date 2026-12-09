@@ -35,5 +35,4 @@ spec:
   logAccessLevel: ao
   serviceName: p15-job-orchestrator
   additionalFields:
-    app: p15-job-manager
     component: job-orchestrator

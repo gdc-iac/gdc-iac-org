@@ -207,8 +207,8 @@ spec:
             severity: critical
             code: P15_CIRCUIT_BREAKER_OPEN
           annotations:
-            summary: "Circuit breaker tripped for job {{ $labels.job_id }}"
-            description: "Job {{ $labels.job_id }} in {{ $labels.namespace }} auto-suspended due to consecutive failures or GitOps tug-of-war."
+            summary: "Circuit breaker tripped for job {{ $labels.job_name }}"
+            description: "Job {{ $labels.job_name }} in {{ $labels.namespace }} auto-suspended due to consecutive failures or GitOps tug-of-war."
 
         - alert: P15NotificationOutboxDeadLetter
           expr: increase(gdc_job_notification_dead_letter_total[15m]) > 0

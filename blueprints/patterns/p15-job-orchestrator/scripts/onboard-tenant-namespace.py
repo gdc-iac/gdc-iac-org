@@ -307,6 +307,42 @@ subjects:
   - kind: ServiceAccount
     name: p15-job-manager-sa
     namespace: {ctrl_ns}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: p15-control-plane-job-dispatcher
+  namespace: {ns}
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+    p15.gdc.goog/project: {pid}
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflows", "cronworkflows"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: p15-control-plane-job-dispatcher-binding
+  namespace: {ns}
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+    p15.gdc.goog/project: {pid}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: p15-control-plane-job-dispatcher
+subjects:
+  - kind: ServiceAccount
+    name: p15-job-manager-sa
+    namespace: {ctrl_ns}
 """
 
     secret_yaml = f"""{APACHE_HEADER}
@@ -329,6 +365,9 @@ data: {{}}
 
     netpol_yaml = f"""{APACHE_HEADER}
 # Default-Deny & Least-Privilege Tenant Worker Egress Policy
+# Scoped to Pattern 15 pods (`app.kubernetes.io/part-of: p15-job-orchestrator`) so onboarding
+# does not sever pre-existing tenant workloads in shared namespaces; pair with namespace-wide
+# default-deny when dedicating `{ns}` exclusively to Pattern 15 jobs.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -338,7 +377,9 @@ metadata:
     app.kubernetes.io/part-of: p15-job-orchestrator
     p15.gdc.goog/project: {pid}
 spec:
-  podSelector: {{}}
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: p15-job-orchestrator
   policyTypes:
     - Ingress
     - Egress
@@ -423,10 +464,12 @@ spec:
     requests.memory: "{p1_quota['requests.memory']}"
 """
 
+    # Note: `03-argo-webhook-secret-template.yaml` is emitted as an out-of-band reference
+    # template ONLY and intentionally excluded from `kustomization.yaml` `resources:` so
+    # Argo CD / Flux syncs never wipe the Vault/ESO-hydrated `ARGO_WEBHOOK_SECRET`.
     ordered_files = [
         "01-namespace.yaml",
         "02-rbac.yaml",
-        "03-argo-webhook-secret-template.yaml",
         "04-network-policy.yaml",
         "05-quota-policy-configmap.yaml",
         "06-resource-quota.yaml",
@@ -434,6 +477,8 @@ spec:
     resources_block = "\n".join(f"  - {name}" for name in ordered_files)
     kustomization_yaml = f"""{APACHE_HEADER}
 # Declarative Argo CD / Flux Kustomization for tenant project `{pid}`
+# Hydrate `03-argo-webhook-secret-template.yaml` out of band via Vault / External Secrets Operator
+# (intentionally omitted from `resources:` so GitOps never overwrites the live Secret with `data: {{}}`).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:

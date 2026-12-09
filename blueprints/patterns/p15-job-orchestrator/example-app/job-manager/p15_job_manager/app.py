@@ -663,22 +663,36 @@ class ControlPlaneHub:
             # Session Introspection (`GET /auth/me`) & Surface Sign-Out (`POST /auth/logout`)
             if path == "/auth/me" and method_u == "GET":
                 principal = self._authenticate(method_u, req_headers, admin_surface=is_admin_surface)
-                return self._json_response(
-                    200,
-                    {
-                        "authenticated": True,
-                        "surface": surface,
-                        "principal": principal.subject,
-                        "email": principal.email,
-                        "persona": principal.persona,
-                        "roles": list(principal.roles),
-                        "allowed_namespaces": list(principal.allowed_namespaces),
-                        "writable_namespaces": list(principal.writable_namespaces),
-                        "viewer_namespaces": list(principal.viewer_namespaces),
-                        "can_mutate": principal.can_mutate,
-                    },
-                    req_headers,
+                norm_hdrs = {k.lower(): v for k, v in req_headers.items()}
+                c_name = (
+                    OIDCAuthenticator.ADMIN_COOKIE_NAME
+                    if is_admin_surface
+                    else OIDCAuthenticator.USER_COOKIE_NAME
                 )
+                csrf_token: str | None = None
+                if norm_hdrs.get("cookie"):
+                    jar = SimpleCookie()
+                    jar.load(norm_hdrs["cookie"])
+                    morsel = jar.get(c_name)
+                    if morsel is not None:
+                        csrf_token = self.auth.derive_csrf_token_from_cookie(
+                            morsel.value, admin_surface=is_admin_surface
+                        )
+                me_payload: dict[str, Any] = {
+                    "authenticated": True,
+                    "surface": surface,
+                    "principal": principal.subject,
+                    "email": principal.email,
+                    "persona": principal.persona,
+                    "roles": list(principal.roles),
+                    "allowed_namespaces": list(principal.allowed_namespaces),
+                    "writable_namespaces": list(principal.writable_namespaces),
+                    "viewer_namespaces": list(principal.viewer_namespaces),
+                    "can_mutate": principal.can_mutate,
+                }
+                if csrf_token:
+                    me_payload["csrf_token"] = csrf_token
+                return self._json_response(200, me_payload, req_headers)
 
             if path == "/auth/logout" and method_u == "POST":
                 norm_hdrs = {k.lower(): v for k, v in req_headers.items()}
@@ -841,6 +855,10 @@ class ControlPlaneHub:
                 raise KeyError(f"Schedule '{job_id}' not found")
             target_ns = str(job["namespace"] or ns)
             if caller_principal is not None:
+                if job.get("persona") == "PA" and not caller_principal.is_pa_admin:
+                    raise AuthorizationError(
+                        "Only PA Admins may submit Argo onExit callbacks for PA-persona schedules"
+                    )
                 caller_principal.check_namespace_access(target_ns, require_write=True)
             now_iso = normalize_utc_iso(datetime.now(timezone.utc))
             run = self.ledger.upsert_job_run(
@@ -862,6 +880,11 @@ class ControlPlaneHub:
             job_id = run["job_id"]
             target_ns = str(run["namespace"])
             if caller_principal is not None:
+                job_def = self.ledger.get_job_definition(job_id)
+                if job_def and job_def.get("persona") == "PA" and not caller_principal.is_pa_admin:
+                    raise AuthorizationError(
+                        "Only PA Admins may submit Argo onExit callbacks for PA-persona schedules"
+                    )
                 caller_principal.check_namespace_access(target_ns, require_write=True)
 
         phase = str(payload.get("phase") or payload.get("status") or "").strip().lower()
@@ -914,7 +937,7 @@ class ControlPlaneHub:
                     "engine_mode": self.config.engine_mode,
                     "gitops_mode": self.config.gitops_mode,
                     "total_jobs": len(jobs),
-                    "allowed_notification_hosts": list(self.config.allowed_notification_hosts),
+                    "allowed_notification_hosts": self.ledger.allowed_notification_hosts,
                     "approved_templates": list(self.config.approved_templates),
                     "allowed_registry_prefixes": list(self.config.allowed_registry_prefixes),
                     "namespace_quotas": self.ledger.namespace_quotas,
@@ -934,7 +957,7 @@ class ControlPlaneHub:
 
         if path == "/admin/v1/allowed-hosts" and method == "PUT":
             hosts = [str(h).strip().lower() for h in payload.get("hosts", []) if str(h).strip()]
-            self.config.allowed_notification_hosts = hosts
+            self.ledger.allowed_notification_hosts = hosts
             return self._json_response(
                 200, {"allowed_notification_hosts": hosts, "updated_by": principal.subject}, req_headers
             )
@@ -1138,6 +1161,7 @@ class ControlPlaneHub:
                         cluster_error = str(exc)
                         sys.stderr.write(f"[p15-k8s] Warning: delete {job_id} failed: {exc}\n")
                 self.ledger.delete_job_definition(job_id)
+                self.engine.evict_manifest(job["namespace"], job_id)
                 del_payload: dict[str, Any] = {"deleted": True, "job_id": job_id}
                 if cluster_error:
                     del_payload["cluster_error"] = cluster_error

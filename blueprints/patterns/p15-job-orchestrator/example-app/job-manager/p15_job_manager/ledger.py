@@ -276,6 +276,21 @@ class LedgerStore:
         self.namespace_quotas = quotas
         return quotas[namespace]
 
+    @property
+    def allowed_notification_hosts(self) -> list[str]:
+        val = self._get_platform_state("allowed_notification_hosts")
+        if isinstance(val, dict) and isinstance(val.get("hosts"), list):
+            hosts = [str(h).strip().lower() for h in val["hosts"] if str(h).strip()]
+            self.config.allowed_notification_hosts = hosts
+            return hosts
+        return list(self.config.allowed_notification_hosts)
+
+    @allowed_notification_hosts.setter
+    def allowed_notification_hosts(self, hosts: list[str]) -> None:
+        cleaned = [str(h).strip().lower() for h in hosts if str(h).strip()]
+        self.config.allowed_notification_hosts = cleaned
+        self._set_platform_state("allowed_notification_hosts", {"hosts": cleaned})
+
     def _get_platform_state(self, state_key: str) -> Any:
         try:
             tbl = self._table("platform_state")
