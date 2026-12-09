@@ -1,0 +1,125 @@
+# Copyright 2026 Google LLC
+# SPDX-License-Identifier: Apache-2.0
+
+{{- $vals := (readFile "tenants.yaml" | fromYaml) }}
+
+{{- $globalContext := env "GLOBAL_API_CONTEXT" | default ($vals | get "global_api_context" "global-api") }}
+{{- $adminContext := env "ADMIN_CLUSTER_CONTEXT" | default ($vals | get "admin_cluster_context" "org-admin") }}
+{{- $workloadContext := env "USER_CLUSTER_CONTEXT" | default ($vals | get "user_cluster_context" $adminContext) }}
+{{- $releaseNamespace := env "RELEASE_NAMESPACE" | default ($vals | get "release_namespace" "helm-root") }}
+{{- $defaultSubjectName := env "USER_EMAIL" | default ($vals | get "subject_name" "user@example.com") }}
+{{- $defaultSubjectKind := env "SUBJECT_KIND" | default ($vals | get "subject_kind" "User") }}
+
+helmDefaults:
+  createNamespace: false
+  wait: true
+
+releases:
+  {{- range $tenantName, $tenantConfig := $vals.gdc_tenants }}
+    {{- range $project := $tenantConfig.global.projects }}
+    {{- $projectName := env "PROJECT_NAME" | default $project.name }}
+
+    {{- $iamBindings := list }}
+    {{- range $b := $project.iamrolebindings }}
+      {{- $iamBindings = append $iamBindings (dict
+            "role" $b.role
+            "subject_kind" ($b | get "subject_kind" $defaultSubjectKind)
+            "subject_name" ($b | get "subject_name" $defaultSubjectName)) }}
+    {{- end }}
+
+    # Stage 1: GDC Project (Global API)
+    - name: {{ $projectName }}
+      chart: {{ $vals.gdc_projects_chart_path }}
+      kubeContext: {{ $globalContext }}
+      namespace: {{ $releaseNamespace }}
+      installed: true
+      labels:
+        tier: project
+        tenant: {{ $tenantName }}
+      values:
+        - projects:
+            {{ $tenantName }}:
+              name: {{ $projectName }}
+              namespace: platform
+
+    # Stage 1a: Project IAM Role Bindings (Global API)
+    - name: {{ $projectName }}-iam-rolebindings
+      chart: {{ $vals.gdc_iam_rolebindings_chart_path }}
+      kubeContext: {{ $globalContext }}
+      namespace: {{ $releaseNamespace }}
+      installed: true
+      labels:
+        tier: project-iam-rolebindings
+        tenant: {{ $tenantName }}
+      needs:
+        - {{ $globalContext }}/{{ $releaseNamespace }}/{{ $projectName }}
+      values:
+        - namespace: {{ $projectName }}
+          iamrolebindings: {{ $iamBindings | toJson }}
+
+    # Stage 1b: Project Cluster Bindings (Org Admin / Zonal API)
+    {{- if $project.cluster_bindings }}
+    - name: {{ $projectName }}-cluster-bindings
+      chart: {{ $vals.gdc_project_bindings_chart_path }}
+      kubeContext: {{ $adminContext }}
+      namespace: {{ $releaseNamespace }}
+      installed: true
+      labels:
+        tier: project-bindings
+        tenant: {{ $tenantName }}
+      needs:
+        - {{ $globalContext }}/{{ $releaseNamespace }}/{{ $projectName }}
+      values:
+        - namespace: platform
+          projectBindings:
+            {{- range $cb := $project.cluster_bindings }}
+            - clusterName: {{ env "USER_CLUSTER_NAME" | default $cb.clusterName }}
+              projectName: {{ $projectName }}
+            {{- end }}
+    {{- end }}
+
+    # Stage 2: Container Web + PostgreSQL Benchmark Workloads
+    {{- if and $project.resources (hasKey $project.resources "apache_postgres") }}
+    {{- $ap := $project.resources.apache_postgres }}
+    - name: {{ $projectName }}-apache-postgres
+      chart: {{ $vals.gdc_apache_postgres_chart_path }}
+      kubeContext: {{ $workloadContext }}
+      namespace: {{ $releaseNamespace }}
+      installed: true
+      labels:
+        tier: apache-postgres
+        tenant: {{ $tenantName }}
+        project: {{ $projectName }}
+      needs:
+        - {{ $globalContext }}/{{ $releaseNamespace }}/{{ $projectName }}
+        - {{ $globalContext }}/{{ $releaseNamespace }}/{{ $projectName }}-iam-rolebindings
+        {{- if $project.cluster_bindings }}
+        - {{ $adminContext }}/{{ $releaseNamespace }}/{{ $projectName }}-cluster-bindings
+        {{- end }}
+      hooks:
+        - events: ["presync"]
+          showlogs: true
+          command: "sh"
+          args:
+            - "-c"
+            - |
+              echo "Waiting for project namespace '{{ $projectName }}' and RBAC propagation..."
+              until kubectl --context {{ $workloadContext }} auth can-i create deployments -n {{ $projectName }} >/dev/null 2>&1; do
+                echo "...still waiting for namespace and role propagation..."
+                sleep 10
+              done
+              echo "Namespace '{{ $projectName }}' is ready for web + PostgreSQL benchmark workloads."
+      values:
+        - namespace: {{ $projectName }}
+          postgres:
+            name: {{ $ap.postgres_name }}
+          web:
+            name: {{ $ap.web_name }}
+          benchmark:
+            name: {{ $ap.benchmark_name }}
+            requestsCount: {{ $ap.requests }}
+            concurrency: {{ $ap.concurrency }}
+    {{- end }}
+
+    {{- end }}
+  {{- end }}
