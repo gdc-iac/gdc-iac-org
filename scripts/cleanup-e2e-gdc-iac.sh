@@ -3,20 +3,48 @@
 # Tears down Stage 5 (5-workload-factory) AI-enabled blueprint releases via Helmfile
 # while strictly PRESERVING Stage 3 GPU Clusters, Stage 2 Harbor/SAN Model Weights, and Stage 1 Projects.
 #
+# Required Environment Variables:
+#   ENV                        Target Helmfile environment name (e.g., dev, stg, prd)
+#   NAMESPACE                  Target inference namespace (used for bucket/release cleanup)
+#
+# Optional Environment Variables:
+#   GDC_DEV_NAMESPACE          If set, strips PVC finalizers and deletes PVCs in this namespace
+#   BUCKET_NAME                Required when --empty-bucket or --delete-bucket is passed
+#   S3_ENDPOINT                Required when --empty-bucket or --delete-bucket is passed
+#
 # Optional Flags:
-#   --empty-bucket             Deletes all objects inside s3://gemma-rag-bucket while keeping the Bucket CR
-#   --delete-bucket            Empties and completely removes the gemma-rag-bucket Bucket CR
+#   --empty-bucket             Deletes all objects inside s3://${BUCKET_NAME} while keeping the Bucket CR
+#   --delete-bucket            Empties and completely removes the ${BUCKET_NAME} Bucket CR
 #   --include-zonal-resources  Also destroys Stage 2 Zonal Resources (stage=2-resources)
+#   -y, --yes                  Skip interactive confirmation prompt (required for non-interactive runs)
 
 set -euo pipefail
 
-ENV="${ENV:-prd}"
-NAMESPACE="${NAMESPACE:-gemma-inference}"
-GDC_DEV_NAMESPACE="${GDC_DEV_NAMESPACE:-gdc-dev}"
-BUCKET_NAME="${BUCKET_NAME:-gemma-rag-bucket}"
-S3_ENDPOINT="${S3_ENDPOINT:-https://objectstorage.gdc.goog}"
+usage() {
+  cat <<EOF
+Usage: ENV=<env> NAMESPACE=<namespace> $0 [OPTIONS]
+
+Required environment variables:
+  ENV                        Target Helmfile environment name (e.g., dev, stg, prd)
+  NAMESPACE                  Target inference namespace
+
+Optional environment variables:
+  GDC_DEV_NAMESPACE          Namespace for dynamic developer workspace PVC cleanup (skipped if unset)
+  BUCKET_NAME                Object storage bucket name (required with --empty-bucket / --delete-bucket)
+  S3_ENDPOINT                Object storage S3 endpoint URL (required with --empty-bucket / --delete-bucket)
+
+Options:
+  --empty-bucket             Deletes all objects inside s3://\${BUCKET_NAME} while keeping the Bucket CR
+  --delete-bucket            Empties and completely deletes the \${BUCKET_NAME} Bucket resource
+  --include-zonal-resources  Destroys all Stage 2 Zonal Resources (stage=2-resources)
+  -y, --yes                  Skip interactive confirmation prompt (required for non-interactive runs)
+  -h, --help                 Show this help message
+EOF
+}
+
 BUCKET_ACTION="${BUCKET_ACTION:-preserve}"
 INCLUDE_ZONAL_RESOURCES="false"
+AUTO_APPROVE="false"
 
 for arg in "$@"; do
   case "${arg}" in
@@ -29,43 +57,81 @@ for arg in "$@"; do
     --include-zonal-resources)
       INCLUDE_ZONAL_RESOURCES="true"
       ;;
+    -y|--yes)
+      AUTO_APPROVE="true"
+      ;;
     -h|--help)
-      echo "Usage: $0 [--empty-bucket | --delete-bucket] [--include-zonal-resources]"
-      echo "  (default)                  Preserves ${BUCKET_NAME} and Stage 2/3 resources"
-      echo "  --empty-bucket             Deletes all objects inside s3://${BUCKET_NAME} but keeps the bucket"
-      echo "  --delete-bucket            Empties and completely deletes the ${BUCKET_NAME} Bucket resource"
-      echo "  --include-zonal-resources  Destroys all Stage 2 Zonal Resources (stage=2-resources)"
+      usage
       exit 0
       ;;
     *)
-      echo "Unknown option: ${arg}" >&2
-      echo "Usage: $0 [--empty-bucket | --delete-bucket] [--include-zonal-resources]" >&2
+      echo "Error: Unknown option: ${arg}" >&2
+      usage >&2
       exit 1
       ;;
   esac
 done
 
+case "${BUCKET_ACTION}" in
+  preserve|empty|delete) ;;
+  *)
+    echo "Error: Invalid BUCKET_ACTION '${BUCKET_ACTION}' (expected preserve, empty, or delete)." >&2
+    exit 1
+    ;;
+esac
+
+: "${ENV:?ENV is required (e.g., ENV=dev or ENV=prd)}"
+: "${NAMESPACE:?NAMESPACE is required (e.g., NAMESPACE=my-inference-ns)}"
+GDC_DEV_NAMESPACE="${GDC_DEV_NAMESPACE:-}"
+BUCKET_NAME="${BUCKET_NAME:-}"
+S3_ENDPOINT="${S3_ENDPOINT:-}"
+
+if [ "${BUCKET_ACTION}" = "empty" ] || [ "${BUCKET_ACTION}" = "delete" ]; then
+  : "${BUCKET_NAME:?BUCKET_NAME is required when --empty-bucket or --delete-bucket is set}"
+  : "${S3_ENDPOINT:?S3_ENDPOINT is required when --empty-bucket or --delete-bucket is set}"
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}/foundations"
 
 echo "=================================================================="
-echo "🧹 Starting Declarative GDC-ag IaC Cleanup (Environment: ${ENV})"
-echo "   Stage 5 Workloads (AI Gateway, vLLM, E2E, gdc-dev) : DESTROY"
-echo "   GDC Object Storage Bucket (${BUCKET_NAME})         : ${BUCKET_ACTION}"
+echo "🧹 Declarative GDC-ag IaC Cleanup Plan"
+echo "   Environment (ENV)                                  : ${ENV}"
+echo "   Inference Namespace (NAMESPACE)                    : ${NAMESPACE}"
+echo "   Dev Workspace PVC Cleanup (GDC_DEV_NAMESPACE)      : ${GDC_DEV_NAMESPACE:-<unset - skipped>}"
+echo "   Stage 5 Workloads (stage=5-workload-factory)       : DESTROY"
+echo "   Stage 2 Zonal Resources (--include-zonal-resources): $([ "${INCLUDE_ZONAL_RESOURCES}" = "true" ] && echo "DESTROY" || echo "PRESERVED")"
+echo "   Object Storage Bucket (${BUCKET_NAME:-<unset>})    : ${BUCKET_ACTION}"
 echo "   Stage 3 Shared GPU Cluster (gpu-moe / gpu-dense)   : PRESERVED"
-echo "   Stage 2 Harbor Registry & SAN Model Weight PVCs    : PRESERVED"
 echo "=================================================================="
 
-# 1. Destroy all Stage 5 (5-workload-factory) Helmfile releases across gemma-inference & gdc-dev
+if [ "${AUTO_APPROVE}" != "true" ]; then
+  if [ ! -t 0 ]; then
+    echo "Error: refusing to run destructive cleanup non-interactively without --yes." >&2
+    exit 1
+  fi
+  read -r -p "Type 'yes' to confirm destructive cleanup for ENV=${ENV}, NAMESPACE=${NAMESPACE}: " confirm
+  if [ "${confirm}" != "yes" ]; then
+    echo "Aborted."
+    exit 1
+  fi
+fi
+
+# 1. Destroy all Stage 5 (5-workload-factory) Helmfile releases
 echo "[1/5] Running helmfile destroy for stage=5-workload-factory..."
 helmfile -e "${ENV}" -l stage=5-workload-factory destroy
 
-# 2. Clean up dynamic per-developer IDE workspace PVCs in gdc-dev (preserving shared SAN model weights in gemma-inference)
-echo "[2/5] Cleaning up dynamic developer workspace PVCs in ${GDC_DEV_NAMESPACE}..."
-for pvc in $(kubectl get pvc -n "${GDC_DEV_NAMESPACE}" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true); do
-  kubectl patch pvc "${pvc}" -n "${GDC_DEV_NAMESPACE}" -p '{"metadata":{"finalizers":null}}' --type=merge 2>/dev/null || true
-  kubectl delete pvc "${pvc}" -n "${GDC_DEV_NAMESPACE}" --ignore-not-found
-done
+# 2. Clean up dynamic per-developer IDE workspace PVCs when GDC_DEV_NAMESPACE is explicitly set
+if [ -n "${GDC_DEV_NAMESPACE}" ]; then
+  echo "[2/5] Cleaning up dynamic developer workspace PVCs in ${GDC_DEV_NAMESPACE}..."
+  while IFS= read -r pvc; do
+    [ -n "${pvc}" ] || continue
+    kubectl patch pvc "${pvc}" -n "${GDC_DEV_NAMESPACE}" -p '{"metadata":{"finalizers":null}}' --type=merge 2>/dev/null || true
+    kubectl delete pvc "${pvc}" -n "${GDC_DEV_NAMESPACE}" --ignore-not-found
+  done < <(kubectl get pvc -n "${GDC_DEV_NAMESPACE}" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)
+else
+  echo "[2/5] Skipping developer workspace PVC cleanup (GDC_DEV_NAMESPACE not set)."
+fi
 
 # 3. Clean up cluster-scoped RBAC & GatewayClass created by p13-gdc-dev
 echo "[3/5] Removing cluster-scoped p13-gdc-dev RBAC & GatewayClass..."
@@ -86,7 +152,7 @@ elif [ "${BUCKET_ACTION}" = "delete" ]; then
   kubectl delete buckets.object.gdc.goog "${BUCKET_NAME}" -n "${NAMESPACE}" --ignore-not-found 2>/dev/null || true
   helm uninstall "${NAMESPACE}-buckets" -n "${NAMESPACE}" 2>/dev/null || true
 else
-  echo "[4/5] Preserving GDC Object Storage bucket '${BUCKET_NAME}' (pass --empty-bucket or --delete-bucket to clean up)."
+  echo "[4/5] Preserving GDC Object Storage bucket (pass --empty-bucket or --delete-bucket with BUCKET_NAME & S3_ENDPOINT to clean up)."
 fi
 
 # 5. Optional: Tear down Stage 2 Zonal Resources only if '--include-zonal-resources' flag is explicitly passed
