@@ -105,18 +105,34 @@ echo -e "${BLUE}====================================================${NC}"
 
 # Step 1: Helm Chart Linting
 echo -e "\n${YELLOW}[Step 1/3] Linting Local Custom & Blueprint Charts...${NC}"
+shopt -s nullglob
 for chart_dir in "${REPO_ROOT}/charts"/* "${REPO_ROOT}/blueprints/patterns"/*/chart "${REPO_ROOT}/blueprints/gdc_gemma_gw"/*/chart "${REPO_ROOT}/blueprints/gdc_gemma_gw/blueprints"/*; do
   if [ -d "$chart_dir" ] && [ -f "$chart_dir/Chart.yaml" ]; then
-    echo -n "Linting ${chart_dir#${REPO_ROOT}/}... "
-    if helm lint "$chart_dir" >/dev/null 2>&1; then
-      echo -e "${GREEN}PASSED${NC}"
+    ci_values_files=("$chart_dir"/ci/*-values.yaml)
+    if [ "${#ci_values_files[@]}" -gt 0 ]; then
+      for values_file in "${ci_values_files[@]}"; do
+        echo -n "Linting ${chart_dir#"${REPO_ROOT}"/} (${values_file#"$chart_dir"/})... "
+        if helm lint "$chart_dir" -f "$values_file" >/dev/null 2>&1; then
+          echo -e "${GREEN}PASSED${NC}"
+        else
+          echo -e "${RED}FAILED${NC}"
+          helm lint "$chart_dir" -f "$values_file"
+          exit 1
+        fi
+      done
     else
-      echo -e "${RED}FAILED${NC}"
-      helm lint "$chart_dir"
-      exit 1
+      echo -n "Linting ${chart_dir#"${REPO_ROOT}"/}... "
+      if helm lint "$chart_dir" >/dev/null 2>&1; then
+        echo -e "${GREEN}PASSED${NC}"
+      else
+        echo -e "${RED}FAILED${NC}"
+        helm lint "$chart_dir"
+        exit 1
+      fi
     fi
   fi
 done
+shopt -u nullglob
 
 # Step 2: Helmfile Linting
 echo -e "\n${YELLOW}[Step 2/3] Performing Helmfile Environment Linting...${NC}"
