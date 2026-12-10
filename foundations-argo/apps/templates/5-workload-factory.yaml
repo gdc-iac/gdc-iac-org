@@ -18,14 +18,17 @@
 {{- range $proj := .Values.projects }}
 {{- range $zone, $wlist := (default dict $proj.workloads) }}
 {{- range $w := $wlist }}
+{{- $env := include "gdc-foundations-apps.environment" $ }}
+{{- $gitRepoURL := include "gdc-foundations-apps.gitRepoURL" $ }}
+{{- $chartRepoURL := include "gdc-foundations-apps.chartRepoURL" $ }}
 ---
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
-  name: {{ $.Values.environment }}-5-workload-factory-{{ $zone }}-{{ $w.name }}
+  name: {{ $env }}-5-workload-factory-{{ $zone }}-{{ $w.name }}
   namespace: {{ $.Values.argocdNamespace }}
   labels:
-    environment: {{ $.Values.environment }}
+    environment: {{ $env }}
     stage: 5-workload-factory
     zone: {{ $zone }}
     {{- if $proj.tenant }}
@@ -40,15 +43,15 @@ metadata:
 spec:
   project: {{ $.Values.project }}
   sources:
-    - repoURL: {{ $.Values.git.repoURL }}
+    - repoURL: {{ $gitRepoURL }}
       targetRevision: {{ $.Values.git.targetRevision }}
       ref: values
     {{- if $.Values.oci.enabled }}
-    - repoURL: {{ $.Values.oci.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       chart: {{ default "p1-resilient-3-tier-webapp" $w.chart }}
       targetRevision: {{ $.Values.oci.versions.p1Resilient3TierWebapp | quote }}
     {{- else }}
-    - repoURL: {{ $.Values.chartsGit.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       targetRevision: {{ $.Values.chartsGit.targetRevision }}
       path: {{ default "blueprints/patterns/p1-resilient-3-tier-webapp/chart" $w.path }}
     {{- end }}
