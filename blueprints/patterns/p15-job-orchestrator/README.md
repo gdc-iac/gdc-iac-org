@@ -20,7 +20,7 @@ Copyright 2026 Google. This software is provided as-is, without warranty or repr
 
 Disconnected sovereign organisations running on **Google Distributed Cloud Air-Gapped (`GDC-ag`)** do not have managed public-cloud equivalents to Cloud Scheduler, Cloud Workflows, Cloud Tasks, or Cloud Batch. Teams forced to improvise operational automation quickly hit a hard architectural false choice: either install heavy DAG Custom Resource Definitions (`CRDs`) that are outright prohibited on multi-tenant **Shared Clusters**, or string together unmonitored `CronJob` scripts that drift against GitOps, drop data slices during database maintenance, and fail silently when air-gapped alerting is unavailable.
 
-**Pattern 15 (`p15-job-orchestrator`)** resolves this tension with a single, hardened **Dual-Profile Generic Job Management & Orchestration Platform** serving both **Platform Administrators (`PA`)** and **Application Operators (`AO`)**. Every workload implements one orchestrator-agnostic container contract (`gdc-standard-job-runner-v1`), runs unchanged across **Profile B (`k8s-native`, 0 CRDs on Shared Clusters)** and **Profile A (`argo`, full DAGs on Standard Clusters)**, persists redacted Write-Ahead Logs (`WAL`) to 400-day retention-locked Object Storage before touching PostgreSQL, enforces bounded human-in-the-loop (`HITL`) compliance guardrails, and dispatches dual-path air-gapped notifications.
+**Pattern 15 (`p15-job-orchestrator`)** resolves this tension with a single, hardened **Dual-Profile Generic Job Management & Orchestration Platform** serving both **Platform Administrators (`PA`)** and **Application Operators (`AO`)**. Every workload implements one orchestrator-agnostic container contract (`gdc-standard-job-runner-v1`), runs unchanged across **Profile B (`k8s-native`, 0 CRDs on Shared Clusters)** and **Profile A (`argo`, full DAGs on Standard Clusters)**, persists redacted Write-Ahead Logs (`WAL`) to retention-locked Object Storage (30-day out-of-the-box default matching the GDC-ag retention cap, extendable after an IO cap increase) before touching PostgreSQL, enforces bounded human-in-the-loop (`HITL`) compliance guardrails, and dispatches dual-path air-gapped notifications.
 
 ![Pattern 15: GDC-ag Generic Job Management Platform Architecture](./diagrams/p15-job-orchestrator-arch.svg)
 
@@ -30,6 +30,7 @@ Disconnected sovereign organisations running on **Google Distributed Cloud Air-G
 > - **Runnable Custom Job Example (`inventory-audit-report` Code-to-Run):** [`examples/custom-job-inventory/README.md`](./examples/custom-job-inventory/README.md)
 > - **Runnable Per-Project Resource Quota Example (`enforce-project-quotas` Code-to-Run):** [`examples/per-project-resource-quotas/README.md`](./examples/per-project-resource-quotas/README.md)
 > - **Air-Gapped Notification & Incident Integration Guide:** [`docs/notification-integrations.md`](./docs/notification-integrations.md)
+> - **Customer Production Customisation Guide (Job Orchestrator & Per-Project Quotas):** [`docs/production-customisation-guide.md`](./docs/production-customisation-guide.md)
 
 ---
 
@@ -40,7 +41,7 @@ Pattern 15 enforces strict Separation of Duties (`SoD`) across GDC-ag infrastruc
 | Persona | Scope & Kubeconfig | Responsibilities in `p15-job-orchestrator` | Security & RBAC Boundary |
 | :--- | :--- | :--- | :--- |
 | **Infrastructure Operator (`IO`)** | Appliance, Zonal/Global APIs | Maintains physical rack capacity, base Managed Harbor registry, Cortex/Alertmanager infrastructure, and internal routing to enterprise SMTP, chat, and ITSM webhook endpoints. | Zero access to tenant job parameters, artifacts, or application namespaces. |
-| **Platform Administrator (`PA`)** | `GLOBAL_KUBECONFIG` & `MANAGEMENT_KUBECONFIG` (Stage 2) + `:8081` Admin Console | Provisions Stage 2 `DBCluster`, 400-day retention-locked `Bucket`, `ProjectNetworkPolicy` (applying intra-project egress **before** disabling DEP), and `ObservabilityPipeline`; governs `ALLOWED_NOTIFICATION_HOSTS`, approved worker templates/registries, namespace shard quotas, global Emergency Kill-Switch, and cross-project hygiene/enforcement jobs. | Authenticated via Keycloak OIDC (`pa-job-admin`) on `:8081` (`jobs_admin_session`); cross-project watchers use **metadata-only** `ClusterRole`s with zero access to tenant `Secret`s, `ConfigMap`s, or `pods/exec`. |
+| **Platform Administrator (`PA`)** | `GLOBAL_KUBECONFIG` & `MANAGEMENT_KUBECONFIG` (Stage 2) + `:8081` Admin Console | Provisions Stage 2 `DBCluster`, retention-locked `Bucket` (30d default, extendable via IO cap increase), `ProjectNetworkPolicy` (applying intra-project egress **before** disabling DEP), and `ObservabilityPipeline`; governs `ALLOWED_NOTIFICATION_HOSTS`, approved worker templates/registries, namespace shard quotas, global Emergency Kill-Switch, and cross-project hygiene/enforcement jobs. | Authenticated via Keycloak OIDC (`pa-job-admin`) on `:8081` (`jobs_admin_session`); cross-project watchers use **metadata-only** `ClusterRole`s with zero access to tenant `Secret`s, `ConfigMap`s, or `pods/exec`. |
 | **Application Operator (`AO`)** | `USER_CLUSTER_KUBECONFIG` (Stage 5) + `:8080` Job Portal & OpenAPI REST API | Registers, schedules, triggers (`Run Now`), pauses, and backfills project-scoped batch rollups, SLA monitors, compliance audits, HITL approvals, and namespace notification sinks on Shared (Profile B) or Standard (Profile A) clusters. | Authenticated via Keycloak OIDC (`ao-job-operator-<ns>`, `job-viewer-<ns>`) on `:8080` (`jobs_user_session`); confined strictly to authorised namespaces (`Role`/`RoleBinding`), receiving `401`/`403` on `:8081`. |
 
 ---
@@ -82,7 +83,7 @@ Exit code semantics are standardized across both profiles:
 ### 3.2 GDC Object Storage Adapter (`example-app/common/storage.py`)
 
 Workers and `p15-job-manager` use a unified storage abstraction with automatic pre-archive secret scrubbing and internal PKI TLS verification:
-- **GDC-ag Production (`S3_ENDPOINT="https://objectstorage.gdc.goog"`):** Uses `boto3` S3 Signature v4 verifying TLS against `AWS_CA_BUNDLE=/etc/gdc-certs/ca.crt` against a Zonal `Bucket` (`object.gdc.goog/v1`, `defaultObjectRetentionDays: 400`).
+- **GDC-ag Production (`S3_ENDPOINT="https://objectstorage.gdc.goog"`):** Uses `boto3` S3 Signature v4 verifying TLS against `AWS_CA_BUNDLE=/etc/gdc-certs/ca.crt` against a Zonal `Bucket` (`object.gdc.goog/v1`, `defaultObjectRetentionDays: 30` out-of-the-box default, extendable after an IO cap increase).
 - **Phase 2 Event-Driven Seam (`example-app/common/events.py`):** Exposes a clean `EventSink` / `TriggerAdapter` interface (`ObjectStorageWALSink` active today; pluggable `KafkaKRaftSink` stub ready for Pattern 4 event-driven pipelines).
 
 ---
@@ -159,7 +160,7 @@ kubectl --kubeconfig="${GLOBAL_KUBECONFIG}" apply -f p15-job-orchestrator/manife
 ./configure-blueprints.sh -p platform-jobs -r harbor.gdc.local/blueprint-images -n platform-jobs -d p15-job-orchestrator
 
 # 3. MANAGEMENT_KUBECONFIG: Provision PostgreSQL 15 HA DBCluster (explicit postgres.yaml — never apply Day-2 failover.yaml on Day 0),
-#    400d Retention Bucket & Observability CRDs
+#    Retention-Locked Bucket (30d default) & Observability CRDs
 kubectl --kubeconfig="${MANAGEMENT_KUBECONFIG}" apply -f p15-job-orchestrator/manifests/gdc/db/postgres.yaml
 kubectl --kubeconfig="${MANAGEMENT_KUBECONFIG}" apply -f p15-job-orchestrator/manifests/gdc/storage/bucket.yaml
 kubectl --kubeconfig="${MANAGEMENT_KUBECONFIG}" apply -f p15-job-orchestrator/manifests/gdc/monitoring/monitoring-target.yaml
@@ -214,9 +215,9 @@ helm upgrade --install p15-job-orchestrator ./p15-job-orchestrator/chart \
 
 | Deployment Tier | Target Topology | Compute Pool (`CPU-Only`) | Control Plane Footprint | Stage 2 Managed Services |
 | :--- | :--- | :--- | :--- | :--- |
-| **Shared Namespace (`Profile B`)** | Existing GDC-ag Shared Cluster | Shared CPU Worker Pool (`0` GPUs) | `p15-job-manager` x2 (`~0.75 vCPU`, `1.5 GiB RAM`) | Project/Shared `DBCluster` (`db-custom-2-8`, HA) + `Bucket` (`400d` lock) |
-| **Standard Pilot (`Profile A`, Recommended)** | Dedicated Standard Cluster | `2x n2-standard-4-gdc` (`8 vCPU`, `32 GiB RAM`, `0` GPUs) | `workflow-controller` x2 + `argo-server` x2 + `p15-job-manager` x2 (`~1.5 vCPU`, `3 GiB RAM`) | `DBCluster` (`db-custom-2-8`, `enableHighAvailability: true` + `enableAutoFailover: true`, `100Gi`) + `Bucket` (`400d` lock) |
-| **Enterprise Enclave (`50+` Jobs)** | Dedicated Standard Cluster | `3–4x n2-standard-8-gdc` (`24–32 vCPU`, `96–128 GiB RAM`, `0` GPUs) | `~2 vCPU`, `4 GiB RAM` + `25–50` concurrent sharded workers | `DBCluster` (`db-custom-4-16`, `200Gi+`) + `Bucket` (`400d` lock) + optional Phase 2 `p4` Kafka |
+| **Shared Namespace (`Profile B`)** | Existing GDC-ag Shared Cluster | Shared CPU Worker Pool (`0` GPUs) | `p15-job-manager` x2 (`~0.75 vCPU`, `1.5 GiB RAM`) | Project/Shared `DBCluster` (`db-custom-2-8`, HA) + `Bucket` (`30d` default lock) |
+| **Standard Pilot (`Profile A`, Recommended)** | Dedicated Standard Cluster | `2x n2-standard-4-gdc` (`8 vCPU`, `32 GiB RAM`, `0` GPUs) | `workflow-controller` x2 + `argo-server` x2 + `p15-job-manager` x2 (`~1.5 vCPU`, `3 GiB RAM`) | `DBCluster` (`db-custom-2-8`, `enableHighAvailability: true` + `enableAutoFailover: true`, `100Gi`) + `Bucket` (`30d` default lock) |
+| **Enterprise Enclave (`50+` Jobs)** | Dedicated Standard Cluster | `3–4x n2-standard-8-gdc` (`24–32 vCPU`, `96–128 GiB RAM`, `0` GPUs) | `~2 vCPU`, `4 GiB RAM` + `25–50` concurrent sharded workers | `DBCluster` (`db-custom-4-16`, `200Gi+`) + `Bucket` (`30d` default lock, extendable via IO cap) + optional Phase 2 `p4` Kafka |
 
 ### 8.2 Air-Gap Container Image BOM (Synced with [`external_images.txt`](./external_images.txt))
 
@@ -241,10 +242,12 @@ p15-job-orchestrator/
 ├── external_images.txt                # Pinned 3P Argo Workflows v3.6.2 images for Harbor mirroring
 ├── chart/                             # Issue #54 Helm chart (gdc.enabled=false, apps.enabled=true)
 ├── diagrams/
-│   └── p15-job-orchestrator-arch.svg  # Scalable architecture diagram (incl. Quota Job & :8088 Dashboard)
+│   ├── p15-job-orchestrator-arch.svg  # Scalable architecture diagram (incl. Quota Job & :8088 Dashboard)
+│   └── p15-production-customisation-boundary.svg  # Base pattern vs. customer production boundary
 ├── docs/
 │   ├── user-guide.md                  # PA & AO Operator Guide (incl. Sec 2.5 IAM Auth & Sec 4.1 Examples)
-│   └── notification-integrations.md   # Dual-path air-gapped alerting & HMAC outbox guide
+│   ├── notification-integrations.md   # Dual-path air-gapped alerting & HMAC outbox guide
+│   └── production-customisation-guide.md  # 15 PA/AO/IO customisations before production go-live
 ├── example-app/
 │   ├── common/                        # Shared S3 storage adapter & secret redaction
 │   ├── job-manager/                   # Dual-port FastAPI control plane (:8080 Portal, :8081 Admin)

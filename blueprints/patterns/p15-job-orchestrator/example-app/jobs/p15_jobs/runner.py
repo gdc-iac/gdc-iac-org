@@ -123,13 +123,13 @@ def run_worker_contract(
     result.setdefault("metrics", {})["duration_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
     sanitized = redact_payload(result)
 
-    # 1. Persist canonical local output file `/tmp/job-out/result.json`
-    result_path.parent.mkdir(parents=True, exist_ok=True)
-    result_path.write_text(json.dumps(sanitized, sort_keys=True, indent=2), encoding="utf-8")
-
-    # 2. Archive redacted result bundle to Object Storage (`s3://` on GDC-ag, `gs://` on GKE)
+    # 1. Archive redacted result bundle to Object Storage (`s3://` on GDC-ag, `gs://` on GKE)
+    #    (payload is already redacted above -> pass redact=False to avoid redundant regex passes)
     obj_key = build_job_artifact_key(ns, job_id, run_id, "result.json", ts=now)
-    sanitized["artifact_uri"] = store.put_json(obj_key, sanitized, redact=True)
+    sanitized["artifact_uri"] = store.put_json(obj_key, sanitized, redact=False)
+
+    # 2. Persist canonical local output file `/tmp/job-out/result.json` once
+    result_path.parent.mkdir(parents=True, exist_ok=True)
     result_path.write_text(json.dumps(sanitized, sort_keys=True, indent=2), encoding="utf-8")
     return sanitized
 

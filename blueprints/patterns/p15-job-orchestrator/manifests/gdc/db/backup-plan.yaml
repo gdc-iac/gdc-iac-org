@@ -1,0 +1,37 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Stage 2 Zonal Management API (`MANAGEMENT_KUBECONFIG` — APPLY AFTER `postgres.yaml` DBCluster EXISTS):
+# Automated backup schedule (`postgresql.dbadmin.gdc.goog/v1` BackupPlan) for `p15-jobs-db`.
+# Admission ordering note (`vbackupplan.postgresql.dbadmin.gdc.goog`):
+#   - An unpaused BackupPlan (`paused: false`) requires `DBCluster/p15-jobs-db` to exist first.
+#   - In Argo CD GitOps, `argocd.argoproj.io/sync-wave: "1"` sequences BackupPlan after DBCluster.
+#   - If your organisation's cluster-scoped `BackupRepository` is not named `dbs-backup-repository`,
+#     uncomment `fleet.dbadmin.goog/backup-repository` below (check `kubectl get backuprepositories.backup.gdc.goog`).
+apiVersion: postgresql.dbadmin.gdc.goog/v1
+kind: BackupPlan
+metadata:
+  name: p15-jobs-db-backup-plan
+  namespace: test-project # kpt-set: ${namespace}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    # fleet.dbadmin.goog/backup-repository: "org-1-backup-repository"
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+    project: test-project
+spec:
+  dbclusterRef: p15-jobs-db
+  backupRetainDays: 14
+  paused: false
+  PITREnabled: false

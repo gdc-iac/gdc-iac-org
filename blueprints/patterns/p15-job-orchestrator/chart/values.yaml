@@ -33,6 +33,8 @@ gdc:
     enabled: true
   zonal:
     enabled: true
+  observability:
+    enabled: true # Renders MonitoringTarget, MonitoringRule, LoggingTarget, LoggingRule & ObservabilityPipeline when gdc.zonal.enabled=true
   failover:
     enabled: false # Day-2 manual failover trigger; must remain false during normal sync
   db:
@@ -100,7 +102,7 @@ storage:
   bucketName: "p15-jobs-ledger"
   s3Endpoint: "https://objectstorage.gdc.goog"
   s3Region: "zone1"
-  retentionDays: 400
+  retentionDays: 30 # Default GDCag restrict-bucket-retention-policy cap is 30d; request an IO cap increase before raising (e.g., to 400)
 
 notifications:
   allowedHosts:
@@ -134,3 +136,31 @@ gateway:
     - "platform-admin"
   internalLoadBalancer:
     enabled: false
+
+# Optional native Kubernetes 1.30+ CEL ValidatingAdmissionPolicy guardrails (opt-in; zero external webhook pods)
+celGuardrails:
+  enabled: false
+  paramsNamespace: "kube-system"
+  privilegedUsers:
+    - "system:admin"
+    - "system:serviceaccount:argocd:argocd-application-controller"
+    - "system:serviceaccount:flux-system:kustomize-controller"
+    - "system:serviceaccount:kube-system:p15-platform-gitops-sa"
+  privilegedGroups:
+    - "system:masters"
+    - "gdc-platform-admins"
+
+# Optional Per-Project Resource Quotas Dashboard (:8088 HTTP, :9091 isolated /metrics) & default tiers ConfigMap
+quotas:
+  enabled: false
+  createDefaultTiers: true
+  jobId: "pa-project-quota-audit-15m"
+  dashboard:
+    replicas: 2
+    imageRepository: "p15-project-quota-job"
+    imageTag: "v1.0.0"
+    serviceAccountName: "p15-ao-worker-sa"
+    cookieSecretName: "p15-dashboard-cookie-secret"
+    cacheTtlSeconds: 20
+    metricsPort: 9091
+    corsAllowedOrigins: []

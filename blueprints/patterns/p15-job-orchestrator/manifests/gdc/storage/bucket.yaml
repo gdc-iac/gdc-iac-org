@@ -15,6 +15,10 @@
 # Stage 2 Zonal Management API (`MANAGEMENT_KUBECONFIG`):
 # Retention-locked S3-compatible GDC Object Storage Bucket for redacted job logs,
 # WAL failover envelopes, and pre-remediation KRM rollback snapshots.
+# Note: `spec.bucketPolicy.lockingPolicy` MUST be set at Bucket creation time (cannot be
+# enabled or disabled afterwards). By default, GDC air-gapped enforces a 30-day maximum
+# retention cap (`restrict-bucket-retention-policy`). Request an Infrastructure Operator
+# retention-limit increase before raising `defaultObjectRetentionDays` (e.g., to 400 days).
 apiVersion: object.gdc.goog/v1
 kind: Bucket
 metadata:
@@ -24,11 +28,11 @@ metadata:
     app.kubernetes.io/part-of: p15-job-orchestrator
     project: test-project
 spec:
-  description: "Immutable 400-day retention-locked ledger, WAL, and audit archive for p15-job-orchestrator"
+  description: "Immutable retention-locked ledger, WAL, and audit archive for p15-job-orchestrator"
   location: "zone1"
   storageClass: Standard
   bucketPolicy:
     corsPolicy:
       enableCorsPolicy: false
     lockingPolicy:
-      defaultObjectRetentionDays: 400
+      defaultObjectRetentionDays: 30

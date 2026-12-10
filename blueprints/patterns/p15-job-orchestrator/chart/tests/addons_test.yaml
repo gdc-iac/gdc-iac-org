@@ -1,0 +1,245 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+suite: p15-job-orchestrator opt-in CEL guardrails & quotas add-on tests
+templates:
+  - templates/apps/cel-guardrails.yaml
+  - templates/apps/quotas-addon.yaml
+tests:
+  - it: should not render CEL guardrails by default (celGuardrails.enabled is false)
+    template: templates/apps/cel-guardrails.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: should not render quotas add-on by default (quotas.enabled is false)
+    template: templates/apps/quotas-addon.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: should render all 9 native CEL ValidatingAdmissionPolicy resources with custom privileged principals when enabled
+    set:
+      celGuardrails:
+        enabled: true
+        paramsNamespace: kube-system
+        privilegedUsers:
+          - system:admin
+          - system:serviceaccount:argocd:custom-controller
+        privilegedGroups:
+          - system:masters
+          - sovereign-pa-admins
+    template: templates/apps/cel-guardrails.yaml
+    asserts:
+      - hasDocuments:
+          count: 9
+      - isKind:
+          of: ValidatingAdmissionPolicy
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: gdc-p15-security-guardrails
+        documentIndex: 0
+      - isKind:
+          of: ConfigMap
+        documentIndex: 4
+      - equal:
+          path: metadata.name
+          value: p15-quota-policy-params
+        documentIndex: 4
+      - equal:
+          path: data.privilegedUsers
+          value: "system:admin,system:serviceaccount:argocd:custom-controller"
+        documentIndex: 4
+      - equal:
+          path: data.privilegedGroups
+          value: "system:masters,sovereign-pa-admins"
+        documentIndex: 4
+      - isKind:
+          of: ValidatingAdmissionPolicyBinding
+        documentIndex: 6
+      - equal:
+          path: spec.paramRef.parameterNotFoundAction
+          value: Deny
+        documentIndex: 6
+      - isKind:
+          of: ValidatingAdmissionPolicy
+        documentIndex: 7
+      - equal:
+          path: metadata.name
+          value: gdc-lock-quota-policy-configmaps
+        documentIndex: 7
+
+  - it: should honour explicit empty lists [] for celGuardrails.privilegedUsers and privilegedGroups without reverting to defaults
+    set:
+      celGuardrails:
+        enabled: true
+        privilegedUsers: []
+        privilegedGroups: []
+    template: templates/apps/cel-guardrails.yaml
+    asserts:
+      - hasDocuments:
+          count: 9
+      - isKind:
+          of: ConfigMap
+        documentIndex: 4
+      - equal:
+          path: data.privilegedUsers
+          value: ""
+        documentIndex: 4
+      - equal:
+          path: data.privilegedGroups
+          value: ""
+        documentIndex: 4
+
+  - it: should render hardened quotas dashboard, isolated :9091 metrics port, NetworkPolicy, PDB, and default p15-quota-tiers when enabled
+    set:
+      global:
+        namespace: custom-jobs-ns
+        registry: harbor.corp.local/blueprints
+        imagePullSecrets:
+          - name: harbor-creds
+        commonLabels:
+          environment: sovereign-prod
+      quotas:
+        enabled: true
+        dashboard:
+          replicas: 3
+          corsAllowedOrigins:
+            - https://quotas.corp.local
+            - https://portal.corp.local
+    template: templates/apps/quotas-addon.yaml
+    asserts:
+      - hasDocuments:
+          count: 7
+      - isKind:
+          of: Deployment
+        documentIndex: 0
+      - equal:
+          path: spec.replicas
+          value: 3
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: p15-pa-critical
+        documentIndex: 0
+      - equal:
+          path: metadata.labels.environment
+          value: sovereign-prod
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.imagePullSecrets[0].name
+          value: harbor-creds
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].ports[1].containerPort
+          value: 9091
+        documentIndex: 0
+      - isKind:
+          of: PodDisruptionBudget
+        documentIndex: 1
+      - isKind:
+          of: Service
+        documentIndex: 2
+      - equal:
+          path: spec.ports[0].port
+          value: 8088
+        documentIndex: 2
+      - equal:
+          path: spec.ports[1].port
+          value: 9091
+        documentIndex: 2
+      - isKind:
+          of: NetworkPolicy
+        documentIndex: 3
+      - equal:
+          path: spec.ingress[1].ports[0].port
+          value: 9091
+        documentIndex: 3
+      - equal:
+          path: spec.ingress[1].from[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: platform-obs
+        documentIndex: 3
+      - isKind:
+          of: ConfigMap
+        documentIndex: 4
+      - equal:
+          path: metadata.name
+          value: p15-quota-tiers
+        documentIndex: 4
+      - equal:
+          path: metadata.labels["p15.gdc.goog/quota-managed"]
+          value: "true"
+        documentIndex: 4
+      - isKind:
+          of: Role
+        documentIndex: 5
+      - equal:
+          path: metadata.name
+          value: p15-quota-registry-reader-role
+        documentIndex: 5
+      - equal:
+          path: rules[0].resources[0]
+          value: configmaps
+        documentIndex: 5
+      - isKind:
+          of: RoleBinding
+        documentIndex: 6
+      - equal:
+          path: subjects[0].name
+          value: p15-ao-worker-sa
+        documentIndex: 6
+
+  - it: should omit p15-quota-tiers when quotas.createDefaultTiers is false while keeping ConfigMap reader RBAC
+    set:
+      quotas:
+        enabled: true
+        createDefaultTiers: false
+    template: templates/apps/quotas-addon.yaml
+    asserts:
+      - hasDocuments:
+          count: 6
+      - isKind:
+          of: Role
+        documentIndex: 4
+      - isKind:
+          of: RoleBinding
+        documentIndex: 5
+
+  - it: should suppress both opt-in add-ons when apps.enabled is false
+    set:
+      apps:
+        enabled: false
+      celGuardrails:
+        enabled: true
+      quotas:
+        enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: should not panic when celGuardrails or quotas values are explicitly null
+    set:
+      celGuardrails: null
+      quotas: null
+    asserts:
+      - hasDocuments:
+          count: 0

@@ -60,6 +60,34 @@ class DashboardSecurityError(Exception):
     """Raised on CSRF or cross-origin policy violations (HTTP 400/403)."""
 
 
+def parse_cors_allowed_origins(raw: str | list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    """Parse `CORS_ALLOWED_ORIGINS` into normalised exact `scheme://netloc` origins.
+
+    Strictly rejects wildcard entries (`*`, `https://*.example`), `null`, non-HTTP(S)
+    schemes, and origins with embedded paths, queries, fragments, or userinfo so callers
+    match `p15-job-manager` exact-origin allowlist semantics with fail-closed posture.
+    """
+    if raw is None:
+        return ()
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    origins: list[str] = []
+    for entry in items:
+        candidate = str(entry or "").strip().rstrip("/")
+        if not candidate or "*" in candidate or candidate.lower() == "null":
+            continue
+        parsed = urllib.parse.urlparse(candidate)
+        scheme = parsed.scheme.lower()
+        netloc = parsed.netloc.lower()
+        if scheme not in ("http", "https") or not netloc:
+            continue
+        if parsed.username or parsed.password or parsed.path or parsed.params or parsed.query or parsed.fragment:
+            continue
+        normalised = f"{scheme}://{netloc}"
+        if normalised not in origins:
+            origins.append(normalised)
+    return tuple(origins)
+
+
 @dataclass(frozen=True)
 class DashboardPrincipal:
     subject: str
@@ -188,6 +216,7 @@ class DashboardOIDCAuthenticator:
         oidc_token_url: str | None = None,
         oidc_client_id: str | None = None,
         oidc_redirect_uri: str | None = None,
+        cors_allowed_origins: str | list[str] | tuple[str, ...] | None = None,
         allowed_audiences: list[str] | None = None,
         cookie_secret: str | None = None,
         cookie_secure: bool | None = None,
@@ -234,6 +263,12 @@ class DashboardOIDCAuthenticator:
             if oidc_redirect_uri is not None
             else os.getenv("OIDC_REDIRECT_URI", "")
         ).strip()
+        raw_cors = (
+            cors_allowed_origins
+            if cors_allowed_origins is not None
+            else os.getenv("CORS_ALLOWED_ORIGINS", "")
+        )
+        self.cors_allowed_origins: tuple[str, ...] = parse_cors_allowed_origins(raw_cors)
 
         env_auds = [a.strip() for a in os.getenv("OIDC_AUDIENCE", "").split(",") if a.strip()]
         base_auds = [
@@ -260,6 +295,7 @@ class DashboardOIDCAuthenticator:
         self._jwks_lock = threading.Lock()
         self._cached_jwks: tuple[float, dict[str, rsa.RSAPublicKey]] | None = None
         self._last_force_refresh_mono: float = 0.0
+        self._tls_ctx_cache: tuple[str, float, ssl.SSLContext] | None = None
 
     @property
     def pkce_enabled(self) -> bool:
@@ -267,11 +303,19 @@ class DashboardOIDCAuthenticator:
 
     def _tls_context(self) -> ssl.SSLContext:
         ca_bundle = os.getenv("GDC_CA_BUNDLE", "/etc/gdc-certs/ca.crt")
-        return (
-            ssl.create_default_context(cafile=ca_bundle)
-            if (ca_bundle and Path(ca_bundle).is_file())
-            else ssl.create_default_context()
-        )
+        ca_path = Path(ca_bundle) if ca_bundle else None
+        if ca_path is not None and ca_path.is_file():
+            mtime = ca_path.stat().st_mtime
+            if self._tls_ctx_cache and self._tls_ctx_cache[0] == ca_bundle and self._tls_ctx_cache[1] == mtime:
+                return self._tls_ctx_cache[2]
+            ctx = ssl.create_default_context(cafile=ca_bundle)
+            self._tls_ctx_cache = (ca_bundle, mtime, ctx)
+            return ctx
+        if self._tls_ctx_cache and self._tls_ctx_cache[0] == "":
+            return self._tls_ctx_cache[2]
+        ctx = ssl.create_default_context()
+        self._tls_ctx_cache = ("", 0.0, ctx)
+        return ctx
 
     def _fetch_jwks_keys(self, force_refresh: bool = False) -> dict[str, rsa.RSAPublicKey]:
         with self._jwks_lock:

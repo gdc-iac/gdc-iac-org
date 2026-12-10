@@ -92,6 +92,17 @@ class SelfHealingAndEnforcementEngine:
         self._live_targets: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._target_inspector = target_inspector or self._default_inspect_target
         self._target_mutator = target_mutator or self._default_mutate_target
+        self._mutator_accepts_rv = self._check_mutator_accepts_rv(self._target_mutator)
+
+    @staticmethod
+    def _check_mutator_accepts_rv(fn: Any) -> bool:
+        try:
+            params = inspect.signature(fn).parameters
+            return "expected_resource_version" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            return False
 
     def register_mock_target(self, kind: str, namespace: str, name: str, state: dict[str, Any]) -> None:
         self._live_targets[(kind, namespace, name)] = json.loads(json.dumps(state))
@@ -288,10 +299,12 @@ class SelfHealingAndEnforcementEngine:
         when = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         now_iso = normalize_utc_iso(when)
         reaped: list[dict[str, Any]] = []
-        for run in self.ledger.list_job_runs(limit=200):
-            if run["status"] not in ("Running", "Pending"):
-                continue
-            job = self.ledger.get_job_definition(run["job_id"])
+        job_cache: dict[str, dict[str, Any] | None] = {}
+        for run in self.ledger.list_active_job_runs(limit=200):
+            jid = run["job_id"]
+            if jid not in job_cache:
+                job_cache[jid] = self.ledger.get_job_definition(jid)
+            job = job_cache[jid]
             if not job:
                 continue
             started_dt = datetime.fromisoformat(run["started_at"].replace("Z", "+00:00"))
@@ -345,15 +358,7 @@ class SelfHealingAndEnforcementEngine:
         expected_rv: str | None = None,
     ) -> Any:
         """Invoke `_target_mutator`, forwarding `expected_resource_version` when supported (live K8s TOCTOU)."""
-        try:
-            sig = inspect.signature(self._target_mutator)
-            params = sig.parameters
-            accepts_rv = "expected_resource_version" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
-        except (TypeError, ValueError):
-            accepts_rv = False
-        if accepts_rv:
+        if self._mutator_accepts_rv:
             return self._target_mutator(
                 kind, namespace, name, patch, expected_resource_version=expected_rv
             )
@@ -405,18 +410,14 @@ class SelfHealingAndEnforcementEngine:
 
             self.metrics.inc_violation(job["namespace"], job_id, severity, mode)
 
-            # Check GitOps Tug-of-War (`< 3600s` repeat drift after a prior remediation!) & Cooldown
-            prior = self.ledger.list_findings(target_ref=(t_kind, t_ns, t_name))
-            recent_remediated = [
-                p
-                for p in prior
-                if p["status"] == "remediated"
-                and p.get("remediated_at")
-                and (
-                    when - datetime.fromisoformat(p["remediated_at"].replace("Z", "+00:00"))
-                ).total_seconds()
-                < 3600
-            ]
+            # Check GitOps Tug-of-War (`< 3600s` repeat drift after a prior remediation) & Cooldown in O(1)
+            latest_rem = self.ledger.latest_remediated_at((t_kind, t_ns, t_name))
+            secs_since_rem = (
+                (when - datetime.fromisoformat(latest_rem.replace("Z", "+00:00"))).total_seconds()
+                if latest_rem
+                else None
+            )
+            recent_remediated = secs_since_rem is not None and secs_since_rem < 3600
 
             if mode == "auto-remediate" and recent_remediated:
                 if v.get("reverted_after_remediation", True):
@@ -450,15 +451,7 @@ class SelfHealingAndEnforcementEngine:
                     )
 
             # Check explicit per-resource cooldown (>1h custom cooldown windows)
-            in_cooldown = any(
-                p["status"] == "remediated"
-                and p.get("remediated_at")
-                and (
-                    when - datetime.fromisoformat(p["remediated_at"].replace("Z", "+00:00"))
-                ).total_seconds()
-                < cooldown_secs
-                for p in prior
-            )
+            in_cooldown = secs_since_rem is not None and secs_since_rem < cooldown_secs
 
             if mode == "audit":
                 f_rec = self.ledger.upsert_finding(

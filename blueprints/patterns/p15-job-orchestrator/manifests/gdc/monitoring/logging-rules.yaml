@@ -29,7 +29,7 @@ spec:
     - alert: P15CriticalEnforcementEscalation
       expr: |
         sum by (namespace) (
-          count_over_time({namespace="test-project", app="p15-job-manager"} |= "CRITICAL_ENFORCEMENT_ESCALATION" [5m])
+          count_over_time({namespace="test-project", service_name="p15-job-orchestrator", pod=~"p15-job-manager.*"} |= "CRITICAL_ENFORCEMENT_ESCALATION" [5m])
         ) > 0
       for: 0m
       labels:
@@ -42,7 +42,7 @@ spec:
     - alert: P15RemediationTOCTOUConflict
       expr: |
         sum by (namespace) (
-          count_over_time({namespace="test-project", app="p15-job-manager"} |= "TOCTOU_CONFLICT" [5m])
+          count_over_time({namespace="test-project", service_name="p15-job-orchestrator", pod=~"p15-job-manager.*"} |= "TOCTOU_CONFLICT" [5m])
         ) > 0
       for: 0m
       labels:

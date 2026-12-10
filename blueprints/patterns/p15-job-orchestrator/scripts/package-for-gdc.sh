@@ -46,7 +46,6 @@ if [[ -d "${PATTERN_DIR}/example-app/common" ]]; then
   for ctx in \
     "${PATTERN_DIR}/example-app/job-manager" \
     "${PATTERN_DIR}/example-app/jobs" \
-    "${PATTERN_DIR}/example-app/mock-notifier" \
     "${PATTERN_DIR}/examples/custom-job-inventory" \
     "${PATTERN_DIR}/examples/per-project-resource-quotas"; do
     if [[ -d "${ctx}" ]]; then
@@ -96,9 +95,14 @@ mkdir -p "${PACKAGE_DIR}"
   echo "## Production Manifests, Helm Chart & 3P Image Pin List"
   (
     cd "${PATTERN_DIR}"
-    find "manifests/gdc" "manifests/apps" "external_images.txt" \
-         $( [[ -d "chart" ]] && echo "chart" ) \
-         -type f 2>/dev/null | sort | xargs -r sha256sum
+    find_paths=("manifests/gdc" "manifests/apps" "external_images.txt")
+    if [[ -d "chart" ]]; then
+      find_paths+=("chart")
+    fi
+    if [[ -d "examples/per-project-resource-quotas/manifests" ]]; then
+      find_paths+=("examples/per-project-resource-quotas/manifests")
+    fi
+    find "${find_paths[@]}" -type f 2>/dev/null | sort | xargs -r sha256sum
   )
 } > "${BOM_FILE}"
 

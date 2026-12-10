@@ -72,6 +72,13 @@ ALTER TABLE platform_jobs.job_runs
 CREATE INDEX IF NOT EXISTS idx_job_runs_job_status
     ON platform_jobs.job_runs (job_id, status, started_at DESC);
 
+CREATE INDEX IF NOT EXISTS idx_job_runs_active
+    ON platform_jobs.job_runs (status, started_at DESC)
+    WHERE status IN ('Pending', 'Running');
+
+CREATE INDEX IF NOT EXISTS idx_job_runs_ns_started
+    ON platform_jobs.job_runs (namespace, started_at DESC);
+
 CREATE TABLE IF NOT EXISTS platform_jobs.watermarks (
     job_id                  TEXT NOT NULL,
     shard_key               TEXT NOT NULL DEFAULT 'all',
@@ -103,6 +110,9 @@ CREATE TABLE IF NOT EXISTS platform_jobs.enforcement_findings (
 
 CREATE INDEX IF NOT EXISTS idx_enforcement_findings_target
     ON platform_jobs.enforcement_findings (target_kind, target_namespace, target_name, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_enforcement_findings_ns_created
+    ON platform_jobs.enforcement_findings (namespace, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS platform_jobs.remediation_approvals (
     approval_id             TEXT PRIMARY KEY,
@@ -167,6 +177,16 @@ CREATE INDEX IF NOT EXISTS idx_notification_outbox_pending
     ON platform_jobs.notification_outbox (status, next_retry_at, lease_expires_at)
     WHERE status IN ('pending', 'in_flight');
 
+CREATE INDEX IF NOT EXISTS idx_notification_outbox_dedup
+    ON platform_jobs.notification_outbox (dedup_key, sink_name, created_at DESC)
+    WHERE status = 'delivered';
+
+CREATE TABLE IF NOT EXISTS platform_jobs.platform_state (
+    state_key               TEXT PRIMARY KEY,
+    state_json              JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS platform_jobs.notification_sinks (
     sink_name               TEXT PRIMARY KEY,
     namespace               TEXT NOT NULL,
@@ -198,3 +218,6 @@ CREATE TABLE IF NOT EXISTS platform_jobs.project_quota_index (
 
 CREATE INDEX IF NOT EXISTS idx_project_quota_index_triage
     ON platform_jobs.project_quota_index (shard_key, health, peak_util_pct DESC);
+
+CREATE INDEX IF NOT EXISTS idx_project_quota_index_health_updated
+    ON platform_jobs.project_quota_index (health, updated_at DESC);

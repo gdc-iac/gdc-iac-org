@@ -62,7 +62,7 @@ class ObjectStorageWALSink(EventSink):
             "published_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "payload": redact_payload(payload),
         }
-        return self.storage.put_json(obj_key, envelope, redact=True)
+        return self.storage.put_json(obj_key, envelope, redact=False)
 
     def health_check(self) -> dict[str, Any]:
         return {"sink": "ObjectStorageWALSink", "mode": self.storage.mode, "healthy": True}

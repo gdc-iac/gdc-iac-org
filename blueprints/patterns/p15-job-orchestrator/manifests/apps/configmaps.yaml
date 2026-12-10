@@ -28,6 +28,14 @@ metadata:
   labels:
     app.kubernetes.io/part-of: p15-job-orchestrator
 data:
+  executor: |
+    securityContext:
+      runAsNonRoot: true
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop:
+          - ALL
   workflowDefaults: |
     metadata:
       labels:
