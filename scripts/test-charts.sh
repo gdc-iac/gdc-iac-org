@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-set -euo pipefail
+set -eu
 shopt -s nullglob
 
 # Change straight to directory of this script, then go up one level to repo root
@@ -26,7 +26,10 @@ run_kubeconform() {
   local values_file="${2:-}"
   if [ -n "$values_file" ]; then
     echo "   -> Using CI fixture: ${values_file#"$chart"/}"
-    helm template test-release "$chart" -f "$values_file" | kubeconform -strict -summary -skip "$KUBECONFORM_SKIP"
+    (
+      set -o pipefail
+      helm template test-release "$chart" -f "$values_file" | kubeconform -strict -summary -skip "$KUBECONFORM_SKIP"
+    )
   else
     helm template test-release "$chart" | kubeconform -strict -summary -skip "$KUBECONFORM_SKIP"
   fi
@@ -38,7 +41,10 @@ run_conftest() {
   local values_file="${3:-}"
   if [ -n "$values_file" ]; then
     echo "   -> Using CI fixture: ${values_file#"$chart"/}"
-    helm template test-release "$chart" -f "$values_file" | conftest test -p "$policy_dir" -
+    (
+      set -o pipefail
+      helm template test-release "$chart" -f "$values_file" | conftest test -p "$policy_dir" -
+    )
   else
     helm template test-release "$chart" | conftest test -p "$policy_dir" -
   fi
