@@ -1,0 +1,273 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: monitoringtargets.monitoring.gdc.goog
+spec:
+  group: monitoring.gdc.goog
+  names:
+    kind: MonitoringTarget
+    listKind: MonitoringTargetList
+    plural: monitoringtargets
+    singular: monitoringtarget
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+              properties:
+                selector:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                podMetricsEndpoints:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                  properties:
+                    scheme:
+                      type: object
+                      properties:
+                        value:
+                          type: string
+                          enum: ["http", "https"]
+                    path:
+                      type: object
+                      properties:
+                        value:
+                          type: string
+                          pattern: "^/.*"
+                    scrapeInterval:
+                      type: string
+                      pattern: "^[0-9]+(ms|s|m|h)$"
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: monitoringrules.monitoring.gdc.goog
+spec:
+  group: monitoring.gdc.goog
+  names:
+    kind: MonitoringRule
+    listKind: MonitoringRuleList
+    plural: monitoringrules
+    singular: monitoringrule
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+              properties:
+                interval:
+                  type: string
+                  pattern: "^[0-9]+(ms|s|m|h)$"
+                alertRules:
+                  type: array
+                  items:
+                    type: object
+                    required: ["alert", "expr"]
+                    x-kubernetes-preserve-unknown-fields: true
+                    properties:
+                      alert:
+                        type: string
+                        minLength: 1
+                      expr:
+                        type: string
+                        minLength: 1
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: loggingtargets.logging.gdc.goog
+spec:
+  group: logging.gdc.goog
+  names:
+    kind: LoggingTarget
+    listKind: LoggingTargetList
+    plural: loggingtargets
+    singular: loggingtarget
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+              properties:
+                logAccessLevel:
+                  type: string
+                  enum: ["ao", "pa", "io"]
+                parser:
+                  type: string
+                  minLength: 1
+                selector:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                  properties:
+                    matchPodNames:
+                      type: array
+                      items:
+                        type: string
+                        pattern: "^[a-z0-9-]+$"
+                    matchContainerNames:
+                      type: array
+                      items:
+                        type: string
+                        pattern: "^[a-z0-9-]+$"
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: loggingrules.logging.gdc.goog
+spec:
+  group: logging.gdc.goog
+  names:
+    kind: LoggingRule
+    listKind: LoggingRuleList
+    plural: loggingrules
+    singular: loggingrule
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+              properties:
+                source:
+                  type: string
+                  enum: ["operational", "audit"]
+                interval:
+                  type: string
+                  pattern: "^[0-9]+(ms|s|m|h)$"
+                alertRules:
+                  type: array
+                  items:
+                    type: object
+                    required: ["alert", "expr"]
+                    x-kubernetes-preserve-unknown-fields: true
+                    properties:
+                      alert:
+                        type: string
+                        minLength: 1
+                      expr:
+                        type: string
+                        minLength: 1
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: siemorgforwarders.logging.gdc.goog
+spec:
+  group: logging.gdc.goog
+  names:
+    kind: SIEMOrgForwarder
+    listKind: SIEMOrgForwarderList
+    plural: siemorgforwarders
+    singular: siemorgforwarder
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+              properties:
+                source:
+                  type: string
+                  enum: ["operational", "audit"]
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: dashboards.observability.gdc.goog
+spec:
+  group: observability.gdc.goog
+  names:
+    kind: Dashboard
+    listKind: DashboardList
+    plural: dashboards
+    singular: dashboard
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: observabilitypipelines.observability.gdc.goog
+spec:
+  group: observability.gdc.goog
+  names:
+    kind: ObservabilityPipeline
+    listKind: ObservabilityPipelineList
+    plural: observabilitypipelines
+    singular: observabilitypipeline
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true

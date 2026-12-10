@@ -1,0 +1,575 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: buckets.object.gdc.goog
+spec:
+  group: object.gdc.goog
+  names:
+    kind: Bucket
+    listKind: BucketList
+    plural: buckets
+    singular: bucket
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+              properties:
+                location:
+                  type: string
+                  minLength: 1
+                storageClass:
+                  type: string
+                  minLength: 1
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clusters.cluster.gdc.goog
+spec:
+  group: cluster.gdc.goog
+  names:
+    kind: Cluster
+    listKind: ClusterList
+    plural: clusters
+    singular: cluster
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: notebooks.aiplatform.gdc.goog
+spec:
+  group: aiplatform.gdc.goog
+  names:
+    kind: Notebook
+    listKind: NotebookList
+    plural: notebooks
+    singular: notebook
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: dbclusters.postgresql.dbadmin.gdc.goog
+spec:
+  group: postgresql.dbadmin.gdc.goog
+  names:
+    kind: DBCluster
+    listKind: DBClusterList
+    plural: dbclusters
+    singular: dbcluster
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              required: ["primarySpec"]
+              x-kubernetes-preserve-unknown-fields: true
+              properties:
+                primarySpec:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: backupplans.postgresql.dbadmin.gdc.goog
+spec:
+  group: postgresql.dbadmin.gdc.goog
+  names:
+    kind: BackupPlan
+    listKind: BackupPlanList
+    plural: backupplans
+    singular: backupplan
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: dbclusters.oracle.dbadmin.gdc.goog
+spec:
+  group: oracle.dbadmin.gdc.goog
+  names:
+    kind: DBCluster
+    listKind: DBClusterList
+    plural: dbclusters
+    singular: dbcluster
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: failovers.fleet.dbadmin.gdc.goog
+spec:
+  group: fleet.dbadmin.gdc.goog
+  names:
+    kind: Failover
+    listKind: FailoverList
+    plural: failovers
+    singular: failover
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: backupplans.backup.gdc.goog
+spec:
+  group: backup.gdc.goog
+  names:
+    kind: BackupPlan
+    listKind: BackupPlanList
+    plural: backupplans
+    singular: backupplan
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: backuprepositories.backup.gdc.goog
+spec:
+  group: backup.gdc.goog
+  names:
+    kind: BackupRepository
+    listKind: BackupRepositoryList
+    plural: backuprepositories
+    singular: backuprepository
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clusterbackupplans.backup.gdc.goog
+spec:
+  group: backup.gdc.goog
+  names:
+    kind: ClusterBackupPlan
+    listKind: ClusterBackupPlanList
+    plural: clusterbackupplans
+    singular: clusterbackupplan
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clusterbackuprepositories.backup.gdc.goog
+spec:
+  group: backup.gdc.goog
+  names:
+    kind: ClusterBackupRepository
+    listKind: ClusterBackupRepositoryList
+    plural: clusterbackuprepositories
+    singular: clusterbackuprepository
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: harborinstances.artifactregistry.gdc.goog
+spec:
+  group: artifactregistry.gdc.goog
+  names:
+    kind: HarborInstance
+    listKind: HarborInstanceList
+    plural: harborinstances
+    singular: harborinstance
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: harborinstanceprojects.artifactregistry.gdc.goog
+spec:
+  group: artifactregistry.gdc.goog
+  names:
+    kind: HarborInstanceProject
+    listKind: HarborInstanceProjectList
+    plural: harborinstanceprojects
+    singular: harborinstanceproject
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: harborinstancebackupplans.artifactregistry.gdc.goog
+spec:
+  group: artifactregistry.gdc.goog
+  names:
+    kind: HarborInstanceBackupPlan
+    listKind: HarborInstanceBackupPlanList
+    plural: harborinstancebackupplans
+    singular: harborinstancebackupplan
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: harborinstancebackuprepositories.artifactregistry.gdc.goog
+spec:
+  group: artifactregistry.gdc.goog
+  names:
+    kind: HarborInstanceBackupRepository
+    listKind: HarborInstanceBackupRepositoryList
+    plural: harborinstancebackuprepositories
+    singular: harborinstancebackuprepository
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: virtualmachines.virtualmachine.gdc.goog
+spec:
+  group: virtualmachine.gdc.goog
+  names:
+    kind: VirtualMachine
+    listKind: VirtualMachineList
+    plural: virtualmachines
+    singular: virtualmachine
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: virtualmachines.virtualmachine.compute.gdc.goog
+spec:
+  group: virtualmachine.compute.gdc.goog
+  names:
+    kind: VirtualMachine
+    listKind: VirtualMachineList
+    plural: virtualmachines
+    singular: virtualmachine
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: virtualmachinedisks.virtualmachine.gdc.goog
+spec:
+  group: virtualmachine.gdc.goog
+  names:
+    kind: VirtualMachineDisk
+    listKind: VirtualMachineDiskList
+    plural: virtualmachinedisks
+    singular: virtualmachinedisk
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: virtualmachineexternalaccesses.virtualmachine.gdc.goog
+spec:
+  group: virtualmachine.gdc.goog
+  names:
+    kind: VirtualMachineExternalAccess
+    listKind: VirtualMachineExternalAccessList
+    plural: virtualmachineexternalaccesses
+    singular: virtualmachineexternalaccess
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: virtualmachineaccessrequests.virtualmachine.gdc.goog
+spec:
+  group: virtualmachine.gdc.goog
+  names:
+    kind: VirtualMachineAccessRequest
+    listKind: VirtualMachineAccessRequestList
+    plural: virtualmachineaccessrequests
+    singular: virtualmachineaccessrequest
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: virtualmachinebackupplans.virtualmachine.gdc.goog
+spec:
+  group: virtualmachine.gdc.goog
+  names:
+    kind: VirtualMachineBackupPlan
+    listKind: VirtualMachineBackupPlanList
+    plural: virtualmachinebackupplans
+    singular: virtualmachinebackupplan
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: virtualmachinebackupplantemplates.virtualmachine.gdc.goog
+spec:
+  group: virtualmachine.gdc.goog
+  names:
+    kind: VirtualMachineBackupPlanTemplate
+    listKind: VirtualMachineBackupPlanTemplateList
+    plural: virtualmachinebackupplantemplates
+    singular: virtualmachinebackupplantemplate
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
