@@ -36,24 +36,24 @@ Create a default fully qualified app name.
 {{- end }}
 
 {{/*
-Resolve target namespace: prefers global.namespace, then namespace, then Release.Namespace.
+Resolve target namespace: requires global.namespace or namespace.
 */}}
 {{- define "p4-event-driven-kafka.namespace" -}}
-{{- coalesce .Values.global.namespace .Values.namespace .Release.Namespace }}
+{{- required "global.namespace (or namespace) is required" (coalesce .Values.global.namespace .Values.namespace) }}
 {{- end }}
 
 {{/*
-Resolve GDC project ID: prefers global.projectId, then global.namespace.
+Resolve GDC project ID: requires global.projectId.
 */}}
 {{- define "p4-event-driven-kafka.projectId" -}}
-{{- coalesce .Values.global.projectId .Values.global.namespace .Values.namespace .Release.Namespace }}
+{{- required "global.projectId is required" .Values.global.projectId }}
 {{- end }}
 
 {{/*
-Resolve container image registry prefix.
+Resolve container image registry prefix: requires global.registry or registry.
 */}}
 {{- define "p4-event-driven-kafka.registry" -}}
-{{- coalesce .Values.global.registry .Values.registry "harbor.gdc.local/blueprint-images" }}
+{{- required "global.registry (or registry) is required" (coalesce .Values.global.registry .Values.registry) }}
 {{- end }}
 
 {{/*

@@ -14,9 +14,9 @@
 
 # Global context parameters injected by the GDC IaC framework (Helmfile / ArgoCD)
 global:
-  projectId: "test-project"
-  namespace: "test-project"
-  registry: "harbor001-test-project.org-12345.zone1.google.gdch.test/iac"
+  projectId: ""
+  namespace: ""
+  registry: ""
   imagePullSecrets:
     - name: "harbor-creds"
   commonLabels: {}
@@ -66,7 +66,7 @@ vault:
   extraVolumes: []
   extraVolumeMounts: []
   kms:
-    region: "zone1"
+    region: ""
     keyName: "vault-unseal-key"
     algorithm: "AES_256_GCM"
   bridge:
@@ -75,7 +75,7 @@ vault:
       repository: "gdc-kms-bridge"
       tag: "1.0.0"
       pullPolicy: "IfNotPresent"
-    kmsEndpoint: "https://kms.org-12345.zone1.google.gdch.test"
+    kmsEndpoint: ""
     secretName: "gdc-kms-sa"
     secretKey: "vault-kms-sa.json"
     listenAddr: "127.0.0.1:443"
