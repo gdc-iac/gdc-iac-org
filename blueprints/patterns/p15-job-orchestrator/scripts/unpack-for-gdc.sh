@@ -139,7 +139,7 @@ fi
 validate_tar_paths "${MANIFESTS_TAR}"
 mkdir -p "${OUTPUT_DIR}"
 tar --no-same-owner --no-same-permissions -xzf "${MANIFESTS_TAR}" -C "${OUTPUT_DIR}"
-# Remove any GKE Stepping-Stone emulation manifests on high-side unpack so operators apply only GDC-ag assets
+# Remove any non-production emulation manifests on high-side unpack so operators apply only GDC-ag assets
 rm -rf "${OUTPUT_DIR}/manifests/gcp"
 echo "[OK] Safely extracted production manifests/gdc/, manifests/apps/, and chart/ to ${OUTPUT_DIR}/."
 
@@ -181,7 +181,7 @@ fi
 
 echo "=================================================================="
 echo " Unpack complete! Next steps on GDC-ag:"
-echo "   1. Stage 1 Global PNP (apply pnp-intra-project-egress.yaml BEFORE disabling DEP)"
-echo "   2. Stage 2 Zonal CRDs (manifests/gdc/db/postgres.yaml, storage, iam, monitoring)"
-echo "   3. Stage 5 Workload Cluster (helm upgrade --install p15-jobs ${OUTPUT_DIR}/chart ...)"
+echo "   1. Global API (GLOBAL_KUBECONFIG): manifests/gdc/iam/permissions.yaml & manifests/gdc/network/ (pre-stage intra-project egress before disabling DEP)"
+echo "   2. Zonal Management API (MANAGEMENT_KUBECONFIG): manifests/gdc/db/postgres.yaml, backup-plan.yaml, storage/bucket.yaml, monitoring/"
+echo "   3. User Cluster (USER_CLUSTER_KUBECONFIG): helm upgrade --install p15-jobs ${OUTPUT_DIR}/chart ..."
 echo "=================================================================="

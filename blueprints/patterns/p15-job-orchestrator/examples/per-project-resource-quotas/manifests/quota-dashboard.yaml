@@ -45,6 +45,7 @@ spec:
     spec:
       serviceAccountName: p15-ao-worker-sa
       automountServiceAccountToken: true
+      priorityClassName: p15-pa-critical
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -52,6 +53,15 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: p15-project-quota-dashboard
+                topologyKey: kubernetes.io/hostname
       containers:
         - name: quota-dashboard
           image: harbor.gdc.local/blueprint-images/p15-project-quota-job:v1.0.0
@@ -60,6 +70,9 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9091
               protocol: TCP
           envFrom:
             - configMapRef:
@@ -71,6 +84,8 @@ spec:
           env:
             - name: PORT
               value: "8080"
+            - name: METRICS_PORT
+              value: "9091"
             - name: REQUIRE_OIDC_AUTH
               value: "true"
             - name: COOKIE_SECURE
@@ -164,6 +179,10 @@ spec:
       port: 8088
       targetPort: 8080
       protocol: TCP
+    - name: metrics
+      port: 9091
+      targetPort: 9091
+      protocol: TCP
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -190,3 +209,13 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    # Isolated Prometheus scrape port (strictly unreachable from Gateway / tenant namespaces;
+    # apply Stage 2 Zonal Management API `MonitoringTarget` & `MonitoringRule` via
+    # `gdc-monitoring-rules.yaml` on `MANAGEMENT_KUBECONFIG`).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: platform-obs
+      ports:
+        - protocol: TCP
+          port: 9091

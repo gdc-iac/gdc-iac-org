@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Render placeholders via `foundations-argo/scripts/render-manifests.sh` before `kubectl apply`.
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject
 metadata:
@@ -26,15 +27,15 @@ spec:
     - '*'
   # Allow deploying to registered Global, Zonal Management, and User Cluster endpoints
   destinations:
-    - name: gdc-global
+    - name: ${GLOBAL_CLUSTER_NAME}
       namespace: '*'
-    - name: gdc-global-projects
+    - name: ${GLOBAL_PROJECTS_CLUSTER_NAME}
       namespace: '*'
-    - name: gdc-zone1
+    - name: ${ZONAL_CLUSTER_NAME}
       namespace: '*'
-    - name: gdc-zone1-projects
+    - name: ${ZONAL_PROJECTS_CLUSTER_NAME}
       namespace: '*'
-    - name: gdc-user-shared
+    - name: ${USER_SHARED_CLUSTER_NAME}
       namespace: '*'
     - server: '*'
       namespace: '*'

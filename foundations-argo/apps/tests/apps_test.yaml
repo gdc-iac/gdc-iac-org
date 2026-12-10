@@ -1,0 +1,99 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+suite: gdc-foundations-apps chart unit tests
+templates:
+  - templates/0-foundation-global.yaml
+  - templates/1-projects.yaml
+  - templates/1-project-config.yaml
+  - templates/2-resources.yaml
+  - templates/3-clusters.yaml
+  - templates/5-workload-factory.yaml
+tests:
+  - it: should render 0-foundation-global with CI fixture values
+    values:
+      - ../ci/test-values.yaml
+    template: templates/0-foundation-global.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: Application
+      - equal:
+          path: metadata.name
+          value: ci-0-foundation-global
+      - equal:
+          path: spec.sources[0].repoURL
+          value: ssh://git@git.ci.internal/platform/landing-argo.git
+      - equal:
+          path: spec.sources[1].repoURL
+          value: registry.ci.internal/charts
+
+  - it: should render 1-projects, 1-project-config, 2-resources, and 3-clusters with CI fixture values
+    values:
+      - ../ci/test-values.yaml
+    template: templates/2-resources.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: metadata.name
+          value: ci-2-resources-ci-zone-a-tenant-alpha-prj
+        documentIndex: 0
+      - equal:
+          path: spec.destination.name
+          value: gdc-ci-zone-a-projects
+        documentIndex: 0
+
+  - it: should fail fast when environment is omitted
+    set:
+      git:
+        repoURL: ssh://git@git.ci.internal/platform/landing-argo.git
+      oci:
+        repoURL: registry.ci.internal/charts
+    template: templates/0-foundation-global.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "environment is required (e.g., dev, stg, prd)"
+
+  - it: should fail fast when git.repoURL is omitted
+    set:
+      environment: ci
+      oci:
+        repoURL: registry.ci.internal/charts
+    template: templates/0-foundation-global.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "git.repoURL is required"
+
+  - it: should fail fast when oci.repoURL is omitted while oci.enabled is true
+    set:
+      environment: ci
+      git:
+        repoURL: ssh://git@git.ci.internal/platform/landing-argo.git
+    template: templates/0-foundation-global.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "oci.repoURL is required when oci.enabled is true"
+
+  - it: should fail fast when chartsGit.repoURL is omitted while oci.enabled is false
+    set:
+      environment: ci
+      git:
+        repoURL: ssh://git@git.ci.internal/platform/landing-argo.git
+      oci:
+        enabled: false
+    template: templates/0-foundation-global.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "chartsGit.repoURL is required when oci.enabled is false"

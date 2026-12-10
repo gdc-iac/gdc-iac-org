@@ -21,7 +21,7 @@ metadata:
   namespace: test-project # kpt-set: ${namespace}
   labels:
     app.kubernetes.io/part-of: p15-job-orchestrator
-    project: my-gdc-project
+    project: test-project
 ---
 apiVersion: iam.global.gdc.goog/v1
 kind: IAMRoleBinding
@@ -33,7 +33,7 @@ metadata:
     iam.global.gdc.goog/iam-role-name: project-bucket-object-admin
 spec:
   roleRef:
-    apiGroup: iam.global.gdc.goog/v1
+    apiGroup: iam.global.gdc.goog
     kind: IAMRole
     name: project-bucket-object-admin
   subjects:

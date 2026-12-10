@@ -47,7 +47,7 @@ spec:
         resource: p15-scheduled-job
       annotations:
         summary: "Scheduled job exceeded configured freshness or execution SLA"
-        description: "Job {{ $labels.job_id }} in namespace {{ $labels.namespace }} breached its SLA window or timed out."
+        description: "Job {{ $labels.job_name }} in namespace {{ $labels.namespace }} breached its SLA window or timed out."
     - alert: P15CircuitBreakerOpen
       expr: gdc_job_circuit_breaker_open == 1
       for: 1m
@@ -57,7 +57,7 @@ spec:
         resource: p15-self-healing-guardrail
       annotations:
         summary: "Job self-healing or GitOps tug-of-war circuit breaker tripped"
-        description: "Circuit breaker is OPEN for job {{ $labels.job_id }} in namespace {{ $labels.namespace }}. Operator review required before resuming."
+        description: "Circuit breaker is OPEN for job {{ $labels.job_name }} in namespace {{ $labels.namespace }}. Operator review required before resuming."
     - alert: P15NotificationDeadLetter
       expr: increase(gdc_job_notification_dead_letter_total[10m]) > 0
       for: 2m

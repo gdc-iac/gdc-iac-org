@@ -37,12 +37,12 @@ def render_portal_html(
     reg_prefix = default_registry.rstrip("/") + "/"
     default_img = _esc(f"{reg_prefix}p15-reference-worker:{default_worker_tag}")
     sim_hitl_btn = (
-        ' <button class="btn btn-secondary" id="btn-demo-finding">+ Simulate Sample HITL Finding (Stepping-Stone)</button>'
+        ' <button class="btn btn-secondary" id="btn-demo-finding">+ Simulate Sample HITL Finding (Local Evaluation)</button>'
         if allow_simulated_oidc
         else ""
     )
     signed_out_msg = (
-        "Sign in above (Keycloak OIDC or Stepping-Stone persona) to load schedules and runs."
+        "Sign in above (Keycloak OIDC or Local Evaluation persona) to load schedules and runs."
         if allow_simulated_oidc
         else "Sign in above with Keycloak OIDC to load schedules and runs."
     )
@@ -50,7 +50,7 @@ def render_portal_html(
         "pa-approver@gdc.local" if allow_simulated_oidc else "pa-alice"
     )
     empty_findings_msg = (
-        "No enforcement findings yet. Run an enforcement job in hitl-approval mode (or click Simulate Sample HITL Finding in Stepping-Stone mode)."
+        "No enforcement findings yet. Run an enforcement job in hitl-approval mode (or click Simulate Sample HITL Finding in Local Evaluation mode)."
         if allow_simulated_oidc
         else "No enforcement findings yet. Run an enforcement job in hitl-approval mode to review proposed patches here."
     )
@@ -118,7 +118,7 @@ def render_portal_html(
     sim_portal_block = (
         f"""
         <div class="auth-subbox auth-sim">
-          <div class="auth-subhdr">Stepping-Stone Emulation Persona Sign-In <span class="badge-amber">Disabled in GDC-ag Production</span></div>
+          <div class="auth-subhdr">Local Evaluation Persona Sign-In <span class="badge-amber">Disabled in GDC-ag Production</span></div>
           <div class="auth-row">
             <input id="sim-user" value="ao-operator@gdc.local" placeholder="Username or email">
             <select id="sim-role">
@@ -682,6 +682,7 @@ def render_portal_html(
             return;
           }}
           const me = await meR.json();
+          if (me.csrf_token) {{ csrfToken = me.csrf_token; localStorage.setItem("p15_csrf", me.csrf_token); }}
           currentUser = me.principal || "";
           currentPersona = me.persona || "AO";
           document.getElementById("auth-status").textContent =
@@ -1219,7 +1220,7 @@ def render_admin_html(engine_mode: str, allow_simulated_oidc: bool = False) -> s
     sim_admin_block = (
         """
       <div class="subbox simbox">
-        <div class="subhdr">Stepping-Stone Persona Test <span class="amber-pill">Disabled in GDC-ag Production</span></div>
+        <div class="subhdr">Local Evaluation Persona Test <span class="amber-pill">Disabled in GDC-ag Production</span></div>
         <div class="row">
           <input id="admin-sim-user" value="ao-operator@gdc.local" placeholder="Username or email">
           <select id="admin-sim-role">
@@ -1335,6 +1336,7 @@ def render_admin_html(engine_mode: str, allow_simulated_oidc: bool = False) -> s
           return;
         }}
         const me = await meR.json();
+        if (me.csrf_token) {{ localStorage.setItem("p15_admin_csrf", me.csrf_token); }}
         statusEl.textContent = "Signed in: " + me.principal + " (" + me.persona + ")";
         panel.classList.add("hidden");
         logoutBtn.classList.remove("hidden");

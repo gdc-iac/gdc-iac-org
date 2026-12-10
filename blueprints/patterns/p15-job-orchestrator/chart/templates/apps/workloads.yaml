@@ -747,7 +747,7 @@ metadata:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
-    resources: ["namespaces", "nodes", "persistentvolumeclaims", "services"]
+    resources: ["namespaces", "nodes", "pods", "persistentvolumeclaims", "services", "resourcequotas", "limitranges"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["apps"]
     resources: ["deployments", "statefulsets", "daemonsets"]
@@ -863,6 +863,14 @@ metadata:
     {{- include "p15-job-orchestrator.labels" . | nindent 4 }}
 data:
   parallelism: {{ $argoParallelism | quote }}
+  executor: |
+    securityContext:
+      runAsNonRoot: true
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop:
+          - ALL
   workflowDefaults: |
     spec:
       ttlStrategy:
@@ -1320,6 +1328,9 @@ spec:
       container:
         image: {{ `"{{workflow.parameters.worker_image}}"` }}
         imagePullPolicy: IfNotPresent
+        env:
+          - name: P15_JOB_ID
+            value: {{ `"{{workflow.parameters.job_id}}"` }}
         command:
           - "python3"
           - "-c"
@@ -1327,8 +1338,9 @@ spec:
             import json, os, sys
             from common.storage import DualModeStorageAdapter
             ns = os.getenv("NAMESPACE", "test-project")
+            job_id = os.getenv("P15_JOB_ID", "")
             store = DualModeStorageAdapter()
-            keys = store.list_keys(f"jobs/{ns}/{{ "{{workflow.parameters.job_id}}" }}")
+            keys = store.list_keys(f"jobs/{ns}/{job_id}")
             print(json.dumps({"reconciled_wal_objects": len(keys), "storage_mode": store.mode}))
             sys.exit(0)
         envFrom:

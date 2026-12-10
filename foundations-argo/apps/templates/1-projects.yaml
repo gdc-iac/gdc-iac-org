@@ -15,16 +15,18 @@
 # Shared App #2: 1-projects (Sync Wave 1)
 # Automatically creates every Project CR listed in `.Values.projects` (in namespace `platform`)
 # AND binds `iac001-sa` with its baseline project IAM roles inside each project namespace on `gdc-global`
-# so `gdc-global-projects` and `gdc-zone1-projects` gain immediate LIST/CRUD access with zero manual steps.
+# so `gdc-global-projects` and `gdc-<zone>-projects` gain immediate LIST/CRUD access with zero manual steps.
 {{- if and .Values.stages.projectFactory.enabled .Values.projects }}
+{{- $env := include "gdc-foundations-apps.environment" . }}
+{{- $chartRepoURL := include "gdc-foundations-apps.chartRepoURL" . }}
 ---
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
-  name: {{ .Values.environment }}-1-projects
+  name: {{ $env }}-1-projects
   namespace: {{ .Values.argocdNamespace }}
   labels:
-    environment: {{ .Values.environment }}
+    environment: {{ $env }}
     stage: 1-project-factory
   annotations:
     argocd.argoproj.io/sync-wave: "1"
@@ -34,11 +36,11 @@ spec:
   project: {{ .Values.project }}
   sources:
     {{- if .Values.oci.enabled }}
-    - repoURL: {{ .Values.oci.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       chart: gdc-projects
       targetRevision: {{ .Values.oci.versions.gdcProjects | quote }}
     {{- else }}
-    - repoURL: {{ .Values.chartsGit.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       targetRevision: {{ .Values.chartsGit.targetRevision }}
       path: charts/gdc-projects
     {{- end }}
@@ -53,11 +55,11 @@ spec:
             {{- end }}
     {{- range $proj := .Values.projects }}
     {{- if $.Values.oci.enabled }}
-    - repoURL: {{ $.Values.oci.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       chart: gdc-iam-role-bindings
       targetRevision: {{ $.Values.oci.versions.gdcIamRoleBindings | quote }}
     {{- else }}
-    - repoURL: {{ $.Values.chartsGit.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       targetRevision: {{ $.Values.chartsGit.targetRevision }}
       path: charts/gdc-iam-role-bindings
     {{- end }}

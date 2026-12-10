@@ -117,6 +117,18 @@ tests:
           path: data.executorImage
         documentIndex: 32
       - matchRegex:
+          path: data.executor
+          pattern: "allowPrivilegeEscalation: false"
+        documentIndex: 32
+      - matchRegex:
+          path: data.executor
+          pattern: "readOnlyRootFilesystem: true"
+        documentIndex: 32
+      - matchRegex:
+          path: data.executor
+          pattern: "- ALL"
+        documentIndex: 32
+      - matchRegex:
           path: data.workflowDefaults
           pattern: "OnWorkflowSuccess"
         documentIndex: 32
@@ -258,7 +270,7 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: should split Global API (*.global.gdc.goog) resources cleanly when gdc.zonal.enabled is false
+  - it: should split Global API (*.global.gdc.goog) resources cleanly with valid apiGroup and separated Ingress/Egress PNPs when gdc.zonal.enabled is false
     set:
       gdc:
         enabled: true
@@ -272,7 +284,7 @@ tests:
     template: templates/gdc/resources.yaml
     asserts:
       - hasDocuments:
-          count: 4
+          count: 6
       - isKind:
           of: ProjectServiceAccount
         documentIndex: 0
@@ -280,14 +292,66 @@ tests:
           of: resourcemanager.global.gdc.goog/v1
         documentIndex: 0
       - isKind:
+          of: IAMRoleBinding
+        documentIndex: 1
+      - equal:
+          path: spec.roleRef.apiGroup
+          value: iam.global.gdc.goog
+        documentIndex: 1
+      - isKind:
           of: ProjectNetworkPolicy
+        documentIndex: 2
+      - equal:
+          path: spec.policyType
+          value: Egress
         documentIndex: 2
       - equal:
           path: spec.egress[0].to[0].projectSelector.projects.matchNames[0]
           value: pa-jobs-proj
         documentIndex: 2
+      - isKind:
+          of: ProjectNetworkPolicy
+        documentIndex: 3
+      - equal:
+          path: spec.policyType
+          value: Ingress
+        documentIndex: 3
+      - isKind:
+          of: ProjectNetworkPolicy
+        documentIndex: 4
+      - equal:
+          path: spec.policyType
+          value: Egress
+        documentIndex: 4
+      - equal:
+          path: spec.egress[0].to[0].projectSelector.projects.matchNames[0]
+          value: platform-obs
+        documentIndex: 4
+      - equal:
+          path: spec.egress[0].to[0].projectSelector.workloadSelector.labelSelector.workloads.matchLabels.app
+          value: cortex-proxy
+        documentIndex: 4
+      - equal:
+          path: spec.egress[1].to[0].projectSelector.projects.matchNames[0]
+          value: p12-keycloak
+        documentIndex: 4
+      - equal:
+          path: spec.egress[1].to[0].projectSelector.workloadSelector.labelSelector.workloads.matchLabels.app
+          value: keycloak
+        documentIndex: 4
+      - isKind:
+          of: ProjectNetworkPolicy
+        documentIndex: 5
+      - equal:
+          path: spec.policyType
+          value: Ingress
+        documentIndex: 5
+      - equal:
+          path: spec.ingress[0].from[0].projectSelector.workloadSelector.labelSelector.workloads.matchLabels.app
+          value: cortex-proxy
+        documentIndex: 5
 
-  - it: should render Zonal DBCluster (isDeleted=false), BackupPlan, Bucket, and Alertmanager ConfigMap cleanly when gdc.global.enabled is false
+  - it: should omit quotas MonitoringTarget when quotas.dashboard.metricsPort is 0 and honour custom metricsPort
     set:
       gdc:
         enabled: true
@@ -297,13 +361,72 @@ tests:
           enabled: true
         db:
           createSecret: false
+      quotas:
+        enabled: true
+        dashboard:
+          metricsPort: 0
+    template: templates/gdc/resources.yaml
+    asserts:
+      - hasDocuments:
+          count: 10
+      - isKind:
+          of: MonitoringRule
+        documentIndex: 5
+      - matchRegex:
+          path: spec.alertRules[1].annotations.description
+          pattern: "\\$labels\\.job_name"
+        documentIndex: 5
+
+  - it: should propagate custom quotas.dashboard.metricsPort to MonitoringTarget and cross-project observability ingress
+    set:
+      gdc:
+        enabled: true
+        global:
+          enabled: true
+        zonal:
+          enabled: true
+        db:
+          createSecret: false
+      quotas:
+        enabled: true
+        dashboard:
+          metricsPort: 9199
+    template: templates/gdc/resources.yaml
+    asserts:
+      - isKind:
+          of: ProjectNetworkPolicy
+        documentIndex: 5
+      - equal:
+          path: spec.ingress[0].ports[2].port
+          value: 9199
+        documentIndex: 5
+      - isKind:
+          of: MonitoringTarget
+        documentIndex: 11
+      - equal:
+          path: spec.podMetricsEndpoints.port.value
+          value: 9199
+        documentIndex: 11
+
+  - it: should render Zonal DBCluster, BackupPlan, 30d Bucket, and full GDC Observability CRDs when gdc.global.enabled is false
+    set:
+      gdc:
+        enabled: true
+        global:
+          enabled: false
+        zonal:
+          enabled: true
+        db:
+          createSecret: false
+      quotas:
+        enabled: true
       global:
         namespace: pa-jobs-ns
         projectId: pa-jobs-proj
     template: templates/gdc/resources.yaml
     asserts:
       - hasDocuments:
-          count: 4
+          count: 11
       - isKind:
           of: DBCluster
         documentIndex: 0
@@ -331,8 +454,40 @@ tests:
         documentIndex: 2
       - equal:
           path: spec.bucketPolicy.lockingPolicy.defaultObjectRetentionDays
-          value: 400
+          value: 30
         documentIndex: 2
+      - isKind:
+          of: MonitoringTarget
+        documentIndex: 3
+      - isKind:
+          of: MonitoringTarget
+        documentIndex: 4
+      - isKind:
+          of: MonitoringTarget
+        documentIndex: 5
+      - equal:
+          path: metadata.name
+          value: p15-project-quota-dashboard-metrics
+        documentIndex: 5
+      - isKind:
+          of: MonitoringRule
+        documentIndex: 6
+      - isKind:
+          of: LoggingTarget
+        documentIndex: 7
+      - isKind:
+          of: LoggingRule
+        documentIndex: 8
+      - isKind:
+          of: ConfigMap
+        documentIndex: 9
+      - isKind:
+          of: ObservabilityPipeline
+        documentIndex: 10
+      - equal:
+          path: spec.alerting.alertmanagerConfig
+          value: p15-alertmanager-config
+        documentIndex: 10
 
   - it: should render DBCluster manual Failover CR only when gdc.enabled and gdc.failover.enabled are true
     set:

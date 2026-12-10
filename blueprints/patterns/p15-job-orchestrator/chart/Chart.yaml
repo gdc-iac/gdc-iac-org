@@ -15,7 +15,7 @@ apiVersion: v2
 name: p15-job-orchestrator
 description: GDC Air-Gapped Generic Job Management & Orchestration Platform (Dual-Profile PA & AO)
 type: application
-version: 0.1.0
+version: 0.2.0
 appVersion: "1.3.0"
 maintainers:
   - name: gdc-iac

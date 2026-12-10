@@ -90,14 +90,40 @@ PLANE2_GLOBAL_ENDPOINTS: tuple[tuple[str, str], ...] = (
 PLANE2_QUOTA_ENDPOINTS: tuple[tuple[str, str], ...] = PLANE2_ZONAL_ENDPOINTS + PLANE2_GLOBAL_ENDPOINTS
 
 
+# Plane 1 User Cluster credential roots ONLY (never mount or reference Plane 2/3
+# org-level `/etc/gdc-mgmt-auth` or `/etc/gdc-global-auth` credentials from a
+# per-project Plane 1 cluster definition).
 ALLOWED_CLUSTER_AUTH_ROOTS = (
     Path("/var/run/secrets"),
     Path("/etc/gdc-certs"),
-    Path("/etc/gdc-mgmt-auth"),
-    Path("/etc/gdc-global-auth"),
     Path("/etc/p15-tls"),
     Path("/etc/p15-cluster-auth"),
 )
+
+
+def _make_plane1_config_error_finding(
+    project_id: str,
+    cluster_name: str,
+    run_ns: str,
+    error_msg: str,
+) -> dict[str, Any]:
+    """Build a fault-isolated finding for an invalid Plane 1 cluster endpoint or auth path."""
+    return {
+        "project_id": project_id,
+        "target_plane": "plane1-user-cluster",
+        "target_kind": "ConfigMap",
+        "target_namespace": run_ns,
+        "target_name": cluster_name or "plane1-cluster-config",
+        "target_resource_version": "0",
+        "rule_id": "POL-QUOTA-SCHEMA-000",
+        "severity": "high",
+        "enforcement_tier": "platform",
+        "breach_action": "alert-only",
+        "reason": f"Invalid Plane 1 cluster configuration: {error_msg}",
+        "planned_patch": {},
+        "planned_patch_sha256": compute_patch_sha256({}, "0"),
+        "remediation_channel": "alert-only",
+    }
 
 
 def _validate_cluster_api_server(api_server: str) -> str:
@@ -760,12 +786,16 @@ def execute_project_quota_enforcement(
     for proj in eligible_projects:
         pid = str(proj["project_id"])
         for cl in proj.get("plane1_clusters") or []:
-            cl_api = _validate_cluster_api_server(str(cl.get("api_server") or ""))
-            cl_ca_raw = str(cl.get("ca_file") or "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
-            cl_ca_path = _validate_cluster_secret_file(cl_ca_raw, "ca_file")
-            cl_ca = str(cl_ca_path) if cl_ca_path is not None else ""
-            cl_tok_raw = str(cl.get("token_file") or "")
-            cl_tok_path = _validate_cluster_secret_file(cl_tok_raw, "token_file") if cl_tok_raw else None
+            try:
+                cl_api = _validate_cluster_api_server(str(cl.get("api_server") or ""))
+                cl_ca_raw = str(cl.get("ca_file") or "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+                cl_ca_path = _validate_cluster_secret_file(cl_ca_raw, "ca_file")
+                cl_ca = str(cl_ca_path) if cl_ca_path is not None else ""
+                cl_tok_raw = str(cl.get("token_file") or "")
+                cl_tok_path = _validate_cluster_secret_file(cl_tok_raw, "token_file") if cl_tok_raw else None
+            except ValueError:
+                # Isolate invalid per-project cluster configs during prefetch; surfaced per project below.
+                continue
             if not (cl_api and (k8s_list_fn is not None or (cl_tok_path is not None and cl_tok_path.is_file()))):
                 continue
             key = (cl_api, cl_ca)
@@ -797,14 +827,19 @@ def execute_project_quota_enforcement(
         proj_live = False
 
         plane1_rqs: list[tuple[str, str, dict[str, Any]]] = []
+        config_findings: list[dict[str, Any]] = []
         for cl in proj.get("plane1_clusters") or []:
             cl_name = str(cl.get("name") or "local-cluster")
-            cl_api = _validate_cluster_api_server(str(cl.get("api_server") or ""))
-            cl_tok_raw = str(cl.get("token_file") or "")
-            cl_tok_path = _validate_cluster_secret_file(cl_tok_raw, "token_file") if cl_tok_raw else None
-            cl_ca_raw = str(cl.get("ca_file") or "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
-            cl_ca_path = _validate_cluster_secret_file(cl_ca_raw, "ca_file")
-            cl_ca = str(cl_ca_path) if cl_ca_path is not None else ""
+            try:
+                cl_api = _validate_cluster_api_server(str(cl.get("api_server") or ""))
+                cl_tok_raw = str(cl.get("token_file") or "")
+                cl_tok_path = _validate_cluster_secret_file(cl_tok_raw, "token_file") if cl_tok_raw else None
+                cl_ca_raw = str(cl.get("ca_file") or "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+                cl_ca_path = _validate_cluster_secret_file(cl_ca_raw, "ca_file")
+                cl_ca = str(cl_ca_path) if cl_ca_path is not None else ""
+            except ValueError as exc:
+                config_findings.append(_make_plane1_config_error_finding(project_id, cl_name, run_ns, str(exc)))
+                continue
             if not (cl_api and (k8s_list_fn is not None or (cl_tok_path is not None and cl_tok_path.is_file()))):
                 continue
             cached_by_ns = cluster_rq_cache.get((cl_api, cl_ca))
@@ -854,6 +889,8 @@ def execute_project_quota_enforcement(
             machine_type_specs=vm_specs,
             check_missing_quotavalue=queried_global_live,
         )
+        if config_findings:
+            fnds = config_findings + fnds
         snap = _build_index_snapshot(proj, rows, fnds, mrs, run_id=run_id, now_iso=now_iso)
         return proj_live, rows, fnds, mrs, snap
 

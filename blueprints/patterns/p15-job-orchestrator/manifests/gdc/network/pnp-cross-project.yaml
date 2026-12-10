@@ -14,22 +14,24 @@
 
 # ==============================================================================
 # Cross-Project `ProjectNetworkPolicy` (`GLOBAL_KUBECONFIG` — APPLY STEP 2 OF 2):
-# Apply ONLY AFTER `pnp-intra-project-egress.yaml` is active and DEP has been disabled.
+# Apply ONLY AFTER `pnp-intra-project-egress.yaml` reports `Ready=True` and DEP is disabled.
 #
-# Authorises explicit least-privilege Cross-Project communication using `projectSelector`
-# (ZERO `0.0.0.0/0` CIDRs):
-#   1. Egress to & scrape ingress from `platform-obs` (`cortex-proxy` metrics & alerting)
-#   2. Egress to `p12-keycloak` (Keycloak OIDC RS256 JWKS & token verification)
+# Per the `networking.global.gdc.goog/v1` CRD specification, `policyType` must be
+# explicitly `Ingress` or `Egress` (separate CRs) and each rule's `from`/`to` list
+# specifies at most one `projectSelector` (`matchNames` max 1 item; ZERO `0.0.0.0/0` CIDRs):
+#   1. Ingress from `platform-obs` (`cortex-proxy` Prometheus scraping on `:9090`, `:9091`)
+#   2. Egress to `platform-obs` (`cortex-proxy`) and `p12-keycloak` (Keycloak OIDC JWKS)
 # ==============================================================================
 apiVersion: networking.global.gdc.goog/v1
 kind: ProjectNetworkPolicy
 metadata:
-  name: allow-p15-cross-project-obs-and-oidc
+  name: allow-p15-cross-project-obs-ingress
   namespace: test-project # kpt-set: ${namespace}
   labels:
     app.kubernetes.io/part-of: p15-job-orchestrator
     networking.gdc.goog/step-order: "2-after-dep-disable"
 spec:
+  policyType: Ingress
   subject:
     subjectType: UserWorkload
     userWorkloadSelector:
@@ -53,6 +55,24 @@ spec:
           protocol: TCP
         - port: 9091
           protocol: TCP
+---
+apiVersion: networking.global.gdc.goog/v1
+kind: ProjectNetworkPolicy
+metadata:
+  name: allow-p15-cross-project-obs-and-oidc-egress
+  namespace: test-project # kpt-set: ${namespace}
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+    networking.gdc.goog/step-order: "2-after-dep-disable"
+spec:
+  policyType: Egress
+  subject:
+    subjectType: UserWorkload
+    userWorkloadSelector:
+      labelSelector:
+        workloads:
+          matchLabels:
+            app.kubernetes.io/part-of: p15-job-orchestrator
   egress:
     - to:
         - projectSelector:

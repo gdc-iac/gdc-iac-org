@@ -167,11 +167,10 @@ def preview_schedule(
                 "execution windows remain strictly UTC."
             )
 
-    # Step minute-by-minute in UTC up to 400 days max to find next `count` matches
-    max_iters = 60 * 24 * 400
-    steps = 0
+    # Step efficiently in UTC up to 400 days max to find next `count` matches
+    end_limit_utc = cursor_utc + timedelta(days=400)
     prev_offset = cursor_utc.astimezone(tz).utcoffset()
-    while len(runs_utc) < count and steps < max_iters:
+    while len(runs_utc) < count and cursor_utc < end_limit_utc:
         local_dt = cursor_utc.astimezone(tz)
         cur_offset = local_dt.utcoffset()
         if cur_offset != prev_offset and not any("transition detected" in w for w in dst_warnings):
@@ -182,8 +181,12 @@ def preview_schedule(
         if parsed.matches(local_dt):
             runs_utc.append(cursor_utc)
             runs_local_iso.append(local_dt.isoformat())
-        cursor_utc += timedelta(minutes=1)
-        steps += 1
+            cursor_utc += timedelta(minutes=1)
+        elif local_dt.hour not in parsed.hours or local_dt.month not in parsed.months:
+            # Skip remaining minutes of a non-matching hour (never skips a 1h DST transition)
+            cursor_utc += timedelta(minutes=60 - local_dt.minute)
+        else:
+            cursor_utc += timedelta(minutes=1)
 
     if len(runs_utc) < count:
         raise CronValidationError(

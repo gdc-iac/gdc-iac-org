@@ -13,10 +13,31 @@
 # limitations under the License.
 
 # ==============================================================================
-# GDC Air-Gapped Observability (`monitoring.gdc.goog/v1` MonitoringRule):
-# Dead-Man's Switch, Breach Surge & Circuit-Breaker Alerts for the Per-Project
-# Resource Quota Enforcement Job (`pa-project-quota-audit-15m`).
+# Stage 2 Zonal Management API (`MANAGEMENT_KUBECONFIG` — `monitoring.gdc.goog/v1`):
+#   1. `MonitoringTarget`: Scrapes `p15-project-quota-dashboard` isolated `:9091/metrics`.
+#   2. `MonitoringRule`: Missing-heartbeat, breach surge, stale-shard, auth-denial &
+#      circuit-breaker alerts for `pa-project-quota-audit-15m` and the dashboard.
 # ==============================================================================
+apiVersion: monitoring.gdc.goog/v1
+kind: MonitoringTarget
+metadata:
+  name: p15-project-quota-dashboard-metrics
+  namespace: platform-jobs # kpt-set: ${namespace}
+  labels:
+    app.kubernetes.io/part-of: p15-job-orchestrator
+spec:
+  selector:
+    matchLabels:
+      app: p15-project-quota-dashboard
+  podMetricsEndpoints:
+    port:
+      value: 9091
+    path:
+      value: /metrics
+    scheme:
+      value: http
+    scrapeInterval: 30s
+---
 apiVersion: monitoring.gdc.goog/v1
 kind: MonitoringRule
 metadata:
@@ -60,3 +81,23 @@ spec:
       annotations:
         summary: "Critical per-project resource quota breach detected"
         description: "Review project-quota-headroom.csv and exported GitOps MR payloads in Object Storage."
+    - alert: P15QuotaDashboardShardStale
+      expr: max by (shard) (p15_quota_dashboard_shard_age_seconds) > 2700
+      for: 5m
+      labels:
+        severity: warning
+        code: P15_QUOTA_DASHBOARD_SHARD_STALE
+        resource: p15-project-quota-dashboard
+      annotations:
+        summary: "Quota dashboard shard snapshot is older than 45 minutes"
+        description: "Inspect shard audit CronWorkflow / latest.json pointer freshness for the flagged shard."
+    - alert: P15QuotaDashboardAuthDenialSpike
+      expr: sum(increase(p15_quota_dashboard_auth_denials_total[15m])) > 25
+      for: 2m
+      labels:
+        severity: warning
+        code: P15_QUOTA_DASHBOARD_AUTH_DENIALS
+        resource: p15-project-quota-dashboard
+      annotations:
+        summary: "Elevated authentication or CORS denials on p15-project-quota-dashboard"
+        description: "Check OIDC JWKS reachability, expired client tokens, or misconfigured CORS_ALLOWED_ORIGINS."

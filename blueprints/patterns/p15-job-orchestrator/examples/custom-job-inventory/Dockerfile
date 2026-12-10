@@ -21,7 +21,6 @@
 FROM python:3.11-slim AS builder
 
 WORKDIR /build
-RUN apt-get update && apt-get dist-upgrade -y && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt ./
 RUN pip install --no-cache-dir --upgrade "pip>=25.1" "setuptools>=78.1.1" "wheel>=0.45.1" && \
     pip install --no-cache-dir --prefix=/install -r requirements.txt
@@ -47,11 +46,12 @@ COPY --from=builder /install /usr/local
 COPY common ./common
 COPY p15_jobs ./p15_jobs
 
-ENV PYTHONUNBUFFERED=1 \
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
     HOME=/home/appuser
 
-RUN python3 -c "import boto3, cryptography, p15_jobs.runner; print('CUSTOM_WORKER_IMPORTS_OK')"
+RUN python3 -c "import boto3, p15_jobs.runner; print('CUSTOM_WORKER_IMPORTS_OK')"
 
 USER 65532:65532
 
