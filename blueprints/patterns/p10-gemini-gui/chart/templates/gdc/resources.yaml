@@ -14,11 +14,16 @@
 # limitations under the License.
 */ -}}
 {{- if .Values.gdc.enabled }}
+{{- $ns := include "p10-gemini-gui.namespace" . -}}
+{{- $projectId := include "p10-gemini-gui.projectId" . -}}
+{{- $bucketCfg := .Values.gdc.bucket | default dict -}}
+{{- $bucketName := $bucketCfg.name | default (printf "gemini-gui-files-%s" $projectId) -}}
+{{- $storageClass := $bucketCfg.storageClass | default "Standard" -}}
 apiVersion: v1
 kind: Secret
 metadata:
   name: db-pw-gemini-db
-  namespace: {{ include "p10-gemini-gui.namespace" . }}
+  namespace: {{ $ns }}
   labels:
     {{- include "p10-gemini-gui.labels" . | nindent 4 }}
 type: Opaque
@@ -29,7 +34,7 @@ apiVersion: postgresql.dbadmin.gdc.goog/v1
 kind: DBCluster
 metadata:
   name: gemini-db
-  namespace: {{ include "p10-gemini-gui.namespace" . }}
+  namespace: {{ $ns }}
   labels:
     {{- include "p10-gemini-gui.labels" . | nindent 4 }}
 spec:
@@ -47,4 +52,41 @@ spec:
       disks:
         - name: DataDisk
           size: 50Gi
+---
+apiVersion: resourcemanager.global.gdc.goog/v1
+kind: ProjectServiceAccount
+metadata:
+  name: gemini-gui-sa
+  namespace: {{ $projectId }}
+  labels:
+    {{- include "p10-gemini-gui.labels" . | nindent 4 }}
+---
+apiVersion: iam.global.gdc.goog/v1
+kind: IAMRoleBinding
+metadata:
+  name: gemini-gui-sa--project-bucket-object-admin
+  namespace: {{ $projectId }}
+  labels:
+    iam.global.gdc.goog/iam-role-name: project-bucket-object-admin
+    {{- include "p10-gemini-gui.labels" . | nindent 4 }}
+spec:
+  roleRef:
+    apiGroup: iam.global.gdc.goog
+    kind: IAMRole
+    name: project-bucket-object-admin
+  subjects:
+    - kind: ServiceAccount
+      name: gemini-gui-sa
+      namespace: {{ $projectId }}
+---
+apiVersion: object.gdc.goog/v1
+kind: Bucket
+metadata:
+  name: {{ $bucketName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p10-gemini-gui.labels" . | nindent 4 }}
+spec:
+  description: "Uploaded document and image storage for Pattern 10 Gemini GUI Chatbot"
+  storageClass: {{ $storageClass }}
 {{- end }}

@@ -14,7 +14,7 @@ metadata:
     iam.global.gdc.goog/iam-role-name: project-bucket-object-admin
 spec:
   roleRef:
-    apiGroup: iam.global.gdc.goog/v1
+    apiGroup: iam.global.gdc.goog
     kind: IAMRole
     name: project-bucket-object-admin
   subjects:

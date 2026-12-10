@@ -37,8 +37,8 @@ spec:
           type: RuntimeDefault
       containers:
       - name: backend
-        image: us-central1-docker.pkg.dev/test-project/blueprint-images/p10-backend:latest
-        imagePullPolicy: Always
+        image: harbor.gdc.local/blueprint-images/p10-backend:latest
+        imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -51,16 +51,37 @@ spec:
         - name: PROJECT_ID
           value: "test-project" # Placeholder
         - name: INPUT_BUCKET
-          value: "gs://gemini-gui-files-test-project" # Placeholder
+          value: "s3://gemini-gui-files-test-project" # Placeholder
+        - name: S3_ENDPOINT
+          value: "https://objectstorage.gdc.goog"
+        - name: S3_REGION
+          value: "GDC_ZONE_PLACEHOLDER" # Required: set to your GDC zone (e.g., us-virginia1-a)
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: object-storage-key-std-sa-placeholder # Replace with propagated object-storage-key-std-sa-<hash> Secret
+              key: access-key-id
+              optional: true
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: object-storage-key-std-sa-placeholder # Replace with propagated object-storage-key-std-sa-<hash> Secret
+              key: secret-access-key
+              optional: true
+        - name: AWS_CA_BUNDLE
+          value: "/etc/gdc-certs/ca.crt"
+        - name: REQUESTS_CA_BUNDLE
+          value: "/etc/gdc-certs/ca.crt"
         - name: DATABASE_URL
           valueFrom:
             secretKeyRef:
               name: gemini-gui-db-credentials
               key: connection_string
-        - name: REGION
-          value: "us-central1"
-        # - name: GEMINI_ENDPOINT
-        #   value: "us-central1-aiplatform.googleapis.com" # Uncomment to override
+        # Required on GDC-ag for PredictionServiceClient gRPC inference:
+        - name: GEMINI_ENDPOINT
+          value: "GDC_GEMINI_ENDPOINT_PLACEHOLDER" # Required: set to your GDC Gemini endpoint (e.g., vertexai-endpoint.org-1.gdc.local)
+        - name: VERTEX_LOCATION
+          value: "GDC_ZONE_PLACEHOLDER" # Required: set to your GDC zone (e.g., us-virginia1-a)
         - name: GEMINI_MODEL
           value: "gemini-2.5-flash"
         - name: ENABLE_OIDC
@@ -73,12 +94,22 @@ spec:
         - name: db-ca
           mountPath: /etc/db-tls
           readOnly: true
+        - name: gdc-ca-bundle
+          mountPath: /etc/gdc-certs
+          readOnly: true
       volumes:
       - name: tmp
         emptyDir: {}
       - name: db-ca
         secret:
           secretName: gemini-gui-db-credentials
+          optional: true
+          items:
+          - key: ca.crt
+            path: ca.crt
+      - name: gdc-ca-bundle
+        secret:
+          secretName: gdc-root-ca
           optional: true
           items:
           - key: ca.crt

@@ -60,7 +60,7 @@ metadata:
     {{- include "gemma-gemma-client.labels" . | nindent 4 }}
 spec:
   roleRef:
-    apiGroup: iam.global.gdc.goog/v1
+    apiGroup: iam.global.gdc.goog
     kind: IAMRole
     name: project-bucket-object-admin
   subjects:

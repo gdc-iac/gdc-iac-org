@@ -18,6 +18,19 @@
 {{- $projectId := .Values.global.projectId | default "test-project" -}}
 {{- $rawBucket := .Values.apps.inputBucket | default (printf "%s-gemma-input" $projectId) -}}
 {{- $bucket := $rawBucket | trimPrefix "gs://" | trimPrefix "s3://" -}}
+{{- $caBundle := .Values.apps.caBundle | default dict -}}
+{{- $caEnabled := false -}}
+{{- if hasKey $caBundle "enabled" -}}
+  {{- $caEnabled = $caBundle.enabled -}}
+{{- end -}}
+{{- $caSecretName := $caBundle.secretName | default "gdc-root-ca" -}}
+{{- $caCertKey := $caBundle.certKey | default "ca.crt" -}}
+{{- $caMountDir := ($caBundle.mountPath | default "/etc/gdc-certs") | trimSuffix "/" -}}
+{{- $caFilePath := printf "%s/%s" $caMountDir $caCertKey -}}
+{{- $caOptional := true -}}
+{{- if hasKey $caBundle "optional" -}}
+  {{- $caOptional = $caBundle.optional -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -36,6 +49,10 @@ spec:
         app: backend
     spec:
       serviceAccountName: gemma-client-sa
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -72,20 +89,44 @@ spec:
         - name: PROJECT_ID
           value: {{ $projectId | quote }}
         - name: INPUT_BUCKET
-          value: {{ printf "gs://%s" $bucket | quote }}
+          value: {{ if .Values.apps.s3Endpoint }}{{ printf "s3://%s" $bucket | quote }}{{ else }}{{ printf "gs://%s" $bucket | quote }}{{ end }}
         - name: ENABLE_GCS_UPLOAD
           value: {{ .Values.apps.enableGcsUpload | default "true" | quote }}
         {{- if .Values.apps.s3Endpoint }}
         - name: S3_ENDPOINT
           value: {{ .Values.apps.s3Endpoint | quote }}
+        - name: S3_REGION
+          value: {{ required "apps.s3Region is required when apps.s3Endpoint is set (e.g., us-virginia1-a)" .Values.apps.s3Region | quote }}
+        {{- if .Values.apps.s3CredentialsSecret }}
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.apps.s3CredentialsSecret | quote }}
+              key: access-key-id
+              optional: true
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.apps.s3CredentialsSecret | quote }}
+              key: secret-access-key
+              optional: true
+        {{- end }}
+        {{- end }}
+        {{- if $caEnabled }}
+        - name: AWS_CA_BUNDLE
+          value: {{ $caFilePath | quote }}
+        - name: REQUESTS_CA_BUNDLE
+          value: {{ $caFilePath | quote }}
         {{- end }}
         - name: DATABASE_URL
           valueFrom:
             secretKeyRef:
               name: gemma-client-db-credentials
               key: connection_string
+        {{- if .Values.apps.s3Region }}
         - name: REGION
-          value: us-central1
+          value: {{ .Values.apps.s3Region | quote }}
+        {{- end }}
         - name: GEMMA_MODEL
           value: gemma4:26b
         - name: GATEWAY_URL
@@ -100,6 +141,11 @@ spec:
         - name: db-ca
           mountPath: /etc/db-tls
           readOnly: true
+        {{- if $caEnabled }}
+        - name: gdc-ca-bundle
+          mountPath: {{ $caMountDir | quote }}
+          readOnly: true
+        {{- end }}
       volumes:
       - name: tmp
         emptyDir: {}
@@ -110,6 +156,15 @@ spec:
           items:
           - key: ca.crt
             path: ca.crt
+      {{- if $caEnabled }}
+      - name: gdc-ca-bundle
+        secret:
+          secretName: {{ $caSecretName | quote }}
+          optional: {{ $caOptional }}
+          items:
+          - key: {{ $caCertKey | quote }}
+            path: {{ $caCertKey | quote }}
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -143,6 +198,10 @@ spec:
       labels:
         app: frontend
     spec:
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 101

@@ -25,6 +25,12 @@
         }
       }
     },
+    "namespace": {
+      "type": "string"
+    },
+    "registry": {
+      "type": "string"
+    },
     "gdc": {
       "type": "object",
       "properties": {
@@ -36,6 +42,18 @@
           "properties": {
             "base64EncodedPassword": {
               "type": "string"
+            }
+          }
+        },
+        "bucket": {
+          "type": ["object", "null"],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "storageClass": {
+              "type": "string",
+              "enum": ["Standard", "Nearline"]
             }
           }
         },
@@ -54,6 +72,51 @@
       "properties": {
         "enabled": {
           "type": "boolean"
+        },
+        "imageTag": {
+          "type": "string"
+        },
+        "imagePullPolicy": {
+          "type": "string",
+          "enum": ["Always", "IfNotPresent", "Never"]
+        },
+        "s3Endpoint": {
+          "type": "string"
+        },
+        "s3Region": {
+          "type": "string"
+        },
+        "s3CredentialsSecret": {
+          "type": "string"
+        },
+        "caBundle": {
+          "type": ["object", "null"],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "secretName": {
+              "type": "string"
+            },
+            "certKey": {
+              "type": "string"
+            },
+            "mountPath": {
+              "type": "string"
+            },
+            "optional": {
+              "type": "boolean"
+            }
+          }
+        },
+        "geminiEndpoint": {
+          "type": "string"
+        },
+        "vertexLocation": {
+          "type": "string"
+        },
+        "geminiModel": {
+          "type": "string"
         }
       }
     }

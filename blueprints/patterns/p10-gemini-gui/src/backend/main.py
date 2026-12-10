@@ -16,6 +16,7 @@ from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Hea
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from typing import List, Optional
+import asyncio
 import uuid
 from datetime import datetime
 
@@ -115,10 +116,14 @@ async def get_file_content(file_id: str, user: User = Depends(get_current_user))
     if row['user_id'] != user.id and not row['is_shared']:
         raise HTTPException(status_code=403, detail="Not authorized")
 
-    # Get content from GCS
+    # Get content from object storage without blocking the event loop
     try:
-        print(f"DEBUG: Reading file {file_id} from GCS path: {row['gcs_path']}")
-        content = get_blob_content(row['gcs_path'])
+        print(f"DEBUG: Reading file {file_id} from storage path: {row['gcs_path']}")
+        content = await asyncio.to_thread(get_blob_content, row['gcs_path'])
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         print(f"ERROR: Failed to read file {file_id}: {e}")
         raise HTTPException(status_code=500, detail="Error reading file")

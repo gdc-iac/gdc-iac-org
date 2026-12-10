@@ -25,6 +25,12 @@
         }
       }
     },
+    "namespace": {
+      "type": "string"
+    },
+    "registry": {
+      "type": "string"
+    },
     "gdc": {
       "type": "object",
       "properties": {
@@ -54,6 +60,63 @@
       "properties": {
         "enabled": {
           "type": "boolean"
+        },
+        "imageTag": {
+          "type": "string"
+        },
+        "imagePullPolicy": {
+          "type": "string",
+          "enum": ["Always", "IfNotPresent", "Never"]
+        },
+        "inputBucket": {
+          "type": "string"
+        },
+        "enableGcsUpload": {
+          "type": ["string", "boolean"]
+        },
+        "s3Endpoint": {
+          "type": "string"
+        },
+        "s3Region": {
+          "type": "string"
+        },
+        "s3CredentialsSecret": {
+          "type": "string"
+        },
+        "caBundle": {
+          "type": ["object", "null"],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "secretName": {
+              "type": "string"
+            },
+            "certKey": {
+              "type": "string"
+            },
+            "mountPath": {
+              "type": "string"
+            },
+            "optional": {
+              "type": "boolean"
+            }
+          }
+        },
+        "enableOidc": {
+          "type": ["string", "boolean"]
+        },
+        "keycloakUrl": {
+          "type": "string"
+        },
+        "gatewayUrl": {
+          "type": "string"
+        },
+        "hostnames": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     }
