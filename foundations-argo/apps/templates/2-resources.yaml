@@ -22,14 +22,18 @@
 {{- range $proj := .Values.projects }}
 {{- range $zone, $zcfg := (default dict $proj.zones) }}
 {{- if or $zcfg.harbors $zcfg.buckets $zcfg.vms $zcfg.notebooks }}
+{{- $env := include "gdc-foundations-apps.environment" $ }}
+{{- $gitRepoURL := include "gdc-foundations-apps.gitRepoURL" $ }}
+{{- $chartRepoURL := include "gdc-foundations-apps.chartRepoURL" $ }}
+{{- $zoneProjectsCluster := required (printf "clusters.zoneProjects.%s is required" $zone) (index (default dict $.Values.clusters.zoneProjects) $zone) }}
 ---
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
-  name: {{ $.Values.environment }}-2-resources-{{ $zone }}-{{ $proj.name }}
+  name: {{ $env }}-2-resources-{{ $zone }}-{{ $proj.name }}
   namespace: {{ $.Values.argocdNamespace }}
   labels:
-    environment: {{ $.Values.environment }}
+    environment: {{ $env }}
     stage: 2-resources
     zone: {{ $zone }}
     {{- if $proj.tenant }}
@@ -43,17 +47,17 @@ metadata:
 spec:
   project: {{ $.Values.project }}
   sources:
-    - repoURL: {{ $.Values.git.repoURL }}
+    - repoURL: {{ $gitRepoURL }}
       targetRevision: {{ $.Values.git.targetRevision }}
       ref: values
     {{- if $zcfg.harbors }}
-    {{- $harborFile := ternary $zcfg.harbors (printf "environments/%s/2-resources/%s/%s-harbors.yaml" $.Values.environment $zone $proj.name) (kindIs "string" $zcfg.harbors) }}
+    {{- $harborFile := ternary $zcfg.harbors (printf "environments/%s/2-resources/%s/%s-harbors.yaml" $env $zone $proj.name) (kindIs "string" $zcfg.harbors) }}
     {{- if $.Values.oci.enabled }}
-    - repoURL: {{ $.Values.oci.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       chart: gdc-harbors
       targetRevision: {{ $.Values.oci.versions.gdcHarbors | quote }}
     {{- else }}
-    - repoURL: {{ $.Values.chartsGit.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       targetRevision: {{ $.Values.chartsGit.targetRevision }}
       path: charts/gdc-harbors
     {{- end }}
@@ -63,13 +67,13 @@ spec:
           - $values/{{ $harborFile }}
     {{- end }}
     {{- if $zcfg.buckets }}
-    {{- $bucketFile := ternary $zcfg.buckets (printf "environments/%s/2-resources/%s/%s-buckets.yaml" $.Values.environment $zone $proj.name) (kindIs "string" $zcfg.buckets) }}
+    {{- $bucketFile := ternary $zcfg.buckets (printf "environments/%s/2-resources/%s/%s-buckets.yaml" $env $zone $proj.name) (kindIs "string" $zcfg.buckets) }}
     {{- if $.Values.oci.enabled }}
-    - repoURL: {{ $.Values.oci.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       chart: gdc-buckets
       targetRevision: {{ $.Values.oci.versions.gdcBuckets | quote }}
     {{- else }}
-    - repoURL: {{ $.Values.chartsGit.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       targetRevision: {{ $.Values.chartsGit.targetRevision }}
       path: charts/gdc-buckets
     {{- end }}
@@ -79,13 +83,13 @@ spec:
           - $values/{{ $bucketFile }}
     {{- end }}
     {{- if $zcfg.vms }}
-    {{- $vmFile := ternary $zcfg.vms (printf "environments/%s/2-resources/%s/%s-vms.yaml" $.Values.environment $zone $proj.name) (kindIs "string" $zcfg.vms) }}
+    {{- $vmFile := ternary $zcfg.vms (printf "environments/%s/2-resources/%s/%s-vms.yaml" $env $zone $proj.name) (kindIs "string" $zcfg.vms) }}
     {{- if $.Values.oci.enabled }}
-    - repoURL: {{ $.Values.oci.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       chart: gdc-vm
       targetRevision: {{ $.Values.oci.versions.gdcVm | quote }}
     {{- else }}
-    - repoURL: {{ $.Values.chartsGit.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       targetRevision: {{ $.Values.chartsGit.targetRevision }}
       path: charts/gdc-vm
     {{- end }}
@@ -95,13 +99,13 @@ spec:
           - $values/{{ $vmFile }}
     {{- end }}
     {{- if $zcfg.notebooks }}
-    {{- $nbFile := ternary $zcfg.notebooks (printf "environments/%s/2-resources/%s/%s-notebooks.yaml" $.Values.environment $zone $proj.name) (kindIs "string" $zcfg.notebooks) }}
+    {{- $nbFile := ternary $zcfg.notebooks (printf "environments/%s/2-resources/%s/%s-notebooks.yaml" $env $zone $proj.name) (kindIs "string" $zcfg.notebooks) }}
     {{- if $.Values.oci.enabled }}
-    - repoURL: {{ $.Values.oci.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       chart: gdc-notebooks
       targetRevision: {{ $.Values.oci.versions.gdcNotebooks | quote }}
     {{- else }}
-    - repoURL: {{ $.Values.chartsGit.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       targetRevision: {{ $.Values.chartsGit.targetRevision }}
       path: charts/gdc-notebooks
     {{- end }}
@@ -111,7 +115,7 @@ spec:
           - $values/{{ $nbFile }}
     {{- end }}
   destination:
-    name: {{ index $.Values.clusters.zoneProjects $zone }}
+    name: {{ $zoneProjectsCluster }}
     namespace: {{ $proj.name }}
   syncPolicy:
     {{- toYaml $.Values.syncPolicy | nindent 4 }}

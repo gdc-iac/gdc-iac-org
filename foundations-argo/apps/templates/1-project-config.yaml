@@ -21,14 +21,17 @@
 {{- range $proj := .Values.projects }}
 {{- $g := default dict $proj.global }}
 {{- if or $g.iam $g.serviceAccounts $g.networkPolicies }}
+{{- $env := include "gdc-foundations-apps.environment" $ }}
+{{- $gitRepoURL := include "gdc-foundations-apps.gitRepoURL" $ }}
+{{- $chartRepoURL := include "gdc-foundations-apps.chartRepoURL" $ }}
 ---
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
-  name: {{ $.Values.environment }}-1-project-{{ $proj.name }}
+  name: {{ $env }}-1-project-{{ $proj.name }}
   namespace: {{ $.Values.argocdNamespace }}
   labels:
-    environment: {{ $.Values.environment }}
+    environment: {{ $env }}
     stage: 1-project-factory
     {{- if $proj.tenant }}
     tenant: {{ $proj.tenant }}
@@ -41,17 +44,17 @@ metadata:
 spec:
   project: {{ $.Values.project }}
   sources:
-    - repoURL: {{ $.Values.git.repoURL }}
+    - repoURL: {{ $gitRepoURL }}
       targetRevision: {{ $.Values.git.targetRevision }}
       ref: values
     {{- if $g.iam }}
-    {{- $iamFile := ternary $g.iam (printf "environments/%s/1-project-factory/%s-iam.yaml" $.Values.environment $proj.name) (kindIs "string" $g.iam) }}
+    {{- $iamFile := ternary $g.iam (printf "environments/%s/1-project-factory/%s-iam.yaml" $env $proj.name) (kindIs "string" $g.iam) }}
     {{- if $.Values.oci.enabled }}
-    - repoURL: {{ $.Values.oci.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       chart: gdc-iam-role-bindings
       targetRevision: {{ $.Values.oci.versions.gdcIamRoleBindings | quote }}
     {{- else }}
-    - repoURL: {{ $.Values.chartsGit.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       targetRevision: {{ $.Values.chartsGit.targetRevision }}
       path: charts/gdc-iam-role-bindings
     {{- end }}
@@ -61,13 +64,13 @@ spec:
           - $values/{{ $iamFile }}
     {{- end }}
     {{- if $g.serviceAccounts }}
-    {{- $saFile := ternary $g.serviceAccounts (printf "environments/%s/1-project-factory/%s-sa.yaml" $.Values.environment $proj.name) (kindIs "string" $g.serviceAccounts) }}
+    {{- $saFile := ternary $g.serviceAccounts (printf "environments/%s/1-project-factory/%s-sa.yaml" $env $proj.name) (kindIs "string" $g.serviceAccounts) }}
     {{- if $.Values.oci.enabled }}
-    - repoURL: {{ $.Values.oci.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       chart: gdc-project-service-accounts
       targetRevision: {{ $.Values.oci.versions.gdcProjectServiceAccounts | quote }}
     {{- else }}
-    - repoURL: {{ $.Values.chartsGit.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       targetRevision: {{ $.Values.chartsGit.targetRevision }}
       path: charts/gdc-project-service-accounts
     {{- end }}
@@ -77,13 +80,13 @@ spec:
           - $values/{{ $saFile }}
     {{- end }}
     {{- if $g.networkPolicies }}
-    {{- $npFile := ternary $g.networkPolicies (printf "environments/%s/1-project-factory/%s-netpols.yaml" $.Values.environment $proj.name) (kindIs "string" $g.networkPolicies) }}
+    {{- $npFile := ternary $g.networkPolicies (printf "environments/%s/1-project-factory/%s-netpols.yaml" $env $proj.name) (kindIs "string" $g.networkPolicies) }}
     {{- if $.Values.oci.enabled }}
-    - repoURL: {{ $.Values.oci.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       chart: gdc-project-network-policies
       targetRevision: {{ $.Values.oci.versions.gdcProjectNetworkPolicies | quote }}
     {{- else }}
-    - repoURL: {{ $.Values.chartsGit.repoURL }}
+    - repoURL: {{ $chartRepoURL }}
       targetRevision: {{ $.Values.chartsGit.targetRevision }}
       path: charts/gdc-project-network-policies
     {{- end }}

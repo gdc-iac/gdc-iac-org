@@ -13,6 +13,8 @@
 # limitations under the License.
 
 # Argo CD ConfigMap scoped for 100% Pure iac001-sa (Zero Breakglass) operation on GDC 1.16+
+# Render placeholders (${GLOBAL_API_URL}, ${ZONAL_API_URL}, ${USER_CLUSTER_API_URL}) via
+# `foundations-argo/scripts/render-manifests.sh` before `kubectl apply`.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -48,64 +50,64 @@ data:
       - "*"
       clusters:
       - https://kubernetes.default.svc
-      - https://stress-test-kube.apiserver.org-12345.zone1.gdc.test
+      - ${USER_CLUSTER_API_URL}
     - apiGroups:
       - iam.global.gdc.goog
       kinds:
       - IAMRoleBinding
       - CustomRole
       clusters:
-      - https://global-api.org-12345.zone1.gdc.test
-      - https://global-api.org-12345.zone1.gdc.test?scope=projects
+      - ${GLOBAL_API_URL}
+      - ${GLOBAL_API_URL}?scope=projects
     - apiGroups:
       - rbac.authorization.k8s.io
       kinds:
       - RoleBinding
       clusters:
-      - https://global-api.org-12345.zone1.gdc.test
-      - https://global-api.org-12345.zone1.gdc.test?scope=projects
+      - ${GLOBAL_API_URL}
+      - ${GLOBAL_API_URL}?scope=projects
     - apiGroups:
       - resourcemanager.global.gdc.goog
       kinds:
       - Project
       clusters:
-      - https://global-api.org-12345.zone1.gdc.test
+      - ${GLOBAL_API_URL}
     - apiGroups:
       - resourcemanager.global.gdc.goog
       kinds:
       - ProjectServiceAccount
       clusters:
-      - https://global-api.org-12345.zone1.gdc.test?scope=projects
+      - ${GLOBAL_API_URL}?scope=projects
     - apiGroups:
       - networking.global.gdc.goog
       kinds:
       - ProjectNetworkPolicy
       clusters:
-      - https://global-api.org-12345.zone1.gdc.test?scope=projects
+      - ${GLOBAL_API_URL}?scope=projects
     - apiGroups:
       - cluster.gdc.goog
       kinds:
       - Cluster
       clusters:
-      - https://management-kube.apiserver.org-12345.zone1.gdc.test
+      - ${ZONAL_API_URL}
     - apiGroups:
       - resourcemanager.gdc.goog
       kinds:
       - ProjectBinding
       clusters:
-      - https://management-kube.apiserver.org-12345.zone1.gdc.test
+      - ${ZONAL_API_URL}
     - apiGroups:
       - object.gdc.goog
       kinds:
       - Bucket
       clusters:
-      - https://management-kube.apiserver.org-12345.zone1.gdc.test?scope=projects
+      - ${ZONAL_API_URL}?scope=projects
     - apiGroups:
       - artifactregistry.gdc.goog
       kinds:
       - HarborInstance
       clusters:
-      - https://management-kube.apiserver.org-12345.zone1.gdc.test?scope=projects
+      - ${ZONAL_API_URL}?scope=projects
     - apiGroups:
       - virtualmachine.gdc.goog
       kinds:
@@ -114,16 +116,16 @@ data:
       - VirtualMachineExternalAccess
       - VirtualMachineAccessRequest
       clusters:
-      - https://management-kube.apiserver.org-12345.zone1.gdc.test?scope=projects
+      - ${ZONAL_API_URL}?scope=projects
     - apiGroups:
       - networking.gdc.goog
       kinds:
       - ProjectNetworkPolicy
       clusters:
-      - https://management-kube.apiserver.org-12345.zone1.gdc.test?scope=projects
+      - ${ZONAL_API_URL}?scope=projects
     - apiGroups:
       - aiplatform.gdc.goog
       kinds:
       - Notebook
       clusters:
-      - https://management-kube.apiserver.org-12345.zone1.gdc.test?scope=projects
+      - ${ZONAL_API_URL}?scope=projects

@@ -14,10 +14,11 @@
 
 # Alternative single-resource ApplicationSet matching Option 3 (3 Shared Apps + 2 Per-Project Apps)
 # across Global, Zonal, and User Cluster endpoints with ordered sync waves.
+# Render placeholders via `foundations-argo/scripts/render-manifests.sh` before `kubectl apply`.
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
-  name: gdc-foundations-dev
+  name: gdc-foundations-${ENV_NAME}
   namespace: argocd
 spec:
   goTemplate: true
@@ -25,31 +26,31 @@ spec:
   generators:
     - list:
         elements:
-          # Shared App #1: 0-foundation-global (Wave 0 -> gdc-global)
+          # Shared App #1: 0-foundation-global (Wave 0 -> ${GLOBAL_CLUSTER_NAME})
           - name: 0-foundation-global
             stage: 0-foundation-global
             wave: "0"
-            cluster: gdc-global
+            cluster: ${GLOBAL_CLUSTER_NAME}
             namespace: platform
             charts:
               - chart: gdc-iam-role-bindings
                 chartVersion: "0.1.3"
                 releaseName: bootstrap-iam-0
-                valuesFile: environments/dev/0-bootstrap/iac-iam-global.yaml
+                valuesFile: environments/${ENV_NAME}/0-bootstrap/iac-iam-global.yaml
               - chart: gdc-iam-role-bindings
                 chartVersion: "0.1.3"
                 releaseName: bootstrap-iam-1
-                valuesFile: environments/dev/0-bootstrap/iac-iam-project.yaml
+                valuesFile: environments/${ENV_NAME}/0-bootstrap/iac-iam-project.yaml
               - chart: gdc-iam-role-bindings
                 chartVersion: "0.1.3"
                 releaseName: org-iam-0
-                valuesFile: environments/dev/0-org-setup/tenant-1-iam.yaml
+                valuesFile: environments/${ENV_NAME}/0-org-setup/tenant-1-iam.yaml
 
-          # Shared App #2: 1-projects (Wave 1 -> gdc-global)
+          # Shared App #2: 1-projects (Wave 1 -> ${GLOBAL_CLUSTER_NAME})
           - name: 1-projects
             stage: 1-project-factory
             wave: "1"
-            cluster: gdc-global
+            cluster: ${GLOBAL_CLUSTER_NAME}
             namespace: platform
             inlineCharts:
               - chart: gdc-projects
@@ -102,99 +103,99 @@ spec:
                     - {role: "dashboard-editor", subject_kind: "ServiceAccount", subject_name: "iac001-sa", subject_namespace: "iac-root"}
                     - {role: "workload-viewer", subject_kind: "ServiceAccount", subject_name: "iac001-sa", subject_namespace: "iac-root"}
 
-          # Per-Project App #1a: 1-project-mellons-prj (Wave 2 -> gdc-global-projects)
+          # Per-Project App #1a: 1-project-mellons-prj (Wave 2 -> ${GLOBAL_PROJECTS_CLUSTER_NAME})
           - name: 1-project-mellons-prj
             stage: 1-project-factory
             wave: "2"
-            cluster: gdc-global-projects
+            cluster: ${GLOBAL_PROJECTS_CLUSTER_NAME}
             namespace: mellons-prj
             charts:
               - chart: gdc-iam-role-bindings
                 chartVersion: "0.1.3"
                 releaseName: mellons-prj-iam
-                valuesFile: environments/dev/1-project-factory/mellons-prj-iam.yaml
+                valuesFile: environments/${ENV_NAME}/1-project-factory/mellons-prj-iam.yaml
               - chart: gdc-project-service-accounts
                 chartVersion: "0.1.1"
                 releaseName: mellons-prj-sa
-                valuesFile: environments/dev/1-project-factory/mellons-prj-sa.yaml
+                valuesFile: environments/${ENV_NAME}/1-project-factory/mellons-prj-sa.yaml
               - chart: gdc-project-network-policies
                 chartVersion: "0.1.2"
                 releaseName: mellons-prj-netpols
-                valuesFile: environments/dev/1-project-factory/mellons-prj-netpols.yaml
+                valuesFile: environments/${ENV_NAME}/1-project-factory/mellons-prj-netpols.yaml
 
-          # Per-Project App #1b: 1-project-apples-prj (Wave 2 -> gdc-global-projects)
+          # Per-Project App #1b: 1-project-apples-prj (Wave 2 -> ${GLOBAL_PROJECTS_CLUSTER_NAME})
           - name: 1-project-apples-prj
             stage: 1-project-factory
             wave: "2"
-            cluster: gdc-global-projects
+            cluster: ${GLOBAL_PROJECTS_CLUSTER_NAME}
             namespace: apples-prj
             charts:
               - chart: gdc-iam-role-bindings
                 chartVersion: "0.1.3"
                 releaseName: apples-prj-iam
-                valuesFile: environments/dev/1-project-factory/apples-prj-iam.yaml
+                valuesFile: environments/${ENV_NAME}/1-project-factory/apples-prj-iam.yaml
               - chart: gdc-project-service-accounts
                 chartVersion: "0.1.1"
                 releaseName: apples-prj-sa
-                valuesFile: environments/dev/1-project-factory/apples-prj-sa.yaml
+                valuesFile: environments/${ENV_NAME}/1-project-factory/apples-prj-sa.yaml
               - chart: gdc-project-network-policies
                 chartVersion: "0.1.2"
                 releaseName: apples-prj-netpols
-                valuesFile: environments/dev/1-project-factory/apples-prj-netpols.yaml
+                valuesFile: environments/${ENV_NAME}/1-project-factory/apples-prj-netpols.yaml
 
-          # Shared App #3: 3-clusters-zone1 (Wave 3 -> gdc-zone1)
-          - name: 3-clusters-zone1
+          # Shared App #3: 3-clusters-${ZONE_NAME} (Wave 3 -> ${ZONAL_CLUSTER_NAME})
+          - name: 3-clusters-${ZONE_NAME}
             stage: 3-clusters
             wave: "3"
-            cluster: gdc-zone1
+            cluster: ${ZONAL_CLUSTER_NAME}
             namespace: platform
             charts:
               - chart: gdc-clusters
                 chartVersion: "0.1.3"
-                releaseName: clusters-zone1-0
-                valuesFile: environments/dev/3-clusters/zone1/tenant-1-clusters.yaml
+                releaseName: clusters-${ZONE_NAME}-0
+                valuesFile: environments/${ENV_NAME}/3-clusters/${ZONE_NAME}/tenant-1-clusters.yaml
 
-          # Per-Project App #2a: 2-resources-zone1-mellons-prj (Wave 4 -> gdc-zone1-projects)
-          - name: 2-resources-zone1-mellons-prj
+          # Per-Project App #2a: 2-resources-${ZONE_NAME}-mellons-prj (Wave 4 -> ${ZONAL_PROJECTS_CLUSTER_NAME})
+          - name: 2-resources-${ZONE_NAME}-mellons-prj
             stage: 2-resources
             wave: "4"
-            cluster: gdc-zone1-projects
+            cluster: ${ZONAL_PROJECTS_CLUSTER_NAME}
             namespace: mellons-prj
             charts:
               - chart: gdc-harbors
                 chartVersion: "0.1.2"
                 releaseName: mellons-prj-harbors
-                valuesFile: environments/dev/2-resources/zone1/mellons-prj-harbors.yaml
+                valuesFile: environments/${ENV_NAME}/2-resources/${ZONE_NAME}/mellons-prj-harbors.yaml
               - chart: gdc-buckets
                 chartVersion: "0.1.2"
                 releaseName: mellons-prj-buckets
-                valuesFile: environments/dev/2-resources/zone1/mellons-prj-buckets.yaml
+                valuesFile: environments/${ENV_NAME}/2-resources/${ZONE_NAME}/mellons-prj-buckets.yaml
               - chart: gdc-vm
                 chartVersion: "0.1.5"
                 releaseName: mellons-prj-vms
-                valuesFile: environments/dev/2-resources/zone1/mellons-prj-vms.yaml
+                valuesFile: environments/${ENV_NAME}/2-resources/${ZONE_NAME}/mellons-prj-vms.yaml
               - chart: gdc-notebooks
                 chartVersion: "0.1.2"
                 releaseName: mellons-prj-notebooks
-                valuesFile: environments/dev/2-resources/zone1/mellons-prj-notebooks.yaml
+                valuesFile: environments/${ENV_NAME}/2-resources/${ZONE_NAME}/mellons-prj-notebooks.yaml
 
-          # Per-Project App #2b: 2-resources-zone1-apples-prj (Wave 4 -> gdc-zone1-projects)
-          - name: 2-resources-zone1-apples-prj
+          # Per-Project App #2b: 2-resources-${ZONE_NAME}-apples-prj (Wave 4 -> ${ZONAL_PROJECTS_CLUSTER_NAME})
+          - name: 2-resources-${ZONE_NAME}-apples-prj
             stage: 2-resources
             wave: "4"
-            cluster: gdc-zone1-projects
+            cluster: ${ZONAL_PROJECTS_CLUSTER_NAME}
             namespace: apples-prj
             charts:
               - chart: gdc-buckets
                 chartVersion: "0.1.2"
                 releaseName: apples-prj-buckets
-                valuesFile: environments/dev/2-resources/zone1/apples-prj-buckets.yaml
+                valuesFile: environments/${ENV_NAME}/2-resources/${ZONE_NAME}/apples-prj-buckets.yaml
   template:
     metadata:
-      name: 'dev-{{ .name }}'
+      name: '${ENV_NAME}-{{ .name }}'
       namespace: argocd
       labels:
-        environment: dev
+        environment: ${ENV_NAME}
         stage: '{{ .stage }}'
         targetCluster: '{{ .cluster }}'
       annotations:
@@ -223,11 +224,11 @@ spec:
     spec:
       sources:
         {{- if hasKey . "charts" }}
-        - repoURL: ssh://git@gitea.gitea.svc/org-12345/landing-argo.git
-          targetRevision: main
+        - repoURL: ${GIT_REPO_URL}
+          targetRevision: ${GIT_TARGET_REVISION}
           ref: values
         {{- range .charts }}
-        - repoURL: harbor001-iac-root.org-12345.zone1.gdc.test/charts
+        - repoURL: ${OCI_CHARTS_REPO_URL}
           chart: {{ .chart | quote }}
           targetRevision: {{ .chartVersion | quote }}
           helm:
@@ -238,7 +239,7 @@ spec:
         {{- end }}
         {{- if hasKey . "inlineCharts" }}
         {{- range .inlineCharts }}
-        - repoURL: harbor001-iac-root.org-12345.zone1.gdc.test/charts
+        - repoURL: ${OCI_CHARTS_REPO_URL}
           chart: {{ .chart | quote }}
           targetRevision: {{ .chartVersion | quote }}
           helm:
