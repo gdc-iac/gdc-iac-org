@@ -20,7 +20,7 @@
 {{- $ksa := .Values.vault.k8sServiceAccountName | default "vault" -}}
 {{- $replicas := int (.Values.vault.replicas | default 3) -}}
 {{- $keyName := .Values.vault.kms.keyName | default "vault-unseal-key" -}}
-{{- $region := .Values.vault.kms.region | default "zone1" -}}
+{{- $region := required "vault.kms.region is required" .Values.vault.kms.region -}}
 {{- $healthPort := int (.Values.vault.bridge.healthPort | default 18080) -}}
 apiVersion: v1
 kind: ServiceAccount
@@ -207,12 +207,13 @@ spec:
                     app.kubernetes.io/name: vault
                     component: server
                 topologyKey: kubernetes.io/hostname
+      {{- if .Values.vault.bridge.enabled }}
+      # Loopback interception for Vault's built-in `seal "gcpckms"` client via local gdc-kms-bridge sidecar.
       hostAliases:
         - ip: "127.0.0.1"
           hostnames:
             - "cloudkms.googleapis.com"
             - "oauth2.googleapis.com"
-      {{- if .Values.vault.bridge.enabled }}
       initContainers:
         - name: gdc-kms-bridge
           image: {{ printf "%s/%s:%s" $registry (.Values.vault.bridge.image.repository | default "gdc-kms-bridge") (.Values.vault.bridge.image.tag | default "1.0.0") | quote }}
@@ -240,7 +241,7 @@ spec:
             - name: GDC_SA_KEY_FILE
               value: {{ printf "/vault/userconfig/gdc-kms-sa/%s" (.Values.vault.bridge.secretKey | default "vault-kms-sa.json") | quote }}
             - name: GDC_KMS_ENDPOINT
-              value: {{ .Values.vault.bridge.kmsEndpoint | quote }}
+              value: {{ required "vault.bridge.kmsEndpoint is required when vault.bridge.enabled is true" .Values.vault.bridge.kmsEndpoint | quote }}
             - name: GOOGLE_PROJECT
               value: {{ $projectId | quote }}
             - name: GDC_BRIDGE_SHARED_DIR

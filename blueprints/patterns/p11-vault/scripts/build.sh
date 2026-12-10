@@ -15,16 +15,41 @@
 
 set -euo pipefail
 
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  cat <<EOF
+Usage: REGISTRY_HOST=<harbor-host/project> $0
+
+Required environment variables:
+  REGISTRY_HOST   Target Harbor registry/project prefix (e.g., harbor.<org>.<zone>.<domain>/iac)
+
+Optional environment variables:
+  BRIDGE_TAG      Image tag for gdc-kms-bridge (default: 1.0.0)
+  VAULT_TAG       Image tag for Vault mirror when PUSH_IMAGES=true (default: 1.15.0)
+  BUILDER_IMAGE   Override Dockerfile BUILDER_IMAGE build-arg (for air-gapped mirrors)
+  RUNTIME_IMAGE   Override Dockerfile RUNTIME_IMAGE build-arg (default: scratch)
+  PUSH_IMAGES     Set to "true" to push images and mirror Vault (default: false)
+EOF
+  exit 0
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PATTERN_DIR="$(dirname "$SCRIPT_DIR")"
 BRIDGE_SRC="${PATTERN_DIR}/src/gdc-kms-bridge"
 
-REGISTRY_HOST=${REGISTRY_HOST:-"harbor001-iac-root.org-12345.zone1.google.gdch.test/iac"}
-BRIDGE_TAG=${BRIDGE_TAG:-"1.0.0"}
-VAULT_TAG=${VAULT_TAG:-"1.15.0"}
+: "${REGISTRY_HOST:?REGISTRY_HOST is required (e.g., REGISTRY_HOST=harbor.<org>.<zone>.<domain>/iac)}"
+BRIDGE_TAG="${BRIDGE_TAG:-1.0.0}"
+VAULT_TAG="${VAULT_TAG:-1.15.0}"
+
+BUILD_ARGS=()
+if [ -n "${BUILDER_IMAGE:-}" ]; then
+  BUILD_ARGS+=(--build-arg "BUILDER_IMAGE=${BUILDER_IMAGE}")
+fi
+if [ -n "${RUNTIME_IMAGE:-}" ]; then
+  BUILD_ARGS+=(--build-arg "RUNTIME_IMAGE=${RUNTIME_IMAGE}")
+fi
 
 echo "Building GDCag KMS Auto-Unseal Bridge (${REGISTRY_HOST}/gdc-kms-bridge:${BRIDGE_TAG})..."
-docker build -t "${REGISTRY_HOST}/gdc-kms-bridge:${BRIDGE_TAG}" "${BRIDGE_SRC}"
+docker build ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} -t "${REGISTRY_HOST}/gdc-kms-bridge:${BRIDGE_TAG}" "${BRIDGE_SRC}"
 
 if [ "${PUSH_IMAGES:-false}" = "true" ]; then
   echo "Pushing ${REGISTRY_HOST}/gdc-kms-bridge:${BRIDGE_TAG}..."

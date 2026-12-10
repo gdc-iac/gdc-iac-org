@@ -14,9 +14,9 @@
 
 # Global context parameters injected by the GDC IaC framework (Helmfile / ArgoCD)
 global:
-  projectId: "test-project"
-  namespace: "test-project"
-  registry: "harbor001-test-project.org-12345.zone1.google.gdch.test/iac"
+  projectId: ""
+  namespace: ""
+  registry: ""
   imagePullSecrets: []
   commonLabels: {}
   commonAnnotations: {}

@@ -21,7 +21,12 @@ tests:
       global:
         namespace: vault
         projectId: iac-root
-        registry: harbor001-iac-root.org-12345.zone1.google.gdch.test/iac
+        registry: registry.ci.internal/iac
+      vault:
+        kms:
+          region: ci-zone-a
+        bridge:
+          kmsEndpoint: https://kms.ci.internal
     template: templates/apps/workloads.yaml
     asserts:
       - hasDocuments:
@@ -91,12 +96,17 @@ tests:
       - hasDocuments:
           count: 0
   - it: should not render Control-Plane KMS & IAM resources by default
+    set:
+      apps:
+        enabled: false
     template: templates/gdc/resources.yaml
     asserts:
       - hasDocuments:
           count: 0
   - it: should render Global ProjectServiceAccount, IAMRoleBindings, and Zonal AEADKey when gdc.enabled is true
     set:
+      apps:
+        enabled: false
       gdc:
         enabled: true
       global:
@@ -136,6 +146,8 @@ tests:
         documentIndex: 3
   - it: should allow rendering only Zonal AEADKey when gdc.globalIam.enabled is false
     set:
+      apps:
+        enabled: false
       gdc:
         enabled: true
         globalIam:
@@ -151,7 +163,15 @@ tests:
         documentIndex: 0
   - it: should render 5432/TCP PostgreSQL egress rule in NetworkPolicy when vault.networkPolicy.allowPostgresEgress is true
     set:
+      global:
+        namespace: vault
+        projectId: iac-root
+        registry: registry.ci.internal/iac
       vault:
+        kms:
+          region: ci-zone-a
+        bridge:
+          kmsEndpoint: https://kms.ci.internal
         networkPolicy:
           allowPostgresEgress: true
           postgresCidrs:
@@ -175,7 +195,15 @@ tests:
         documentIndex: 8
   - it: should render extraVolumes and extraVolumeMounts on Vault StatefulSet for DBCluster TLS CA secrets
     set:
+      global:
+        namespace: vault
+        projectId: iac-root
+        registry: registry.ci.internal/iac
       vault:
+        kms:
+          region: ci-zone-a
+        bridge:
+          kmsEndpoint: https://kms.ci.internal
         extraVolumes:
           - name: db-tls-ca
             secret:
@@ -209,3 +237,81 @@ tests:
           path: spec.template.spec.volumes[5].secret.secretName
           value: dbs-certificates
         documentIndex: 7
+  - it: should fail fast when global.namespace is omitted
+    set:
+      global:
+        projectId: iac-root
+        registry: registry.ci.internal/iac
+      vault:
+        kms:
+          region: ci-zone-a
+        bridge:
+          kmsEndpoint: https://kms.ci.internal
+    template: templates/apps/workloads.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "global.namespace (or namespace) is required"
+  - it: should fail fast when global.projectId is omitted
+    set:
+      global:
+        namespace: vault
+        registry: registry.ci.internal/iac
+      vault:
+        kms:
+          region: ci-zone-a
+        bridge:
+          kmsEndpoint: https://kms.ci.internal
+    template: templates/apps/workloads.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "global.projectId is required"
+  - it: should fail fast when global.registry is omitted
+    set:
+      global:
+        namespace: vault
+        projectId: iac-root
+      vault:
+        kms:
+          region: ci-zone-a
+        bridge:
+          kmsEndpoint: https://kms.ci.internal
+    template: templates/apps/workloads.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "global.registry (or registry) is required"
+  - it: should fail fast when vault.kms.region is omitted
+    set:
+      global:
+        namespace: vault
+        projectId: iac-root
+        registry: registry.ci.internal/iac
+      vault:
+        bridge:
+          kmsEndpoint: https://kms.ci.internal
+    template: templates/apps/workloads.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "vault.kms.region is required"
+  - it: should fail fast when vault.bridge.kmsEndpoint is omitted while bridge is enabled
+    set:
+      global:
+        namespace: vault
+        projectId: iac-root
+        registry: registry.ci.internal/iac
+      vault:
+        kms:
+          region: ci-zone-a
+    template: templates/apps/workloads.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "vault.bridge.kmsEndpoint is required when vault.bridge.enabled is true"
+  - it: should fail fast in gdc/resources.yaml when global.projectId is omitted
+    set:
+      apps:
+        enabled: false
+      gdc:
+        enabled: true
+    template: templates/gdc/resources.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "global.projectId is required"
