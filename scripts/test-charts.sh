@@ -19,35 +19,70 @@ shopt -s nullglob
 # Change straight to directory of this script, then go up one level to repo root
 cd "$(dirname "$0")/.."
 
-KUBECONFORM_SKIP="ProjectNetworkPolicy,DBCluster,BackupPlan,Failover,VirtualMachine,Network,ProjectPolicy,ProjectServiceAccount,IAMRoleBinding,AEADKey,HarborInstance,HarborInstanceProject,CertificateRequest,GatewayClass,Gateway,HTTPRoute,Certificate,InferencePool,InferenceObjective,ClientTrafficPolicy,AIGatewayRoute,BackendTrafficPolicy,Notebook,ClusterWorkflowTemplate,CronWorkflow"
+K8S_VALIDATE_VERSION="${K8S_VALIDATE_VERSION:-1.30}"
+CRD_DIRS=(
+  "schemas/crds/upstream"
+  "schemas/crds/gdc"
+)
 
-run_kubeconform() {
+TMP_RENDER_DIR="$(mktemp -d)"
+trap 'rm -rf "${TMP_RENDER_DIR}"' EXIT
+
+render_chart_manifest() {
   local chart="$1"
-  local values_file="${2:-}"
+  local out_file="$2"
+  local values_file="${3:-}"
   if [ -n "$values_file" ]; then
     echo "   -> Using CI fixture: ${values_file#"$chart"/}"
-    (
-      set -o pipefail
-      helm template test-release "$chart" -f "$values_file" | kubeconform -strict -summary -skip "$KUBECONFORM_SKIP"
-    )
+    helm template test-release "$chart" -f "$values_file" > "$out_file"
   else
-    helm template test-release "$chart" | kubeconform -strict -summary -skip "$KUBECONFORM_SKIP"
+    # Legacy charts without ci/*-values.yaml (e.g., charts/gdc-vm) may fail bare rendering
+    # until they gain CI fixtures in a dedicated PR; preserve empty-manifest fallback here.
+    if ! helm template test-release "$chart" > "$out_file"; then
+      : > "$out_file"
+    fi
   fi
+}
+
+run_kubectl_validate() {
+  local manifest_file="$1"
+  local crd_args=()
+  local dir
+  for dir in "${CRD_DIRS[@]}"; do
+    if [ -d "$dir" ]; then
+      crd_args+=(--local-crds "$dir")
+    fi
+  done
+  KUBECONFIG=/dev/null kubectl-validate --version "$K8S_VALIDATE_VERSION" "${crd_args[@]}" "$manifest_file"
 }
 
 run_conftest() {
   local chart="$1"
-  local policy_dir="$2"
-  local values_file="${3:-}"
-  if [ -n "$values_file" ]; then
-    echo "   -> Using CI fixture: ${values_file#"$chart"/}"
-    (
-      set -o pipefail
-      helm template test-release "$chart" -f "$values_file" | conftest test -p "$policy_dir" -
-    )
+  local manifest_file="$2"
+  local has_ci_fixture="$3"
+
+  if [ -d "$chart/policy" ]; then
+    conftest test -p "$chart/policy/" "$manifest_file"
+    echo "✅ Local chart security policies passed."
+  elif [ -d "policy" ]; then
+    conftest test -p policy/ "$manifest_file"
+    echo "✅ Global security & observability policies passed."
   else
-    helm template test-release "$chart" | conftest test -p "$policy_dir" -
+    echo "⚠️ No conftest policies found to evaluate."
   fi
+
+  # Enforce Issue #131 rendered-manifest hardcoded-defaults Rego gate for every chart
+  # that supplies a clean ci/*-values.yaml fixture.
+  if [ "$has_ci_fixture" = "true" ] && [ -d "policy/hardcoded_defaults" ]; then
+    conftest test -p policy/ --namespace hardcoded_defaults "$manifest_file"
+    echo "✅ Rendered hardcoded-default policy passed."
+  fi
+}
+
+run_release_size_check() {
+  local chart="$1"
+  local manifest_file="$2"
+  python3 scripts/check-helm-release-size.py --chart-dir "$chart" --manifest "$manifest_file"
 }
 
 echo "================================================="
@@ -58,6 +93,7 @@ echo "================================================="
 for chart in charts/* blueprints/patterns/*/chart blueprints/gdc_gemma_gw/*/chart blueprints/gdc_gemma_gw/blueprints/*; do
   if [ -d "$chart" ] && [ -f "$chart/Chart.yaml" ]; then
     ci_values_files=("$chart"/ci/*-values.yaml)
+    rendered_file="${TMP_RENDER_DIR}/rendered.yaml"
 
     echo ""
     echo "================================================="
@@ -80,41 +116,36 @@ for chart in charts/* blueprints/patterns/*/chart blueprints/gdc_gemma_gw/*/char
     helm unittest "$chart"
     echo "✅ Unit tests passed."
 
-    echo ""
-    echo "3. Structural & Schema Validation (kubeconform)..."
-    # Note: Skipping custom GDC, Gateway/Cert-Manager, Argo Workflows, and Envoy AI Gateway / Inference Extension CRDs until OpenAPI schemas are supplied.
     if [ "${#ci_values_files[@]}" -gt 0 ]; then
       for values_file in "${ci_values_files[@]}"; do
-        run_kubeconform "$chart" "$values_file"
+        echo ""
+        echo "3. Structural, CRD & CEL Schema Validation (kubectl-validate)..."
+        render_chart_manifest "$chart" "$rendered_file" "$values_file"
+        run_kubectl_validate "$rendered_file"
+        echo "✅ kubectl-validate schema validation passed."
+
+        echo ""
+        echo "4. Policy, Observability & Hardcoded-Default Compliance (conftest)..."
+        run_conftest "$chart" "$rendered_file" "true"
+
+        echo ""
+        echo "5. Helm Release Secret Size Check (<= 850 KiB)..."
+        run_release_size_check "$chart" "$rendered_file"
       done
     else
-      run_kubeconform "$chart"
-    fi
-    echo "✅ Kubeconform structural validation passed."
+      echo ""
+      echo "3. Structural, CRD & CEL Schema Validation (kubectl-validate)..."
+      render_chart_manifest "$chart" "$rendered_file"
+      run_kubectl_validate "$rendered_file"
+      echo "✅ kubectl-validate schema validation passed."
 
-    echo ""
-    echo "4. Policy & Security Compliance (conftest)..."
-    # Check if a policy directory exists for this chart, or fall back to a global policy
-    if [ -d "$chart/policy" ]; then
-      if [ "${#ci_values_files[@]}" -gt 0 ]; then
-        for values_file in "${ci_values_files[@]}"; do
-          run_conftest "$chart" "$chart/policy/" "$values_file"
-        done
-      else
-        run_conftest "$chart" "$chart/policy/"
-      fi
-      echo "✅ Local chart security policies passed."
-    elif [ -d "policy" ]; then
-      if [ "${#ci_values_files[@]}" -gt 0 ]; then
-        for values_file in "${ci_values_files[@]}"; do
-          run_conftest "$chart" "policy/" "$values_file"
-        done
-      else
-        run_conftest "$chart" "policy/"
-      fi
-      echo "✅ Global security policies passed."
-    else
-      echo "⚠️ No conftest policies found to evaluate."
+      echo ""
+      echo "4. Policy & Observability Compliance (conftest)..."
+      run_conftest "$chart" "$rendered_file" "false"
+
+      echo ""
+      echo "5. Helm Release Secret Size Check (<= 850 KiB)..."
+      run_release_size_check "$chart" "$rendered_file"
     fi
 
     echo "================================================="

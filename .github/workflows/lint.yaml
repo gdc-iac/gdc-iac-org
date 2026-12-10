@@ -74,14 +74,31 @@ jobs:
       - name: Run chart-testing (lint)
         run: ct lint --debug --config ./.github/configs/ct-lint.yaml --lint-conf ./.github/configs/lintconf.yaml
 
-      - name: Set up Kube Tools (kubeconform & conftest)
+      - name: Set up Kube Tools (conftest)
         uses: yokawasa/action-setup-kube-tools@9d39563c24d4a419d1a8289c34d6da5a6171252c # v0.13.5
         with:
           setup-tools: |
-            kubeconform
             conftest
-          kubeconform: '0.6.7'
           conftest: '0.56.0'
+
+      - name: Install kubectl-validate (v0.0.4)
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL -o "${tmp_dir}/kubectl-validate_linux_amd64.tar.gz" \
+            "https://github.com/kubernetes-sigs/kubectl-validate/releases/download/v0.0.4/kubectl-validate_linux_amd64.tar.gz"
+          echo "d2a8a3136988724465249ec3666ceea43ed1f9c371e9b9cc5707d10e31fc9c0c  ${tmp_dir}/kubectl-validate_linux_amd64.tar.gz" | sha256sum -c -
+          tar -xzf "${tmp_dir}/kubectl-validate_linux_amd64.tar.gz" -C "${tmp_dir}"
+          sudo install -m 0755 "${tmp_dir}/kubectl-validate" /usr/local/bin/kubectl-validate
+
+      - name: Verify OPA Rego policies (conftest verify)
+        run: conftest verify -p policy/
+
+      - name: Run CI validator unit tests & hardcoded-default guardrail
+        run: |
+          python3 -m unittest discover -s scripts/tests -v
+          python3 scripts/check-hardcoded-defaults.py --baseline scripts/hardcoded-defaults-baseline.txt
 
       - name: Install helm-unittest plugin
         run: helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.1.2
