@@ -20,7 +20,7 @@ tests:
     template: templates/apps/workloads.yaml
     asserts:
       - failedTemplate:
-          errorMessage: "apps.s3Region is required when apps.s3Endpoint is set (e.g., us-virginia1-a)"
+          errorPattern: "apps\\.s3Region is required when apps\\.s3Endpoint is set"
   - it: should render User Cluster workloads with GDC-ag S3 credentials, CA bundle, and imagePullSecrets
     set:
       global:
@@ -170,6 +170,9 @@ tests:
           value: AWS_CA_BUNDLE
         documentIndex: 0
   - it: should not render GDC resources by default
+    set:
+      apps:
+        s3Region: us-virginia1-a
     template: templates/gdc/resources.yaml
     asserts:
       - hasDocuments:
@@ -178,6 +181,8 @@ tests:
     set:
       gdc:
         enabled: true
+      apps:
+        enabled: false
       global:
         projectId: gemma-inference
         namespace: gemma-inference

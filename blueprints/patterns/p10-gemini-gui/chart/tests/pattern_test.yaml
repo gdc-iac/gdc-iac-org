@@ -21,7 +21,7 @@ tests:
     template: templates/apps/workloads.yaml
     asserts:
       - failedTemplate:
-          errorMessage: "apps.s3Region is required when apps.s3Endpoint is set (e.g., us-virginia1-a)"
+          errorPattern: "apps\\.s3Region is required when apps\\.s3Endpoint is set"
   - it: should render User Cluster workloads with GDC-ag S3 credentials, CA bundle, imagePullSecrets, and IfNotPresent
     set:
       global:
@@ -197,6 +197,9 @@ tests:
       - hasDocuments:
           count: 0
   - it: should not render Zonal GDC resources by default (handled by Stage 2 2-resources)
+    set:
+      apps:
+        s3Region: us-virginia1-a
     template: templates/gdc/resources.yaml
     asserts:
       - hasDocuments:
@@ -205,6 +208,8 @@ tests:
     set:
       gdc:
         enabled: true
+      apps:
+        enabled: false
       global:
         namespace: custom-tenant-ns
         projectId: custom-tenant-proj
@@ -276,6 +281,8 @@ tests:
         enabled: true
         failover:
           enabled: false
+      apps:
+        enabled: false
     template: templates/gdc/failover.yaml
     asserts:
       - hasDocuments:
