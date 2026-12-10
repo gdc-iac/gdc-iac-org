@@ -16,5 +16,5 @@ apiVersion: v2
 name: gdc-foundations-apps
 description: Helm App-of-Apps chart generating GDC Foundations Argo CD Applications across stages 0-bootstrap to 5-workload-factory
 type: application
-version: 0.1.0
+version: 0.2.0
 appVersion: "1.0.0"

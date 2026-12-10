@@ -14,24 +14,25 @@
 
 # Centralized configuration for all GDC Foundations Argo CD Applications
 # Architecture: Option 3 (Pure iac001-sa, Zero Breakglass, 3 Shared Apps + 2 Apps per Project)
-environment: dev
+# Provide org-specific values via an environment values file (see ci/test-values.yaml for an example).
+environment: ""
 argocdNamespace: argocd
 project: gdc-foundations
 
 # Standalone Landing Zone Git repository containing apps/ and environments/<env>/ values
 git:
-  repoURL: ssh://git@gitea.gitea.svc/org-12345/landing-argo.git
+  repoURL: ""
   targetRevision: main
 
 # Fallback upstream library Git repository containing charts/ and blueprints/ (used when oci.enabled is false)
 chartsGit:
-  repoURL: ssh://git@gitea.gitea.svc/org-12345/gdc-iac-org.git
+  repoURL: ""
   targetRevision: main
 
 # Managed Harbor OCI registry for packaged Helm charts (recommended default for standalone landing-argo.git)
 oci:
   enabled: true
-  repoURL: harbor001-iac-root.org-12345.zone1.gdc.test/charts
+  repoURL: ""
   versions:
     gdcIamRoleBindings: 0.1.3
     gdcProjects: 0.1.1
@@ -48,10 +49,8 @@ oci:
 clusters:
   global: gdc-global
   globalProjects: gdc-global-projects
-  zones:
-    zone1: gdc-zone1
-  zoneProjects:
-    zone1: gdc-zone1-projects
+  zones: {}
+  zoneProjects: {}
   userShared: gdc-user-shared
 
 # Pure iac001-sa automation identity automatically granted baseline admin bindings in every managed Project
@@ -75,20 +74,15 @@ iacServiceAccount:
 
 # Organization-level IAM files merged into Shared App #1 (0-foundation-global)
 foundationGlobal:
-  bootstrapFiles:
-    - environments/dev/0-bootstrap/iac-iam-global.yaml
-    - environments/dev/0-bootstrap/iac-iam-project.yaml
-  orgIamFiles:
-    - environments/dev/0-org-setup/tenant-1-iam.yaml
+  bootstrapFiles: []
+  orgIamFiles: []
 
 # Shared & Standard Kubernetes Cluster files per zone for Shared App #3 (3-clusters-<zone>)
-sharedClusters:
-  zone1:
-    - environments/dev/3-clusters/zone1/tenant-1-clusters.yaml
+sharedClusters: {}
 
 # Declarative Project Catalog (3 Shared Apps + 2 Per-Project Apps: 1 Global + 1 Zonal)
 # Adding a new Project is a pure Git change:
-#   1. Append an entry under `projects:` below (Project CR + iac001-sa project IAM + cluster Secret namespace sync happen automatically).
+#   1. Append an entry under `projects:` in your environment values file (Project CR + iac001-sa project IAM + cluster Secret namespace sync happen automatically).
 #   2. Set any desired `global` or `zones.<zone>` feature to `true` (uses conventional file path) or a custom path string:
 #      - global.iam             -> environments/<env>/1-project-factory/<project>-iam.yaml
 #      - global.serviceAccounts -> environments/<env>/1-project-factory/<project>-sa.yaml
@@ -97,33 +91,7 @@ sharedClusters:
 #      - zones.<z>.buckets      -> environments/<env>/2-resources/<z>/<project>-buckets.yaml
 #      - zones.<z>.vms          -> environments/<env>/2-resources/<z>/<project>-vms.yaml
 #      - zones.<z>.notebooks    -> environments/<env>/2-resources/<z>/<project>-notebooks.yaml
-projects:
-  - name: mellons-prj
-    tenant: tenant-1
-    global:
-      iam: true
-      serviceAccounts: true
-      networkPolicies: true
-    zones:
-      zone1:
-        harbors: true
-        buckets: true
-        vms: true
-        notebooks: true
-    workloads:
-      zone1:
-        - name: mellons-p1-webapp
-          namespace: mellons-prj
-          valuesFile: environments/dev/5-workload-factory/zone1/mellons-p1-webapp.yaml
-  - name: apples-prj
-    tenant: tenant-1
-    global:
-      iam: true
-      serviceAccounts: true
-      networkPolicies: true
-    zones:
-      zone1:
-        buckets: true
+projects: []
 
 # Stage feature gates (5-workload-factory disabled by default until blueprint charts are pushed to Harbor)
 stages:

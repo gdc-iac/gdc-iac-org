@@ -1,0 +1,76 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# CI validation fixture for helm lint, helm template, and helm unittest.
+environment: ci
+
+git:
+  repoURL: ssh://git@git.ci.internal/platform/landing-argo.git
+  targetRevision: main
+
+chartsGit:
+  repoURL: ssh://git@git.ci.internal/platform/gdc-iac-org.git
+  targetRevision: main
+
+oci:
+  enabled: true
+  repoURL: registry.ci.internal/charts
+
+clusters:
+  global: gdc-global
+  globalProjects: gdc-global-projects
+  zones:
+    ci-zone-a: gdc-ci-zone-a
+  zoneProjects:
+    ci-zone-a: gdc-ci-zone-a-projects
+  userShared: gdc-user-shared
+
+foundationGlobal:
+  bootstrapFiles:
+    - environments/ci/0-bootstrap/iac-iam-global.yaml
+    - environments/ci/0-bootstrap/iac-iam-project.yaml
+  orgIamFiles:
+    - environments/ci/0-org-setup/tenant-1-iam.yaml
+
+sharedClusters:
+  ci-zone-a:
+    - environments/ci/3-clusters/ci-zone-a/tenant-1-clusters.yaml
+
+projects:
+  - name: tenant-alpha-prj
+    tenant: tenant-1
+    global:
+      iam: true
+      serviceAccounts: true
+      networkPolicies: true
+    zones:
+      ci-zone-a:
+        harbors: true
+        buckets: true
+        vms: true
+        notebooks: true
+    workloads:
+      ci-zone-a:
+        - name: tenant-alpha-p1-webapp
+          namespace: tenant-alpha-prj
+          valuesFile: environments/ci/5-workload-factory/ci-zone-a/tenant-alpha-p1-webapp.yaml
+  - name: tenant-beta-prj
+    tenant: tenant-1
+    global:
+      iam: true
+      serviceAccounts: true
+      networkPolicies: true
+    zones:
+      ci-zone-a:
+        buckets: true

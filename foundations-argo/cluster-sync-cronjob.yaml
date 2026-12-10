@@ -15,9 +15,10 @@
 # In-cluster Pure iac001-sa Reconciler CronJob (Zero Breakglass):
 # 1. Signs an ES256 service-account JWT using Secret/iac001-sa-key and exchanges it at GDC STS
 #    for fresh audience-scoped bearerTokens (preventing 1h token expiry / SYNC: Unknown).
-# 2. Reads desired Projects from Application/dev-1-projects + live Projects in `platform`, pre-registers
-#    desired projects on `gdc-global` so `dev-1-projects` can create Project CRs & iac001-sa IAM bindings,
+# 2. Reads desired Projects from Application/${PROJECTS_APP_NAME} + live Projects in `platform`, pre-registers
+#    desired projects on `gdc-global` so `${PROJECTS_APP_NAME}` can create Project CRs & iac001-sa IAM bindings,
 #    and verifies per-project RBAC readiness before syncing `namespaces:` on the `?scope=projects` Secrets.
+# Render placeholders via `foundations-argo/scripts/render-manifests.sh` before `kubectl apply`.
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -43,7 +44,7 @@ rules:
   - apiGroups: ["argoproj.io"]
     resources: ["applications"]
     resourceNames:
-      - dev-1-projects
+      - "${PROJECTS_APP_NAME}"
     verbs: ["get", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -118,9 +119,10 @@ data:
     SA_TOKEN="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
     SA_CA="/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 
-    GLOBAL_URL="https://global-api.org-12345.zone1.gdc.test"
-    ZONAL_URL="https://management-kube.apiserver.org-12345.zone1.gdc.test"
-    USER_URL="https://stress-test-kube.apiserver.org-12345.zone1.gdc.test"
+    : "${GLOBAL_URL:?GLOBAL_URL environment variable is required}"
+    : "${ZONAL_URL:?ZONAL_URL environment variable is required}"
+    : "${USER_URL:?USER_URL environment variable is required}"
+    : "${PROJECTS_APP_NAME:?PROJECTS_APP_NAME environment variable is required}"
 
     mint_sts_token() {
       local audience="$1"
@@ -186,9 +188,9 @@ data:
     ZONAL_TOK="$(mint_sts_token "$ZONAL_URL")"
     USER_TOK="$(mint_sts_token "$USER_URL")"
 
-    # 1. Read desired Projects from Application/dev-1-projects (if present) + live Projects in platform
+    # 1. Read desired Projects from Application/${PROJECTS_APP_NAME} (if present) + live Projects in platform
     APP_YAML="$(curl -s --cacert "$SA_CA" -H "Authorization: Bearer ${SA_TOKEN}" -H "Accept: application/yaml" \
-      "${K8S_API}/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/dev-1-projects" || true)"
+      "${K8S_API}/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/${PROJECTS_APP_NAME}" || true)"
     DESIRED_PROJECTS="$(printf '%s\n' "$APP_YAML" | sed -n "s/.*releaseName: *[\"']*\([a-z0-9-]*\)-iac-iam[\"']*$/\1/p" | sort -u)"
 
     PROJECTS_YAML="$(curl -sk --fail -H "Authorization: Bearer ${GLOBAL_TOK}" -H "Accept: application/yaml" \
@@ -201,18 +203,18 @@ data:
       GLOBAL_NS="$(append_csv "$GLOBAL_NS" "$prj")"
     done
 
-    # Pre-sync gdc-global-api-secret first so dev-1-projects can create any brand-new Project CR & iac001-sa IAM
+    # Pre-sync gdc-global-api-secret first so ${PROJECTS_APP_NAME} can create any brand-new Project CR & iac001-sa IAM
     patch_cluster_secret "gdc-global-api-secret" "$GLOBAL_TOK" "$GLOBAL_NS"
 
-    # Trigger refresh on dev-1-projects if any desired project is not yet live in platform
+    # Trigger refresh on ${PROJECTS_APP_NAME} if any desired project is not yet live in platform
     for dprj in $DESIRED_PROJECTS; do
       if ! printf '%s\n' "$LIVE_PROJECTS" | grep -qx "$dprj"; then
-        echo "New desired project ${dprj} detected in dev-1-projects; triggering refresh and awaiting IAM propagation..."
+        echo "New desired project ${dprj} detected in ${PROJECTS_APP_NAME}; triggering refresh and awaiting IAM propagation..."
         curl -s --cacert "$SA_CA" -X PATCH \
           -H "Authorization: Bearer ${SA_TOKEN}" \
           -H "Content-Type: application/merge-patch+json" \
           -d '{"metadata":{"annotations":{"argocd.argoproj.io/refresh":"normal"}}}' \
-          "${K8S_API}/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/dev-1-projects" >/dev/null || true
+          "${K8S_API}/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/${PROJECTS_APP_NAME}" >/dev/null || true
         break
       fi
     done
@@ -290,7 +292,7 @@ spec:
             - name: harbor001-creds
           initContainers:
             - name: sign-sts-jwt
-              image: harbor.org-12345.zone1.gdc.test/iac/argocd:latest
+              image: "${ARGOCD_SYNC_SIGNER_IMAGE}"
               imagePullPolicy: IfNotPresent
               command: ["/usr/bin/bash", "/scripts/sign_jwt.sh"]
               volumeMounts:
@@ -304,9 +306,18 @@ spec:
                   mountPath: /work
           containers:
             - name: reconcile-secrets
-              image: harbor001-iac-root.org-12345.zone1.gdc.test/iac/gitea:latest
+              image: "${ARGOCD_SYNC_RECONCILER_IMAGE}"
               imagePullPolicy: IfNotPresent
               command: ["/bin/bash", "/scripts/reconcile_secrets.sh"]
+              env:
+                - name: GLOBAL_URL
+                  value: "${GLOBAL_API_URL}"
+                - name: ZONAL_URL
+                  value: "${ZONAL_API_URL}"
+                - name: USER_URL
+                  value: "${USER_CLUSTER_API_URL}"
+                - name: PROJECTS_APP_NAME
+                  value: "${PROJECTS_APP_NAME}"
               volumeMounts:
                 - name: iac-sa-key
                   mountPath: /var/run/secrets/iac-sa

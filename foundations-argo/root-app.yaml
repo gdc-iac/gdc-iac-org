@@ -14,6 +14,7 @@
 
 # Root "App-of-Apps" Application that orchestrates all Foundations stages (0-bootstrap through 5-workload-factory)
 # in sequential order using argocd.argoproj.io/sync-wave annotations.
+# Render placeholders via `foundations-argo/scripts/render-manifests.sh` before `kubectl apply`.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -24,12 +25,13 @@ metadata:
 spec:
   project: gdc-foundations
   source:
-    repoURL: ssh://git@gitea.gitea.svc/org-12345/landing-argo.git
-    targetRevision: main
+    repoURL: ${GIT_REPO_URL}
+    targetRevision: ${GIT_TARGET_REVISION}
     path: apps
     helm:
       valueFiles:
         - values.yaml
+        - ${APPS_VALUES_FILE}
   destination:
     server: https://kubernetes.default.svc
     namespace: argocd
