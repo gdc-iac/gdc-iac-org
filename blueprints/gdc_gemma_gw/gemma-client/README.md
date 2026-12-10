@@ -467,4 +467,14 @@ Once transferred to your secure GDC environment, you must unpack and deploy the 
 
 All Gemma Gateway and Gemma Client components include standardized Helm charts (`blueprints/ollama-gke`, `blueprints/vllm-gke`, `standalone/chart`, and `gemma-client/chart`) compatible with the `gdc-iac-org` layered Helmfile orchestration (`foundations/releases/5-workload-factory`).
 - **Zonal Managed Databases (`Stage 2: 2-resources`)**: Provisioned via core `charts/gdc-dbs` (`gdc.enabled: false` by default in `gemma-client/chart`).
-- **User Cluster Workloads (`Stage 5: 5-workload-factory`)**: Deployed via Helmfile or `helm upgrade --install` with `apps.enabled: true`.
+- **User Cluster Workloads (`Stage 5: 5-workload-factory`)**: Deployed via Helmfile or `helm upgrade --install` with `apps.enabled: true`. When `apps.s3Endpoint` is set (default `https://objectstorage.gdc.goog`), explicitly pass `apps.s3Region` (your GDC zone) and `apps.s3CredentialsSecret` (`object-storage-key-std-sa-<SA_HASH>`):
+
+```bash
+helm upgrade --install gemma-client ./blueprints/gdc_gemma_gw/gemma-client/chart \
+  --namespace my-gdc-project \
+  --set global.projectId=my-gdc-project \
+  --set global.namespace=my-gdc-project \
+  --set global.registry=harbor.gdc.local/blueprint-images \
+  --set apps.s3Region=<YOUR_GDC_ZONE> \
+  --set apps.s3CredentialsSecret=object-storage-key-std-sa-<SA_HASH>
+```

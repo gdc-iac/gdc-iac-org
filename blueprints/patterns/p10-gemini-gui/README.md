@@ -445,13 +445,19 @@ helmfile -e dev -l stage=5-workload-factory apply
 ### Option B: Direct Helm CLI Deployment
 ```bash
 # Deploy User Cluster workloads (default: apps.enabled=true, gdc.enabled=false)
+# Note: apps.s3Region is required when apps.s3Endpoint is set (no hardcoded zone default).
+# Replace <SA_HASH> with the propagated object-storage-key-std-sa-* Secret for gemini-gui-sa.
 helm upgrade --install p10-gemini-gui ./blueprints/patterns/p10-gemini-gui/chart \
   --namespace my-gdc-project \
   --set global.projectId=my-gdc-project \
   --set global.namespace=my-gdc-project \
-  --set global.registry=harbor.gdc.local/blueprint-images
+  --set global.registry=harbor.gdc.local/blueprint-images \
+  --set apps.s3Region=<YOUR_GDC_ZONE> \
+  --set apps.s3CredentialsSecret=object-storage-key-std-sa-<SA_HASH> \
+  --set apps.geminiEndpoint=<YOUR_GDC_GEMINI_ENDPOINT> \
+  --set apps.vertexLocation=<YOUR_GDC_ZONE>
 
-# Optional: Render/deploy Zonal GDC CRDs directly from the wrapper chart
+# Optional: Render/deploy Zonal & Global GDC CRDs directly from the wrapper chart
 helm upgrade --install p10-gemini-gui-gdc ./blueprints/patterns/p10-gemini-gui/chart \
   --namespace my-gdc-project \
   --set gdc.enabled=true \

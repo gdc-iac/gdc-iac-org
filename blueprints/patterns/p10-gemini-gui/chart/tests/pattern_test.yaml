@@ -17,18 +17,38 @@ templates:
   - templates/gdc/resources.yaml
   - templates/gdc/failover.yaml
 tests:
-  - it: should render User Cluster workloads by default with custom namespace and labels
+  - it: should fail when apps.s3Endpoint is set without an explicit apps.s3Region
+    template: templates/apps/workloads.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "apps.s3Region is required when apps.s3Endpoint is set (e.g., us-virginia1-a)"
+  - it: should render User Cluster workloads with GDC-ag S3 credentials, CA bundle, imagePullSecrets, and IfNotPresent
     set:
       global:
         namespace: custom-tenant-ns
         projectId: custom-tenant-proj
         registry: harbor.corp.local/blueprints
+        imagePullSecrets:
+          - name: harbor-creds
+      apps:
+        s3Region: us-virginia1-a
+        s3CredentialsSecret: object-storage-key-std-sa-example
+        geminiEndpoint: vertexai-endpoint.org-1.gdc.local
+        vertexLocation: us-virginia1-a
     template: templates/apps/workloads.yaml
     asserts:
       - hasDocuments:
           count: 4
       - isKind:
           of: Deployment
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.imagePullSecrets[0].name
+          value: harbor-creds
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
         documentIndex: 0
       - equal:
           path: spec.template.spec.containers[0].env[1].value
@@ -42,8 +62,76 @@ tests:
           path: spec.template.spec.containers[0].env[2].value
           value: https://objectstorage.gdc.goog
         documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[3].name
+          value: S3_REGION
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[3].value
+          value: us-virginia1-a
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[4].name
+          value: AWS_ACCESS_KEY_ID
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[4].valueFrom.secretKeyRef.name
+          value: object-storage-key-std-sa-example
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[4].valueFrom.secretKeyRef.key
+          value: access-key-id
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[5].name
+          value: AWS_SECRET_ACCESS_KEY
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[5].valueFrom.secretKeyRef.key
+          value: secret-access-key
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[6].name
+          value: AWS_CA_BUNDLE
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[6].value
+          value: /etc/gdc-certs/ca.crt
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[9].name
+          value: GEMINI_ENDPOINT
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[9].value
+          value: vertexai-endpoint.org-1.gdc.local
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[10].name
+          value: VERTEX_LOCATION
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[10].value
+          value: us-virginia1-a
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[2].name
+          value: gdc-ca-bundle
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.volumes[2].secret.secretName
+          value: gdc-root-ca
+        documentIndex: 0
       - isKind:
           of: Deployment
+        documentIndex: 2
+      - equal:
+          path: spec.template.spec.imagePullSecrets[0].name
+          value: harbor-creds
+        documentIndex: 2
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
         documentIndex: 2
       - equal:
           path: spec.template.spec.securityContext.runAsNonRoot
@@ -76,6 +164,30 @@ tests:
           path: spec.ports[0].targetPort
           value: 8080
         documentIndex: 3
+  - it: should omit S3 env vars and decouple VERTEX_LOCATION when apps.s3Endpoint is empty (GCP Stepping-Stone)
+    set:
+      global:
+        projectId: gcp-stepping-proj
+      apps:
+        s3Endpoint: ""
+        s3Region: ""
+        vertexLocation: us-central1
+    template: templates/apps/workloads.yaml
+    asserts:
+      - hasDocuments:
+          count: 4
+      - equal:
+          path: spec.template.spec.containers[0].env[1].value
+          value: gs://gemini-gui-files-gcp-stepping-proj
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[5].name
+          value: VERTEX_LOCATION
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.containers[0].env[5].value
+          value: us-central1
+        documentIndex: 0
   - it: should not render User Cluster workloads when apps.enabled is false
     set:
       apps:
@@ -89,16 +201,17 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
-  - it: should render Zonal GDC resources when gdc.enabled is true
+  - it: should render DBCluster, ProjectServiceAccount, IAMRoleBinding, and Bucket when gdc.enabled is true
     set:
       gdc:
         enabled: true
       global:
         namespace: custom-tenant-ns
+        projectId: custom-tenant-proj
     template: templates/gdc/resources.yaml
     asserts:
       - hasDocuments:
-          count: 2
+          count: 5
       - isKind:
           of: Secret
         documentIndex: 0
@@ -125,6 +238,38 @@ tests:
           path: spec.primarySpec.adminUser.passwordRef.name
           value: db-pw-gemini-db
         documentIndex: 1
+      - isKind:
+          of: ProjectServiceAccount
+        documentIndex: 2
+      - equal:
+          path: metadata.name
+          value: gemini-gui-sa
+        documentIndex: 2
+      - isKind:
+          of: IAMRoleBinding
+        documentIndex: 3
+      - equal:
+          path: spec.roleRef.apiGroup
+          value: iam.global.gdc.goog
+        documentIndex: 3
+      - equal:
+          path: spec.roleRef.name
+          value: project-bucket-object-admin
+        documentIndex: 3
+      - isKind:
+          of: Bucket
+        documentIndex: 4
+      - isAPIVersion:
+          of: object.gdc.goog/v1
+        documentIndex: 4
+      - equal:
+          path: metadata.name
+          value: gemini-gui-files-custom-tenant-proj
+        documentIndex: 4
+      - equal:
+          path: spec.storageClass
+          value: Standard
+        documentIndex: 4
   - it: should keep Day-2 Failover disabled even when gdc.enabled is true unless explicitly triggered
     set:
       gdc:

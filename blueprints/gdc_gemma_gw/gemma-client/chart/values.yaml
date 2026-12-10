@@ -45,7 +45,18 @@ apps:
   enableGcsUpload: "true"
   # GDC-ag Native Object Storage S3 endpoint (set to "" on GCP Stepping-Stone for GCS Workload Identity)
   s3Endpoint: "https://objectstorage.gdc.goog"
-  s3Region: "zone1"
+  # Required when apps.s3Endpoint is set (e.g. "us-virginia1-a"). No default: real GDC zones are not named "zone1".
+  s3Region: ""
+  # Kubernetes Secret containing GDC Object Storage credentials (`access-key-id`, `secret-access-key`).
+  # On GDC-ag, set to the propagated `object-storage-key-std-sa-<hash>` Secret for gemma-client-sa.
+  s3CredentialsSecret: "object-storage-key-std-sa-placeholder"
+  # GDC Root CA bundle mounted for S3 (`AWS_CA_BUNDLE`) and HTTPS (`REQUESTS_CA_BUNDLE`) verification
+  caBundle:
+    enabled: true
+    secretName: "gdc-root-ca"
+    certKey: "ca.crt"
+    mountPath: "/etc/gdc-certs"
+    optional: true
   enableOidc: "true"
   keycloakUrl: "http://keycloak-svc:8080/auth/realms/gdc-rag-realm"
   gatewayUrl: "http://gemma-gateway/v1"

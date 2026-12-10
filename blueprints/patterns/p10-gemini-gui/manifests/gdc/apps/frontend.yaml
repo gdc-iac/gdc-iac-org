@@ -36,8 +36,8 @@ spec:
           type: RuntimeDefault
       containers:
       - name: frontend
-        image: harbor.gdc.local/p10-frontend:latest
-        imagePullPolicy: Always
+        image: harbor.gdc.local/blueprint-images/p10-frontend:latest
+        imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
