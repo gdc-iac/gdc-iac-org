@@ -1,8 +1,11 @@
+{{- $ns := coalesce .Values.global.namespace .Values.namespace "<unset>" -}}
+{{- $projectId := coalesce .Values.global.projectId "<unset>" -}}
+{{- $registry := coalesce .Values.global.registry .Values.registry "<unset>" -}}
 Pattern Chart: p11-vault
-Target Namespace: {{ include "p11-vault.namespace" . }}
-Target GDC Project: {{ include "p11-vault.projectId" . }}
-Image Registry: {{ include "p11-vault.registry" . }}
-GDCag KMS Key URI: namespaces/{{ include "p11-vault.projectId" . }}/aeadKeys/{{ .Values.vault.kms.keyName | default "vault-unseal-key" }}
+Target Namespace: {{ $ns }}
+Target GDC Project: {{ $projectId }}
+Image Registry: {{ $registry }}
+GDCag KMS Key URI: namespaces/{{ $projectId }}/aeadKeys/{{ .Values.vault.kms.keyName | default "vault-unseal-key" }}
 
 Execution Plane Status:
 - User Cluster Workloads (apps.enabled): {{ .Values.apps.enabled }}
@@ -11,5 +14,5 @@ Execution Plane Status:
   - Zonal KMS AEADKey (gdc.zonalKms.enabled -> ZONE_KUBECONFIG): {{ .Values.gdc.zonalKms.enabled }}
 
 Post-Install Initialization (first boot only):
-  kubectl -n {{ include "p11-vault.namespace" . }} exec vault-0 -c vault -- vault operator init -format=json > vault-init.json
-  kubectl -n {{ include "p11-vault.namespace" . }} exec vault-0 -c vault -- vault status
+  kubectl -n {{ $ns }} exec vault-0 -c vault -- vault operator init -format=json > vault-init.json
+  kubectl -n {{ $ns }} exec vault-0 -c vault -- vault status

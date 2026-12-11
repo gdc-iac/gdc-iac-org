@@ -36,16 +36,17 @@ func TestToGDCKeyName(t *testing.T) {
 		in       string
 		fallback string
 		want     string
+		wantErr  bool
 	}{
 		{
-			in:       "projects/iac-root/locations/zone1/keyRings/iac-root/cryptoKeys/vault-unseal-key",
+			in:       "projects/iac-root/locations/zone-a/keyRings/iac-root/cryptoKeys/vault-unseal-key",
 			fallback: "",
 			want:     "namespaces/iac-root/aeadKeys/vault-unseal-key",
 		},
 		{
-			in:       "projects/my-gdc-project/locations/zone1/keyRings/vault-ring/cryptoKeys/vault-unseal-key",
+			in:       "projects/tenant-beta/locations/zone-a/keyRings/vault-ring/cryptoKeys/vault-unseal-key",
 			fallback: "",
-			want:     "namespaces/my-gdc-project/aeadKeys/vault-unseal-key",
+			want:     "namespaces/tenant-beta/aeadKeys/vault-unseal-key",
 		},
 		{
 			in:       "namespaces/iac-root/aeadkeys/vault-unseal-key",
@@ -57,12 +58,44 @@ func TestToGDCKeyName(t *testing.T) {
 			fallback: "tenant-alpha",
 			want:     "namespaces/tenant-alpha/aeadKeys/vault-unseal-key",
 		},
+		{
+			in:       "invalid",
+			fallback: "",
+			wantErr:  true,
+		},
 	}
 	for _, tc := range cases {
-		got := toGDCKeyName(tc.in, tc.fallback)
+		got, err := toGDCKeyName(tc.in, tc.fallback)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("toGDCKeyName(%q, %q) succeeded with %q; want error", tc.in, tc.fallback, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("toGDCKeyName(%q, %q) unexpected error: %v", tc.in, tc.fallback, err)
+			continue
+		}
 		if got != tc.want {
 			t.Errorf("toGDCKeyName(%q, %q) = %q; want %q", tc.in, tc.fallback, got, tc.want)
 		}
+	}
+}
+
+func TestResolveKMSEndpoint(t *testing.T) {
+	if _, err := resolveKMSEndpoint("", false); err == nil {
+		t.Fatal("expected error when GDC_KMS_ENDPOINT is empty and initOnly is false")
+	}
+	if _, err := resolveKMSEndpoint("   ", false); err == nil {
+		t.Fatal("expected error when GDC_KMS_ENDPOINT is whitespace and initOnly is false")
+	}
+	got, err := resolveKMSEndpoint("", true)
+	if err != nil || got != "" {
+		t.Fatalf("expected empty endpoint to be allowed in INIT_ONLY mode, got (%q, %v)", got, err)
+	}
+	got, err = resolveKMSEndpoint(" https://kms.ci.internal ", false)
+	if err != nil || got != "https://kms.ci.internal" {
+		t.Fatalf("resolveKMSEndpoint returned (%q, %v); want (%q, nil)", got, err, "https://kms.ci.internal")
 	}
 }
 
