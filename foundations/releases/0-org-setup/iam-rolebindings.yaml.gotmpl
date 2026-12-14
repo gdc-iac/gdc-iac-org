@@ -39,7 +39,7 @@ releases:
       {{- $predefinedBindings := list }}
       {{- $customBindings := list }}
       {{- range $binding := $tenantConfig.global.iamrolebindings }}
-        {{- $resolvedBinding := dict "role" $binding.role "subject_name" ($binding | get "subject_name" $tenantAdmin) "subject_kind" ($binding | get "subject_kind" "User") }}
+        {{- $resolvedBinding := dict "role" $binding.role "subject_name" ($binding | get "subject_name" $tenantAdmin) "subject_kind" ($binding | get "subject_kind" "User") "subject_namespace" ($binding | get "subject_namespace" "") }}
         {{- if has $binding.role $customRolesList }}
           {{- $customBindings = append $customBindings $resolvedBinding }}
         {{- else }}
