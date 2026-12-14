@@ -14,9 +14,9 @@
 
 # Global context parameters injected by the GDC IaC framework (Helmfile / ArgoCD)
 global:
-  projectId: "test-project"
-  namespace: "test-project"
-  registry: "harbor001-test-project.org-12345.zone1.google.gdch.test/iac"
+  projectId: ""
+  namespace: ""
+  registry: ""
   imagePullSecrets: []
   commonLabels: {}
   commonAnnotations: {}
@@ -32,7 +32,8 @@ registry: ""
 gdc:
   enabled: false
   db:
-    base64EncodedPassword: "Q0hBTkdFX01FX0RCX0FETUlOX1BBU1NXT1JE"
+    # Required when gdc.enabled is true (base64-encoded DBCluster admin password).
+    base64EncodedPassword: ""
   failover:
     enabled: false # Day-2 manual failover trigger; must remain false during normal sync
 

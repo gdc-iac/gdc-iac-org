@@ -15,9 +15,35 @@
 
 set -euo pipefail
 
-NAMESPACE=${NAMESPACE:-"vault"}
-PROJECT_ID=${PROJECT_ID:-"my-gdc-project"}
-RELEASE_NAME=${RELEASE_NAME:-"vault"}
+YES=false
+for arg in "$@"; do
+  case "${arg}" in
+    --yes|-y) YES=true ;;
+    *)
+      echo "ERROR: Unknown argument '${arg}'. Usage: $0 [--yes]" >&2
+      exit 1
+      ;;
+  esac
+done
+
+NAMESPACE="${NAMESPACE:?Set NAMESPACE to the target Vault namespace}"
+RELEASE_NAME="${RELEASE_NAME:-vault}"
+
+if [ "${DELETE_KMS:-false}" = "true" ]; then
+  PROJECT_ID="${PROJECT_ID:?Set PROJECT_ID to the target GDC project when DELETE_KMS=true}"
+fi
+
+if [ "${YES}" != "true" ]; then
+  if [ ! -t 0 ]; then
+    echo "ERROR: Refusing destructive cleanup in non-interactive shell without --yes." >&2
+    exit 1
+  fi
+  read -r -p "Delete Pattern 11 (p11-vault) resources in namespace '${NAMESPACE}' (DELETE_KMS=${DELETE_KMS:-false})? Type 'yes' to confirm: " CONFIRM
+  if [ "${CONFIRM}" != "yes" ]; then
+    echo "Aborted."
+    exit 1
+  fi
+fi
 
 echo "Cleaning up Pattern 11 (p11-vault) resources in namespace '${NAMESPACE}'..."
 
