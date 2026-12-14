@@ -363,9 +363,9 @@ kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" create secret generic gemini-d
   -n my-gdc-project
 ```
 
-### 2.4 Configure Storage Service Account
+### 2.4 Configure Storage & Gemini Service Account
 
-Create a `ServiceAccount` and bind GDC storage roles to enable the backend to access uploaded documents:
+Create a `ProjectServiceAccount` and bind both the GDC Object Storage (`project-bucket-object-admin`) and Gemini inference (`ai-large-gemini-developer`) roles:
 
 ```yaml
 # Apply on Global API (`GLOBAL_API_KUBECONFIG`):
@@ -391,10 +391,27 @@ spec:
     apiGroup: iam.global.gdc.goog
     kind: IAMRole
     name: project-bucket-object-admin
+---
+apiVersion: iam.global.gdc.goog/v1
+kind: IAMRoleBinding
+metadata:
+  name: gemini-gui-sa--ai-large-gemini-developer
+  namespace: my-gdc-project
+  labels:
+    iam.global.gdc.goog/iam-role-name: ai-large-gemini-developer
+spec:
+  subjects:
+    - kind: ServiceAccount
+      name: gemini-gui-sa
+      namespace: my-gdc-project
+  roleRef:
+    apiGroup: iam.global.gdc.goog
+    kind: IAMRole
+    name: ai-large-gemini-developer
 ```
-Save as `iam-binding.yaml` and apply:
+Save as `iam-binding.yaml` and apply on the Global API server, then export a service account key for `gemini-gui-sa` and create the `gemini-gui-sa-key` Secret on the User Cluster (`--from-file=service-account.json=./gemini-gui-sa-key.json`) so the backend can authenticate GDC-ag Gemini gRPC requests via `GOOGLE_APPLICATION_CREDENTIALS`:
 ```shell
-kubectl apply -f iam-binding.yaml -n my-gdc-project
+kubectl --kubeconfig="${GLOBAL_API_KUBECONFIG}" apply -f iam-binding.yaml -n my-gdc-project
 ```
 
 ---
@@ -479,11 +496,16 @@ spec:
           value: "<YOUR_GDC_ZONE>" # e.g., us-virginia1-a
         - name: GEMINI_MODEL
           value: "gemini-2.5-flash"
+        - name: GOOGLE_APPLICATION_CREDENTIALS
+          value: "/etc/gdc-auth/service-account.json"
         volumeMounts:
         - name: tmp
           mountPath: /tmp
         - name: gdc-ca-bundle
           mountPath: /etc/gdc-certs
+          readOnly: true
+        - name: gdc-gemini-auth
+          mountPath: /etc/gdc-auth
           readOnly: true
       volumes:
       - name: tmp
@@ -495,6 +517,13 @@ spec:
           items:
           - key: ca.crt
             path: ca.crt
+      - name: gdc-gemini-auth
+        secret:
+          secretName: gemini-gui-sa-key
+          optional: true
+          items:
+          - key: service-account.json
+            path: service-account.json
 ---
 apiVersion: v1
 kind: Service

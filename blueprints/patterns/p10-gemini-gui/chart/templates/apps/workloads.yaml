@@ -14,6 +14,9 @@
 # limitations under the License.
 */ -}}
 {{- if .Values.apps.enabled }}
+{{- $projectId := include "p10-gemini-gui.projectId" . -}}
+{{- $rawBucket := .Values.apps.inputBucket | default (printf "gemini-gui-files-%s" $projectId) -}}
+{{- $bucket := $rawBucket | trimPrefix "gs://" | trimPrefix "s3://" -}}
 {{- $caBundle := .Values.apps.caBundle | default dict -}}
 {{- $caEnabled := false -}}
 {{- if hasKey $caBundle "enabled" -}}
@@ -27,6 +30,18 @@
 {{- if hasKey $caBundle "optional" -}}
   {{- $caOptional = $caBundle.optional -}}
 {{- end -}}
+{{- $geminiAuth := .Values.apps.geminiAuth | default dict -}}
+{{- $geminiCredsSecret := $geminiAuth.credentialsSecret | default "" -}}
+{{- $geminiCredsKey := $geminiAuth.credentialsKey | default "service-account.json" -}}
+{{- $geminiCredsMountDir := ($geminiAuth.mountPath | default "/etc/gdc-auth") | trimSuffix "/" -}}
+{{- $geminiCredsFilePath := printf "%s/%s" $geminiCredsMountDir $geminiCredsKey -}}
+{{- $geminiCredsOptional := true -}}
+{{- if hasKey $geminiAuth "optional" -}}
+  {{- $geminiCredsOptional = $geminiAuth.optional -}}
+{{- end -}}
+{{- $geminiTokenSecret := $geminiAuth.tokenSecret | default "" -}}
+{{- $geminiTokenKey := $geminiAuth.tokenKey | default "token" -}}
+{{- $geminiAudience := $geminiAuth.audience | default "" -}}
 {{- $imageTag := .Values.apps.imageTag | default "latest" -}}
 {{- $pullPolicy := .Values.apps.imagePullPolicy | default "IfNotPresent" -}}
 apiVersion: apps/v1
@@ -72,9 +87,9 @@ spec:
         - containerPort: 8000
         env:
         - name: PROJECT_ID
-          value: {{ include "p10-gemini-gui.projectId" . | quote }}
+          value: {{ $projectId | quote }}
         - name: INPUT_BUCKET
-          value: {{ if .Values.apps.s3Endpoint }}s3://gemini-gui-files-{{ include "p10-gemini-gui.projectId" . }}{{ else }}gs://gemini-gui-files-{{ include "p10-gemini-gui.projectId" . }}{{ end }}
+          value: {{ if .Values.apps.s3Endpoint }}{{ printf "s3://%s" $bucket | quote }}{{ else }}{{ printf "gs://%s" $bucket | quote }}{{ end }}
         {{- if .Values.apps.s3Endpoint }}
         - name: S3_ENDPOINT
           value: {{ .Values.apps.s3Endpoint | quote }}
@@ -119,6 +134,22 @@ spec:
         {{- end }}
         - name: GEMINI_MODEL
           value: {{ .Values.apps.geminiModel | default "gemini-2.5-flash" | quote }}
+        {{- if $geminiCredsSecret }}
+        - name: GOOGLE_APPLICATION_CREDENTIALS
+          value: {{ $geminiCredsFilePath | quote }}
+        {{- end }}
+        {{- if $geminiTokenSecret }}
+        - name: GEMINI_API_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: {{ $geminiTokenSecret | quote }}
+              key: {{ $geminiTokenKey | quote }}
+              optional: true
+        {{- end }}
+        {{- if $geminiAudience }}
+        - name: GEMINI_AUTH_AUDIENCE
+          value: {{ $geminiAudience | quote }}
+        {{- end }}
         volumeMounts:
         - name: tmp
           mountPath: /tmp
@@ -128,6 +159,11 @@ spec:
         {{- if $caEnabled }}
         - name: gdc-ca-bundle
           mountPath: {{ $caMountDir | quote }}
+          readOnly: true
+        {{- end }}
+        {{- if $geminiCredsSecret }}
+        - name: gdc-gemini-auth
+          mountPath: {{ $geminiCredsMountDir | quote }}
           readOnly: true
         {{- end }}
       volumes:
@@ -148,6 +184,15 @@ spec:
           items:
           - key: {{ $caCertKey | quote }}
             path: {{ $caCertKey | quote }}
+      {{- end }}
+      {{- if $geminiCredsSecret }}
+      - name: gdc-gemini-auth
+        secret:
+          secretName: {{ $geminiCredsSecret | quote }}
+          optional: {{ $geminiCredsOptional }}
+          items:
+          - key: {{ $geminiCredsKey | quote }}
+            path: {{ $geminiCredsKey | quote }}
       {{- end }}
 ---
 apiVersion: v1

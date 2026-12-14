@@ -144,16 +144,14 @@ To deploy the resources, your user account will need the following GDC IAM roles
 
 *   **IAM Admin:** To create a new service account (`gemini-gui-sa`) and grant it project-level roles.
     *   `project-iam-admin`
-    *   `project-iam-admin`
 *   **GKE Developer:** To deploy the Deployment and ServiceAccount to the GKE cluster.
     *   `namespace-admin` / `cluster-developer`
 
 **2. Service Account Permissions:**
 The `gemini-gui-sa` service account itself will be granted the following roles by the user during setup, which it uses at runtime to call other GDC services:
 
-*   **Vertex AI User** (if using ADC for Gemini)
-*   OR **API Key Access** (if using API Key secret)
-*   **Storage Object Admin** (for accessing the GDC Storage bucket)
+*   **AI Large Gemini Developer (`ai-large-gemini-developer`)** (bound via `IAMRoleBinding` for GDC-ag Gemini gRPC inference; mount the `ProjectServiceAccount` key Secret at `GOOGLE_APPLICATION_CREDENTIALS` or inject `GEMINI_API_TOKEN`)
+*   **Bucket Object Project Admin (`project-bucket-object-admin`)** (for accessing the GDC Object Storage S3 bucket)
 
 ## Implementation
 
@@ -167,8 +165,9 @@ You must explicitly grant your workloads permission to use GDC pre-trained APIs 
 export PROJECT_ID=<YOUR_PROJECT_ID>
 
 kubectl create sa gemini-gui-sa -n $PROJECT_ID
-# Example for GDC Storage access (adjust role as needed for your specific GDC version)
-gdcloud projects add-iam-policy-binding "$PROJECT_ID" --role=roles/project-bucket-object-admin --member="serviceAccount:${PROJECT_ID}:gemini-gui-sa"
+# Example for GDC Storage and Gemini access (adjust roles as needed for your specific GDC version)
+gdcloud projects add-iam-policy-binding "$PROJECT_ID" --role=project-bucket-object-admin --member="serviceAccount:${PROJECT_ID}:gemini-gui-sa"
+gdcloud projects add-iam-policy-binding "$PROJECT_ID" --role=ai-large-gemini-developer --member="serviceAccount:${PROJECT_ID}:gemini-gui-sa"
 ```
 
 **Option B: GitOps**
@@ -446,7 +445,10 @@ helmfile -e dev -l stage=5-workload-factory apply
 ```bash
 # Deploy User Cluster workloads (default: apps.enabled=true, gdc.enabled=false)
 # Note: apps.s3Region is required when apps.s3Endpoint is set (no hardcoded zone default).
-# Replace <SA_HASH> with the propagated object-storage-key-std-sa-* Secret for gemini-gui-sa.
+# Replace <SA_HASH> with the propagated object-storage-key-std-sa-* Secret for gemini-gui-sa,
+# and set apps.geminiAuth.credentialsSecret to the Secret holding gemini-gui-sa's JSON key
+# (or apps.geminiAuth.tokenSecret for a pre-minted GEMINI_API_TOKEN Secret).
+# Optionally set apps.inputBucket to your Bucket's status.fullyQualifiedName.
 helm upgrade --install p10-gemini-gui ./blueprints/patterns/p10-gemini-gui/chart \
   --namespace my-gdc-project \
   --set global.projectId=my-gdc-project \
@@ -455,7 +457,8 @@ helm upgrade --install p10-gemini-gui ./blueprints/patterns/p10-gemini-gui/chart
   --set apps.s3Region=<YOUR_GDC_ZONE> \
   --set apps.s3CredentialsSecret=object-storage-key-std-sa-<SA_HASH> \
   --set apps.geminiEndpoint=<YOUR_GDC_GEMINI_ENDPOINT> \
-  --set apps.vertexLocation=<YOUR_GDC_ZONE>
+  --set apps.vertexLocation=<YOUR_GDC_ZONE> \
+  --set apps.geminiAuth.credentialsSecret=gemini-gui-sa-key
 
 # Optional: Render/deploy Zonal & Global GDC CRDs directly from the wrapper chart
 helm upgrade --install p10-gemini-gui-gdc ./blueprints/patterns/p10-gemini-gui/chart \

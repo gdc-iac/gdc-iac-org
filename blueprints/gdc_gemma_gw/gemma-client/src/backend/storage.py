@@ -58,8 +58,12 @@ def _resolve_ca_bundle(ca_bundle: str | bool | None = None) -> str | bool:
         if isinstance(ca_bundle, str) and ca_bundle.strip()
         else (os.getenv("AWS_CA_BUNDLE") or os.getenv("REQUESTS_CA_BUNDLE") or "")
     ).strip()
-    if candidate and Path(candidate).is_file():
-        return candidate
+    if candidate:
+        try:
+            if Path(candidate).is_file():
+                return candidate
+        except OSError as exc:
+            print(f"Warning: Cannot access CA bundle path '{candidate}': {exc}")
     return True
 
 

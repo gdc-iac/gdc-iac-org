@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 from pathlib import Path
 from typing import Any, List, Tuple
 
@@ -50,6 +51,9 @@ GEMINI_AUTH_AUDIENCE = os.getenv("GEMINI_AUTH_AUDIENCE", "").strip()
 
 _gdc_prediction_client: Any = None
 _vertexai_initialized: bool = False
+_gdc_adc_lock = threading.Lock()
+_gdc_adc_creds: Any = None
+_gdc_adc_cache_key: tuple[str, str] | None = None
 
 
 def _resolve_grpc_ca_bundle() -> str | None:
@@ -60,8 +64,15 @@ def _resolve_grpc_ca_bundle() -> str | None:
         "REQUESTS_CA_BUNDLE",
     ):
         candidate = (os.getenv(env_key) or "").strip()
-        if candidate and Path(candidate).is_file():
-            return candidate
+        if not candidate:
+            continue
+        try:
+            if Path(candidate).is_file():
+                return candidate
+        except OSError as exc:
+            print(
+                f"Warning: Cannot access CA bundle path '{candidate}' ({env_key}): {exc}"
+            )
     return None
 
 
@@ -112,7 +123,9 @@ def _get_gdc_prediction_client() -> Any:
 
 
 def _get_gdc_auth_metadata(endpoint: str) -> List[Tuple[str, str]]:
-    """Resolve Bearer authorization metadata for GDC-ag Gemini gRPC calls."""
+    """Resolve cached Bearer authorization metadata for GDC-ag Gemini gRPC calls (fail closed)."""
+    global _gdc_adc_creds, _gdc_adc_cache_key
+
     token = (os.getenv("GEMINI_API_TOKEN") or GEMINI_API_TOKEN or "").strip()
     if token:
         return [("authorization", f"Bearer {token}")]
@@ -121,29 +134,55 @@ def _get_gdc_auth_metadata(endpoint: str) -> List[Tuple[str, str]]:
     audience = (
         os.getenv("GEMINI_AUTH_AUDIENCE") or GEMINI_AUTH_AUDIENCE or f"https://{host}"
     ).strip()
+    creds_file = (os.getenv("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()
+    cache_key = (audience, creds_file)
 
-    try:
-        import google.auth
-        from google.auth.transport import requests as google_auth_requests
-        import requests as reqs
-
-        creds, _ = google.auth.default()
-        if hasattr(creds, "with_gdch_audience"):
-            creds = creds.with_gdch_audience(audience)
-        session = reqs.Session()
+    with _gdc_adc_lock:
         try:
-            ca_path = _resolve_grpc_ca_bundle()
-            if ca_path:
-                session.verify = ca_path
-            creds.refresh(google_auth_requests.Request(session=session))
-        finally:
-            session.close()
-        if creds.token:
-            return [("authorization", f"Bearer {creds.token}")]
-    except Exception as exc:
-        print(f"Warning: Could not acquire GDC-ag Gemini auth token via ADC: {exc}")
+            import google.auth
+            from google.auth.transport import requests as google_auth_requests
+            import requests as reqs
 
-    return []
+            creds = _gdc_adc_creds
+            if creds is None or _gdc_adc_cache_key != cache_key:
+                creds, _ = google.auth.default()
+                if hasattr(creds, "with_gdch_audience"):
+                    creds = creds.with_gdch_audience(audience)
+                _gdc_adc_creds = creds
+                _gdc_adc_cache_key = cache_key
+
+            is_valid = bool(getattr(creds, "valid", False))
+            is_expired = bool(getattr(creds, "expired", True))
+            current_token = (getattr(creds, "token", None) or "").strip()
+            if not is_valid or is_expired or not current_token:
+                session = reqs.Session()
+                try:
+                    ca_path = _resolve_grpc_ca_bundle()
+                    if ca_path:
+                        session.verify = ca_path
+                    creds.refresh(google_auth_requests.Request(session=session))
+                finally:
+                    session.close()
+                current_token = (getattr(creds, "token", None) or "").strip()
+        except Exception as exc:
+            _gdc_adc_creds = None
+            _gdc_adc_cache_key = None
+            raise RuntimeError(
+                f"GDC-ag Gemini authentication failed: {exc}. "
+                "Configure GOOGLE_APPLICATION_CREDENTIALS (mounted ProjectServiceAccount key) "
+                "or GEMINI_API_TOKEN."
+            ) from exc
+
+        if not current_token:
+            _gdc_adc_creds = None
+            _gdc_adc_cache_key = None
+            raise RuntimeError(
+                "GDC-ag Gemini authentication failed: ADC refresh returned an empty token. "
+                "Configure GOOGLE_APPLICATION_CREDENTIALS (mounted ProjectServiceAccount key) "
+                "or GEMINI_API_TOKEN."
+            )
+
+        return [("authorization", f"Bearer {current_token}")]
 
 
 def _format_gdc_model_resource(
@@ -232,8 +271,8 @@ def _generate_via_gdc_grpc(
         system_instruction=content.Content(parts=[content.Part(text=system_instruction)]),
         contents=[content.Content(role="user", parts=grpc_parts)],
     )
-    client = _get_gdc_prediction_client()
     metadata = _get_gdc_auth_metadata(GEMINI_ENDPOINT)
+    client = _get_gdc_prediction_client()
     response = client.generate_content(request=request, metadata=metadata)
     text = _extract_grpc_response_text(response)
     return text or "No response text was generated by Gemini."

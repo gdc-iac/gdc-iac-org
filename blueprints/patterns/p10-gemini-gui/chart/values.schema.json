@@ -80,6 +80,9 @@
           "type": "string",
           "enum": ["Always", "IfNotPresent", "Never"]
         },
+        "inputBucket": {
+          "type": "string"
+        },
         "s3Endpoint": {
           "type": "string"
         },
@@ -117,6 +120,32 @@
         },
         "geminiModel": {
           "type": "string"
+        },
+        "geminiAuth": {
+          "type": ["object", "null"],
+          "properties": {
+            "credentialsSecret": {
+              "type": "string"
+            },
+            "credentialsKey": {
+              "type": "string"
+            },
+            "mountPath": {
+              "type": "string"
+            },
+            "optional": {
+              "type": "boolean"
+            },
+            "tokenSecret": {
+              "type": "string"
+            },
+            "tokenKey": {
+              "type": "string"
+            },
+            "audience": {
+              "type": "string"
+            }
+          }
         }
       }
     }

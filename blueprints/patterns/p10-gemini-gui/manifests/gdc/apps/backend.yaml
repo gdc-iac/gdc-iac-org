@@ -84,6 +84,16 @@ spec:
           value: "GDC_ZONE_PLACEHOLDER" # Required: set to your GDC zone (e.g., us-virginia1-a)
         - name: GEMINI_MODEL
           value: "gemini-2.5-flash"
+        # GDC-ag Gemini gRPC auth: mounted ProjectServiceAccount JSON key (paired with ai-large-gemini-developer)
+        - name: GOOGLE_APPLICATION_CREDENTIALS
+          value: "/etc/gdc-auth/service-account.json"
+        # Optional pre-minted identity token override (takes precedence over ADC when Secret exists):
+        - name: GEMINI_API_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: gemini-api-token
+              key: token
+              optional: true
         - name: ENABLE_OIDC
           value: "true"
         - name: KEYCLOAK_URL
@@ -96,6 +106,9 @@ spec:
           readOnly: true
         - name: gdc-ca-bundle
           mountPath: /etc/gdc-certs
+          readOnly: true
+        - name: gdc-gemini-auth
+          mountPath: /etc/gdc-auth
           readOnly: true
       volumes:
       - name: tmp
@@ -114,6 +127,13 @@ spec:
           items:
           - key: ca.crt
             path: ca.crt
+      - name: gdc-gemini-auth
+        secret:
+          secretName: gemini-gui-sa-key
+          optional: true
+          items:
+          - key: service-account.json
+            path: service-account.json
 ---
 apiVersion: v1
 kind: Service

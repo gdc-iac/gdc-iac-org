@@ -35,3 +35,20 @@ spec:
     - kind: ServiceAccount
       name: gemini-gui-sa
       namespace: test-project # kpt-set: ${namespace}
+---
+apiVersion: iam.global.gdc.goog/v1
+kind: IAMRoleBinding
+metadata:
+  name: gemini-gui-sa--ai-large-gemini-developer
+  namespace: test-project # kpt-set: ${namespace}
+  labels:
+    iam.global.gdc.goog/iam-role-name: ai-large-gemini-developer
+spec:
+  roleRef:
+    apiGroup: iam.global.gdc.goog
+    kind: IAMRole
+    name: ai-large-gemini-developer
+  subjects:
+    - kind: ServiceAccount
+      name: gemini-gui-sa
+      namespace: test-project # kpt-set: ${namespace}

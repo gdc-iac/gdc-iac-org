@@ -142,6 +142,7 @@ _ENV_KEYS = (
     "GEMINI_ENDPOINT",
     "GEMINI_API_TOKEN",
     "GEMINI_AUTH_AUDIENCE",
+    "GOOGLE_APPLICATION_CREDENTIALS",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_CA_BUNDLE",
@@ -258,11 +259,20 @@ class TestP10StorageAndChat(unittest.TestCase):
         self.assertEqual(ctx_503.exception.status_code, 503)
 
     def test_resolve_ca_bundle_missing_file_falls_back_to_true(self):
-        storage = self._load_storage(
-            {"AWS_CA_BUNDLE": " /etc/gdc-certs/does-not-exist.crt "}
-        )
+        missing_ca = self.tmp_path / "missing-ca.crt"
+        storage = self._load_storage({"AWS_CA_BUNDLE": f" {missing_ca} "})
         self.assertIs(storage._resolve_ca_bundle(), True)
         self.assertIs(storage._resolve_ca_bundle("  "), True)
+
+    def test_resolve_ca_bundle_falls_back_on_permission_error(self):
+        with patch.object(
+            Path, "is_file", side_effect=PermissionError(13, "Permission denied")
+        ):
+            storage = self._load_storage(
+                {"AWS_CA_BUNDLE": "/restricted/gdc-root-ca.crt"}
+            )
+            self.assertIs(storage.S3_CA_BUNDLE, True)
+            self.assertIs(storage._resolve_ca_bundle("/restricted/gdc-root-ca.crt"), True)
 
     def test_parse_object_uri_validation(self):
         storage = self._load_storage({"INPUT_BUCKET": "s3://p10-bucket/extra/subpath"})
@@ -468,6 +478,215 @@ class TestP10StorageAndChat(unittest.TestCase):
             chat._format_gdc_model_resource("proj", chat.VERTEX_LOCATION, "gemini-2.5-flash")
         with self.assertRaisesRegex(ValueError, "VERTEX_LOCATION"):
             chat._ensure_vertexai_initialized()
+
+    def test_chat_resolve_grpc_ca_bundle_handles_permission_error(self):
+        self._reset_env(
+            {
+                "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH": "/restricted/ca.crt",
+                "AWS_CA_BUNDLE": "/restricted/aws-ca.crt",
+            }
+        )
+        sys.modules.pop("chat", None)
+        with patch.dict(
+            sys.modules,
+            {
+                "database": SimpleNamespace(db=SimpleNamespace(fetch_one=AsyncMock())),
+                "storage": SimpleNamespace(get_blob_content=MagicMock()),
+                "models": SimpleNamespace(Message=SimpleNamespace),
+            },
+        ), patch.object(
+            Path, "is_file", side_effect=PermissionError(13, "Permission denied")
+        ):
+            chat = importlib.import_module("chat")
+            self.assertIsNone(chat._resolve_grpc_ca_bundle())
+
+    def test_chat_caches_adc_credentials_and_refreshes_only_when_expired(self):
+        sa_file = self.tmp_path / "service-account.json"
+        sa_file.write_text("{}")
+        self._reset_env(
+            {
+                "PROJECT_ID": "sovereign-proj",
+                "VERTEX_LOCATION": "us-virginia1-a",
+                "GEMINI_ENDPOINT": "https://vertexai-endpoint.org-1.gdc.local",
+                "GOOGLE_APPLICATION_CREDENTIALS": str(sa_file),
+            }
+        )
+
+        class _FakeCreds:
+            def __init__(self):
+                self.valid = False
+                self.expired = True
+                self.token = None
+                self.audience = None
+                self.refresh_calls = 0
+
+            def with_gdch_audience(self, audience: str):
+                self.audience = audience
+                return self
+
+            def refresh(self, request):
+                self.refresh_calls += 1
+                self.token = f"adc-token-{self.refresh_calls}"
+                self.valid = True
+                self.expired = False
+
+        fake_creds = _FakeCreds()
+        default_mock = MagicMock(return_value=(fake_creds, "sovereign-proj"))
+
+        fake_google = types.ModuleType("google")
+        fake_auth = types.ModuleType("google.auth")
+        fake_auth.default = default_mock  # type: ignore[attr-defined]
+        fake_transport = types.ModuleType("google.auth.transport")
+        fake_auth_req = types.ModuleType("google.auth.transport.requests")
+        fake_auth_req.Request = MagicMock(side_effect=lambda session=None: session)  # type: ignore[attr-defined]
+        fake_transport.requests = fake_auth_req  # type: ignore[attr-defined]
+        fake_auth.transport = fake_transport  # type: ignore[attr-defined]
+        fake_google.auth = fake_auth  # type: ignore[attr-defined]
+
+        sessions_created = []
+
+        class _FakeSession:
+            def __init__(self):
+                self.verify = True
+                self.closed = False
+                sessions_created.append(self)
+
+            def close(self):
+                self.closed = True
+
+        fake_requests = types.ModuleType("requests")
+        fake_requests.Session = _FakeSession  # type: ignore[attr-defined]
+
+        sys.modules.pop("chat", None)
+        with patch.dict(
+            sys.modules,
+            {
+                "database": SimpleNamespace(db=SimpleNamespace(fetch_one=AsyncMock())),
+                "storage": SimpleNamespace(get_blob_content=MagicMock()),
+                "models": SimpleNamespace(Message=SimpleNamespace),
+                "google": fake_google,
+                "google.auth": fake_auth,
+                "google.auth.transport": fake_transport,
+                "google.auth.transport.requests": fake_auth_req,
+                "requests": fake_requests,
+            },
+        ):
+            chat = importlib.import_module("chat")
+
+            # 1st call: acquires ADC, sets GDCH audience, refreshes once, closes session
+            meta1 = chat._get_gdc_auth_metadata("https://vertexai-endpoint.org-1.gdc.local")
+            self.assertEqual(meta1, [("authorization", "Bearer adc-token-1")])
+            self.assertEqual(default_mock.call_count, 1)
+            self.assertEqual(fake_creds.audience, "https://vertexai-endpoint.org-1.gdc.local")
+            self.assertEqual(fake_creds.refresh_calls, 1)
+            self.assertEqual(len(sessions_created), 1)
+            self.assertTrue(sessions_created[0].closed)
+
+            # 2nd call while valid and not expired: reuses cached token without refresh
+            meta2 = chat._get_gdc_auth_metadata("https://vertexai-endpoint.org-1.gdc.local")
+            self.assertEqual(meta2, [("authorization", "Bearer adc-token-1")])
+            self.assertEqual(default_mock.call_count, 1)
+            self.assertEqual(fake_creds.refresh_calls, 1)
+            self.assertEqual(len(sessions_created), 1)
+
+            # 3rd call once expired: refreshes cached credential without re-loading ADC
+            fake_creds.expired = True
+            meta3 = chat._get_gdc_auth_metadata("https://vertexai-endpoint.org-1.gdc.local")
+            self.assertEqual(meta3, [("authorization", "Bearer adc-token-2")])
+            self.assertEqual(default_mock.call_count, 1)
+            self.assertEqual(fake_creds.refresh_calls, 2)
+            self.assertEqual(len(sessions_created), 2)
+            self.assertTrue(sessions_created[1].closed)
+
+    def test_chat_gdc_auth_fails_closed_without_unauthenticated_rpc(self):
+        self._reset_env(
+            {
+                "PROJECT_ID": "sovereign-proj",
+                "VERTEX_LOCATION": "us-virginia1-a",
+                "GEMINI_ENDPOINT": "https://vertexai-endpoint.org-1.gdc.local",
+            }
+        )
+
+        class _DefaultCredentialsError(Exception):
+            pass
+
+        fake_google = types.ModuleType("google")
+        fake_auth = types.ModuleType("google.auth")
+        fake_auth.default = MagicMock(  # type: ignore[attr-defined]
+            side_effect=_DefaultCredentialsError("Could not automatically determine credentials")
+        )
+        fake_transport = types.ModuleType("google.auth.transport")
+        fake_auth_req = types.ModuleType("google.auth.transport.requests")
+        fake_auth_req.Request = MagicMock()  # type: ignore[attr-defined]
+        fake_transport.requests = fake_auth_req  # type: ignore[attr-defined]
+        fake_auth.transport = fake_transport  # type: ignore[attr-defined]
+        fake_google.auth = fake_auth  # type: ignore[attr-defined]
+
+        fake_requests = types.ModuleType("requests")
+        fake_requests.Session = MagicMock()  # type: ignore[attr-defined]
+
+        fake_client = MagicMock()
+
+        class _FakeProto:
+            def __init__(self, **kwargs):
+                for k, v in kwargs.items():
+                    setattr(self, k, v)
+
+        fake_content_types = SimpleNamespace(
+            Content=_FakeProto, Part=_FakeProto, Blob=_FakeProto
+        )
+        fake_pred_types = SimpleNamespace(GenerateContentRequest=_FakeProto)
+        fake_aiplatform_v1 = types.ModuleType("google.cloud.aiplatform_v1")
+        fake_types = types.ModuleType("google.cloud.aiplatform_v1.types")
+        fake_types.content = fake_content_types  # type: ignore[attr-defined]
+        fake_types.prediction_service = fake_pred_types  # type: ignore[attr-defined]
+        fake_aiplatform_v1.types = fake_types  # type: ignore[attr-defined]
+        fake_cloud = types.ModuleType("google.cloud")
+        fake_cloud.aiplatform_v1 = fake_aiplatform_v1  # type: ignore[attr-defined]
+        fake_google.cloud = fake_cloud  # type: ignore[attr-defined]
+
+        sys.modules.pop("chat", None)
+        with patch.dict(
+            sys.modules,
+            {
+                "database": SimpleNamespace(db=SimpleNamespace(fetch_one=AsyncMock())),
+                "storage": SimpleNamespace(get_blob_content=MagicMock()),
+                "models": SimpleNamespace(Message=SimpleNamespace),
+                "google": fake_google,
+                "google.auth": fake_auth,
+                "google.auth.transport": fake_transport,
+                "google.auth.transport.requests": fake_auth_req,
+                "requests": fake_requests,
+                "google.cloud": fake_cloud,
+                "google.cloud.aiplatform_v1": fake_aiplatform_v1,
+                "google.cloud.aiplatform_v1.types": fake_types,
+            },
+        ):
+            chat = importlib.import_module("chat")
+            chat._gdc_prediction_client = fake_client
+
+            with self.assertRaisesRegex(RuntimeError, "GDC-ag Gemini authentication failed"):
+                chat._generate_via_gdc_grpc(
+                    system_instruction="sys",
+                    loaded_files=[],
+                    history=[],
+                    message="hello",
+                    model_name="gemini-2.5-flash",
+                )
+
+            fake_client.generate_content.assert_not_called()
+
+            # Empty token after ADC refresh also fails closed and clears cache
+            empty_creds = SimpleNamespace(
+                valid=False,
+                expired=True,
+                token="",
+                refresh=MagicMock(),
+            )
+            fake_auth.default = MagicMock(return_value=(empty_creds, "sovereign-proj"))  # type: ignore[attr-defined]
+            with self.assertRaisesRegex(RuntimeError, "empty token"):
+                chat._get_gdc_auth_metadata("https://vertexai-endpoint.org-1.gdc.local")
+            self.assertIsNone(chat._gdc_adc_creds)
 
 
 if __name__ == "__main__":

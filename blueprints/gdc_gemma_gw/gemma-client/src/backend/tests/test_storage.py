@@ -250,14 +250,26 @@ class TestGemmaClientS3Storage(unittest.TestCase):
             storage._build_s3_client(endpoint="https://objectstorage.gdc.goog", region="")
 
     def test_resolve_ca_bundle_falls_back_when_file_missing(self):
+        missing_ca = self.tmp_path / "missing-ca.crt"
         storage = self._load_storage(
             {
                 "ENABLE_GCS_UPLOAD": "false",
-                "AWS_CA_BUNDLE": "  /nonexistent/gdc-root-ca.crt  ",
+                "AWS_CA_BUNDLE": f"  {missing_ca}  ",
             }
         )
         self.assertIs(storage._resolve_ca_bundle(), True)
         self.assertIs(storage._resolve_ca_bundle("   "), True)
+
+    def test_resolve_ca_bundle_falls_back_on_permission_error(self):
+        with patch.object(Path, "is_file", side_effect=PermissionError(13, "Permission denied")):
+            storage = self._load_storage(
+                {
+                    "ENABLE_GCS_UPLOAD": "false",
+                    "AWS_CA_BUNDLE": "/restricted/gdc-root-ca.crt",
+                }
+            )
+            self.assertIs(storage.S3_CA_BUNDLE, True)
+            self.assertIs(storage._resolve_ca_bundle("/restricted/gdc-root-ca.crt"), True)
 
     def test_parse_object_uri_rejects_traversal_and_cross_bucket(self):
         storage = self._load_storage(

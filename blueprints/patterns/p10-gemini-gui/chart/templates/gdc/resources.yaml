@@ -79,6 +79,24 @@ spec:
       name: gemini-gui-sa
       namespace: {{ $projectId }}
 ---
+apiVersion: iam.global.gdc.goog/v1
+kind: IAMRoleBinding
+metadata:
+  name: gemini-gui-sa--ai-large-gemini-developer
+  namespace: {{ $projectId }}
+  labels:
+    iam.global.gdc.goog/iam-role-name: ai-large-gemini-developer
+    {{- include "p10-gemini-gui.labels" . | nindent 4 }}
+spec:
+  roleRef:
+    apiGroup: iam.global.gdc.goog
+    kind: IAMRole
+    name: ai-large-gemini-developer
+  subjects:
+    - kind: ServiceAccount
+      name: gemini-gui-sa
+      namespace: {{ $projectId }}
+---
 apiVersion: object.gdc.goog/v1
 kind: Bucket
 metadata:

@@ -44,6 +44,9 @@ apps:
   enabled: true
   imageTag: "latest"
   imagePullPolicy: "IfNotPresent"
+  # Optional override for GDC-ag Fully Qualified Bucket Name (status.fullyQualifiedName).
+  # Defaults to "gemini-gui-files-<global.projectId>" when empty.
+  inputBucket: ""
   # GDC-ag Native Object Storage S3 endpoint (set to "" on GCP Stepping-Stone for GCS Workload Identity)
   s3Endpoint: "https://objectstorage.gdc.goog"
   # Required when apps.s3Endpoint is set (e.g. "us-virginia1-a"). No default: real GDC zones are not named "zone1".
@@ -64,3 +67,15 @@ apps:
   # Explicit Vertex AI / Gemini zone or region (decoupled from s3Region; e.g. GDC zone "us-virginia1-a" or GCP region "us-central1").
   vertexLocation: ""
   geminiModel: "gemini-2.5-flash"
+  # Optional GDC-ag Gemini gRPC authentication credentials (paired with ai-large-gemini-developer IAMRoleBinding):
+  # - credentialsSecret: Secret containing the ProjectServiceAccount JSON key mounted at GOOGLE_APPLICATION_CREDENTIALS.
+  # - tokenSecret: optional Secret containing a pre-minted identity token injected as GEMINI_API_TOKEN.
+  # - audience: optional override for GDCH STS token audience (defaults to https://<geminiEndpoint-host>).
+  geminiAuth:
+    credentialsSecret: ""
+    credentialsKey: "service-account.json"
+    mountPath: "/etc/gdc-auth"
+    optional: true
+    tokenSecret: ""
+    tokenKey: "token"
+    audience: ""

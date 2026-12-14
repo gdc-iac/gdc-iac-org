@@ -188,6 +188,88 @@ tests:
           path: spec.template.spec.containers[0].env[5].value
           value: us-central1
         documentIndex: 0
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOOGLE_APPLICATION_CREDENTIALS
+          any: true
+        documentIndex: 0
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GEMINI_API_TOKEN
+          any: true
+        documentIndex: 0
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: gdc-gemini-auth
+          any: true
+        documentIndex: 0
+  - it: should wire optional apps.inputBucket and apps.geminiAuth credentials, token Secret, and audience
+    set:
+      global:
+        namespace: custom-tenant-ns
+        projectId: custom-tenant-proj
+      apps:
+        s3Region: us-virginia1-a
+        inputBucket: s3://fqbn-custom-tenant-bucket
+        geminiEndpoint: vertexai-endpoint.org-1.gdc.local
+        vertexLocation: us-virginia1-a
+        geminiAuth:
+          credentialsSecret: gemini-gui-sa-key
+          credentialsKey: service-account.json
+          mountPath: /etc/gdc-auth
+          optional: false
+          tokenSecret: gemini-api-token
+          tokenKey: token
+          audience: https://vertexai-endpoint.org-1.gdc.local
+    template: templates/apps/workloads.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[1].value
+          value: s3://fqbn-custom-tenant-bucket
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOOGLE_APPLICATION_CREDENTIALS
+            value: /etc/gdc-auth/service-account.json
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GEMINI_API_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: gemini-api-token
+                key: token
+                optional: true
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GEMINI_AUTH_AUDIENCE
+            value: https://vertexai-endpoint.org-1.gdc.local
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: gdc-gemini-auth
+            mountPath: /etc/gdc-auth
+            readOnly: true
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: gdc-gemini-auth
+            secret:
+              secretName: gemini-gui-sa-key
+              optional: false
+              items:
+                - key: service-account.json
+                  path: service-account.json
+        documentIndex: 0
   - it: should not render User Cluster workloads when apps.enabled is false
     set:
       apps:
@@ -204,7 +286,7 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
-  - it: should render DBCluster, ProjectServiceAccount, IAMRoleBinding, and Bucket when gdc.enabled is true
+  - it: should render DBCluster, ProjectServiceAccount, IAMRoleBindings, and Bucket when gdc.enabled is true
     set:
       gdc:
         enabled: true
@@ -216,7 +298,7 @@ tests:
     template: templates/gdc/resources.yaml
     asserts:
       - hasDocuments:
-          count: 5
+          count: 6
       - isKind:
           of: Secret
         documentIndex: 0
@@ -262,19 +344,34 @@ tests:
           value: project-bucket-object-admin
         documentIndex: 3
       - isKind:
-          of: Bucket
-        documentIndex: 4
-      - isAPIVersion:
-          of: object.gdc.goog/v1
+          of: IAMRoleBinding
         documentIndex: 4
       - equal:
           path: metadata.name
-          value: gemini-gui-files-custom-tenant-proj
+          value: gemini-gui-sa--ai-large-gemini-developer
         documentIndex: 4
+      - equal:
+          path: spec.roleRef.apiGroup
+          value: iam.global.gdc.goog
+        documentIndex: 4
+      - equal:
+          path: spec.roleRef.name
+          value: ai-large-gemini-developer
+        documentIndex: 4
+      - isKind:
+          of: Bucket
+        documentIndex: 5
+      - isAPIVersion:
+          of: object.gdc.goog/v1
+        documentIndex: 5
+      - equal:
+          path: metadata.name
+          value: gemini-gui-files-custom-tenant-proj
+        documentIndex: 5
       - equal:
           path: spec.storageClass
           value: Standard
-        documentIndex: 4
+        documentIndex: 5
   - it: should keep Day-2 Failover disabled even when gdc.enabled is true unless explicitly triggered
     set:
       gdc:

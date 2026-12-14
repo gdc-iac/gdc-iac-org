@@ -17,3 +17,5 @@ apps:
   s3Region: "us-virginia1-a"
   geminiEndpoint: "vertexai-endpoint.org-1.gdc.local"
   vertexLocation: "us-virginia1-a"
+  geminiAuth:
+    credentialsSecret: "gemini-gui-sa-key"
