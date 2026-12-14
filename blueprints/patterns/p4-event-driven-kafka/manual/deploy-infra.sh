@@ -1,4 +1,5 @@
 #!/bin/bash
+#!/bin/bash
 # Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,10 +14,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+set -euo pipefail
+
+PROJECT_ID="${PROJECT_ID:?Set PROJECT_ID to your target GDC project}"
+
 # Step 1: Deploy Kafka & Persistence
 # 1. Durable storage for final results
 gdcloud database clusters create event-db \
-  --project=test-project \
+  --project="${PROJECT_ID}" \
   --database-version=POSTGRESQL_15 \
   --availability-type=zonal_ha \
   --admin-password="${DB_ADMIN_PASSWORD:?Set DB_ADMIN_PASSWORD}" \

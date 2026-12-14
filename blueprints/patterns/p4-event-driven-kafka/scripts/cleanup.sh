@@ -13,25 +13,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-set -e
+set -euo pipefail
 
-PROJECT_ID=$(gcloud config get-value project)
-NAMESPACE="test-project"
+YES=false
+for arg in "$@"; do
+  case "${arg}" in
+    --yes|-y) YES=true ;;
+    *)
+      echo "ERROR: Unknown argument '${arg}'. Usage: $0 [--yes]" >&2
+      exit 1
+      ;;
+  esac
+done
 
-echo "Cleaning up Pattern 4 resources..."
+NAMESPACE="${NAMESPACE:?Set NAMESPACE to the target Pattern 4 namespace}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PATTERN_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+if [ "${YES}" != "true" ]; then
+  if [ ! -t 0 ]; then
+    echo "ERROR: Refusing destructive cleanup in non-interactive shell without --yes." >&2
+    exit 1
+  fi
+  read -r -p "Delete Pattern 4 (p4-event-driven-kafka) resources in namespace '${NAMESPACE}'? Type 'yes' to confirm: " CONFIRM
+  if [ "${CONFIRM}" != "yes" ]; then
+    echo "Aborted."
+    exit 1
+  fi
+fi
+
+echo "Cleaning up Pattern 4 resources in namespace '${NAMESPACE}'..."
 
 # 1. Delete Kubernetes Resources
-kubectl delete -f p4-event-driven-kafka/manifests/apps/ --ignore-not-found=true
-kubectl delete -f p4-event-driven-kafka/manifests/gcp/ --ignore-not-found=true
-
+kubectl delete -f "${PATTERN_DIR}/manifests/apps/" -n "${NAMESPACE}" --ignore-not-found=true
 
 # Cleanup Persistent Volumes
-kubectl delete pvc -l app=postgres -n ${NAMESPACE} --ignore-not-found=true
+kubectl delete pvc -l app=postgres -n "${NAMESPACE}" --ignore-not-found=true
 
 # Cleanup temporary test producer pod if it still exists
-kubectl delete pod kafka-producer-test -n ${NAMESPACE} --ignore-not-found=true
+kubectl delete pod kafka-producer-test -n "${NAMESPACE}" --ignore-not-found=true
 
 # 2. Delete Secrets
-kubectl delete secret event-db-credentials -n ${NAMESPACE} --ignore-not-found=true
+kubectl delete secret event-db-credentials -n "${NAMESPACE}" --ignore-not-found=true
 
 echo "Cleanup complete!"

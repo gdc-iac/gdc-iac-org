@@ -233,10 +233,10 @@ func parseProtoFields(b []byte) (map[int][]byte, map[int][][]byte) {
 // toGDCKeyName translates Vault's `seal "gcpckms"` resource URI
 // (`projects/<project>/locations/<region>/keyRings/<ring>/cryptoKeys/<key>`)
 // into the camelCase GDCag KMS resource URI (`namespaces/<ns>/aeadKeys/<key>`).
-func toGDCKeyName(gcpName string, fallbackProject string) string {
+func toGDCKeyName(gcpName string, fallbackProject string) (string, error) {
 	if strings.HasPrefix(gcpName, "namespaces/") {
 		// Normalize accidental lowercase `/aeadkeys/` to required camelCase `/aeadKeys/`.
-		return strings.Replace(gcpName, "/aeadkeys/", "/aeadKeys/", 1)
+		return strings.Replace(gcpName, "/aeadkeys/", "/aeadKeys/", 1), nil
 	}
 	parts := strings.Split(gcpName, "/")
 	var proj, kr, ck string
@@ -256,16 +256,16 @@ func toGDCKeyName(gcpName string, fallbackProject string) string {
 			ns = proj
 		}
 	}
-	if ns != "" && ck != "" {
-		return fmt.Sprintf("namespaces/%s/aeadKeys/%s", ns, ck)
+	if ns == "" {
+		ns = strings.TrimSpace(fallbackProject)
 	}
-	if fallbackProject == "" {
-		fallbackProject = "my-gdc-project"
+	if ns == "" {
+		return "", fmt.Errorf("cannot derive GDC KMS namespace from %q: set GOOGLE_PROJECT or include project/keyRing in key URI", gcpName)
 	}
 	if ck == "" {
 		ck = "vault-unseal-key"
 	}
-	return fmt.Sprintf("namespaces/%s/aeadKeys/%s", fallbackProject, ck)
+	return fmt.Sprintf("namespaces/%s/aeadKeys/%s", ns, ck), nil
 }
 
 func (b *bridgeServer) callGDCKMS(method string, reqProto []byte) ([]byte, error) {
@@ -404,7 +404,11 @@ func (b *bridgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case "/google.cloud.kms.v1.KeyManagementService/Encrypt":
 		origName := string(single[1])
-		gdcName := toGDCKeyName(origName, b.defaultProject)
+		gdcName, err := toGDCKeyName(origName, b.defaultProject)
+		if err != nil {
+			writeGRPCError(w, err.Error())
+			return
+		}
 		var gdcReq []byte
 		gdcReq = appendBytesField(gdcReq, 1, []byte(gdcName))
 		gdcReq = appendBytesField(gdcReq, 2, single[2])
@@ -424,7 +428,11 @@ func (b *bridgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case "/google.cloud.kms.v1.KeyManagementService/Decrypt":
 		origName := string(single[1])
-		gdcName := toGDCKeyName(origName, b.defaultProject)
+		gdcName, err := toGDCKeyName(origName, b.defaultProject)
+		if err != nil {
+			writeGRPCError(w, err.Error())
+			return
+		}
 		var gdcReq []byte
 		gdcReq = appendBytesField(gdcReq, 1, []byte(gdcName))
 		gdcReq = appendBytesField(gdcReq, 2, single[2])
@@ -547,14 +555,23 @@ func buildTLSClientConfig() *tls.Config {
 	return cfg
 }
 
+func resolveKMSEndpoint(raw string, initOnly bool) (string, error) {
+	endpoint := strings.TrimSpace(raw)
+	if !initOnly && endpoint == "" {
+		return "", fmt.Errorf("GDC_KMS_ENDPOINT environment variable is required")
+	}
+	return endpoint, nil
+}
+
 func main() {
 	saPath := os.Getenv("GDC_SA_KEY_FILE")
 	if saPath == "" {
 		saPath = "/vault/userconfig/gdc-kms-sa/vault-kms-sa.json"
 	}
-	kmsEndpoint := os.Getenv("GDC_KMS_ENDPOINT")
-	if kmsEndpoint == "" {
-		kmsEndpoint = "https://kms.org-12345.zone1.google.gdch.test"
+	initOnly := os.Getenv("INIT_ONLY") == "true"
+	kmsEndpoint, err := resolveKMSEndpoint(os.Getenv("GDC_KMS_ENDPOINT"), initOnly)
+	if err != nil {
+		log.Fatal(err)
 	}
 	tlsDir := os.Getenv("GDC_BRIDGE_SHARED_DIR")
 	if tlsDir == "" {
@@ -574,7 +591,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("setupTLSAndCreds: %v", err)
 	}
-	if os.Getenv("INIT_ONLY") == "true" {
+	if initOnly {
 		log.Printf("Initialized TLS & credentials in %s", tlsDir)
 		return
 	}
