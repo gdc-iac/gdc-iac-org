@@ -12,7 +12,9 @@ Execution Plane Status:
 - Control-Plane KMS & IAM Resources (gdc.enabled): {{ .Values.gdc.enabled }}
   - Global IAM (gdc.globalIam.enabled -> GLOBAL_API_KUBECONFIG): {{ .Values.gdc.globalIam.enabled }}
   - Zonal KMS AEADKey (gdc.zonalKms.enabled -> ZONE_KUBECONFIG): {{ .Values.gdc.zonalKms.enabled }}
+{{- if .Values.apps.enabled }}
 
 Post-Install Initialization (first boot only):
   kubectl -n {{ $ns }} exec vault-0 -c vault -- vault operator init -format=json > vault-init.json
   kubectl -n {{ $ns }} exec vault-0 -c vault -- vault status
+{{- end }}

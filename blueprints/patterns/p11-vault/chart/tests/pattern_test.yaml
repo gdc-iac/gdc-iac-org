@@ -315,3 +315,57 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "global.projectId is required"
+  - it: should omit bridge sidecar, hostAliases, env vars, and volumes when vault.bridge.enabled is false
+    set:
+      global:
+        namespace: vault
+        projectId: iac-root
+        registry: registry.ci.internal/iac
+      vault:
+        kms:
+          region: ci-zone-a
+        bridge:
+          enabled: false
+    template: templates/apps/workloads.yaml
+    asserts:
+      - hasDocuments:
+          count: 9
+      - isKind:
+          of: StatefulSet
+        documentIndex: 7
+      - isNull:
+          path: spec.template.spec.hostAliases
+        documentIndex: 7
+      - isNull:
+          path: spec.template.spec.initContainers
+        documentIndex: 7
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GOOGLE_APPLICATION_CREDENTIALS
+          any: true
+        documentIndex: 7
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SSL_CERT_FILE
+          any: true
+        documentIndex: 7
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: kms-bridge
+          any: true
+        documentIndex: 7
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: kms-bridge
+          any: true
+        documentIndex: 7
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: userconfig-gdc-kms-sa
+          any: true
+        documentIndex: 7

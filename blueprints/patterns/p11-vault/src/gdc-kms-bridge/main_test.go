@@ -28,6 +28,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -205,7 +206,7 @@ func TestBridgeEncryptDecryptAndLoopbackGuard(t *testing.T) {
 	}
 
 	// 3. Loopback Encrypt -> Decrypt round-trip translates GCP resource URI to camelCase AEADKey URI.
-	gcpKeyURI := "projects/iac-root/locations/zone1/keyRings/iac-root/cryptoKeys/vault-unseal-key"
+	gcpKeyURI := "projects/iac-root/locations/zone-a/keyRings/iac-root/cryptoKeys/vault-unseal-key"
 	var encProto []byte
 	encProto = appendBytesField(encProto, 1, []byte(gcpKeyURI))
 	encProto = appendBytesField(encProto, 2, []byte("vault-master-key-32-bytes-secret"))
@@ -246,5 +247,35 @@ func TestBridgeEncryptDecryptAndLoopbackGuard(t *testing.T) {
 	decOut, _ := parseProtoFields(decRec.Body.Bytes()[5:])
 	if string(decOut[1]) != "vault-master-key-32-bytes-secret" {
 		t.Fatalf("Decrypt plaintext mismatch: got %q", string(decOut[1]))
+	}
+
+	// 4. Invalid key URI with empty defaultProject returns gRPC status 13 on Encrypt and Decrypt.
+	bsNoDefault := &bridgeServer{
+		saPath:         saFile,
+		kmsEndpoint:    mockGDC.URL,
+		defaultProject: "",
+		hc:             mockGDC.Client(),
+	}
+	for _, method := range []string{
+		"/google.cloud.kms.v1.KeyManagementService/Encrypt",
+		"/google.cloud.kms.v1.KeyManagementService/Decrypt",
+	} {
+		var badProto []byte
+		badProto = appendBytesField(badProto, 1, []byte("invalid-key-uri"))
+		badProto = appendBytesField(badProto, 2, []byte("payload"))
+		badReq := httptest.NewRequest(
+			"POST",
+			"https://cloudkms.googleapis.com"+method,
+			bytes.NewReader(makeGRPCFrame(badProto)),
+		)
+		badReq.RemoteAddr = "127.0.0.1:45680"
+		badRec := httptest.NewRecorder()
+		bsNoDefault.ServeHTTP(badRec, badReq)
+		if badRec.Header().Get("Grpc-Status") != "13" {
+			t.Fatalf("%s invalid key URI: expected Grpc-Status 13, got %q", method, badRec.Header().Get("Grpc-Status"))
+		}
+		if !strings.Contains(badRec.Header().Get("Grpc-Message"), "cannot derive GDC KMS namespace") {
+			t.Fatalf("%s invalid key URI: unexpected Grpc-Message %q", method, badRec.Header().Get("Grpc-Message"))
+		}
 	}
 }

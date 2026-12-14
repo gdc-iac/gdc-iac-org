@@ -79,6 +79,8 @@ tests:
         enabled: false
       gdc:
         enabled: true
+        db:
+          base64EncodedPassword: "Y2ktZHVtbXktcGFzc3dvcmQ="
       global:
         namespace: custom-tenant-ns
     template: templates/gdc/resources.yaml
@@ -91,6 +93,10 @@ tests:
       - equal:
           path: metadata.name
           value: db-pw-event-db
+        documentIndex: 0
+      - equal:
+          path: data["event-db"]
+          value: "Y2ktZHVtbXktcGFzc3dvcmQ="
         documentIndex: 0
       - isKind:
           of: DBCluster
@@ -117,6 +123,8 @@ tests:
         enabled: false
       gdc:
         enabled: true
+        db:
+          base64EncodedPassword: "Y2ktZHVtbXktcGFzc3dvcmQ="
         failover:
           enabled: false
       global:
@@ -147,7 +155,21 @@ tests:
         enabled: false
       gdc:
         enabled: true
+        db:
+          base64EncodedPassword: "Y2ktZHVtbXktcGFzc3dvcmQ="
     template: templates/gdc/resources.yaml
     asserts:
       - failedTemplate:
           errorMessage: "global.namespace (or namespace) is required"
+  - it: should fail fast in gdc/resources.yaml when gdc.db.base64EncodedPassword is omitted
+    set:
+      apps:
+        enabled: false
+      gdc:
+        enabled: true
+      global:
+        namespace: custom-tenant-ns
+    template: templates/gdc/resources.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "gdc.db.base64EncodedPassword is required when gdc.enabled is true"

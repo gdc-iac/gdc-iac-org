@@ -32,7 +32,8 @@ registry: ""
 gdc:
   enabled: false
   db:
-    base64EncodedPassword: "Q0hBTkdFX01FX0RCX0FETUlOX1BBU1NXT1JE"
+    # Required when gdc.enabled is true (base64-encoded DBCluster admin password).
+    base64EncodedPassword: ""
   failover:
     enabled: false # Day-2 manual failover trigger; must remain false during normal sync
 

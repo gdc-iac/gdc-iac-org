@@ -323,10 +323,12 @@ spec:
               value: {{ $region | quote }}
             - name: GOOGLE_PROJECT
               value: {{ $projectId | quote }}
+            {{- if .Values.vault.bridge.enabled }}
             - name: GOOGLE_APPLICATION_CREDENTIALS
               value: "/vault/kms-bridge/gcp-credentials.json"
             - name: SSL_CERT_FILE
               value: "/vault/kms-bridge/ca-certificates.crt"
+            {{- end }}
           ports:
             - containerPort: 8200
               name: http
@@ -364,9 +366,11 @@ spec:
             - name: config
               mountPath: /vault/config
               readOnly: true
+            {{- if .Values.vault.bridge.enabled }}
             - name: kms-bridge
               mountPath: /vault/kms-bridge
               readOnly: true
+            {{- end }}
             - name: home
               mountPath: /home/vault
             - name: tmp
@@ -378,9 +382,11 @@ spec:
         - name: config
           configMap:
             name: vault-config
+        {{- if .Values.vault.bridge.enabled }}
         - name: kms-bridge
           emptyDir:
             medium: Memory
+        {{- end }}
         - name: home
           emptyDir: {}
         - name: tmp
