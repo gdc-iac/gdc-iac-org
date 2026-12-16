@@ -66,14 +66,21 @@ tests:
       - hasDocuments:
           count: 0
   - it: should not render Zonal GDC resources by default (handled by Stage 2 2-resources)
+    set:
+      apps:
+        enabled: false
     template: templates/gdc/resources.yaml
     asserts:
       - hasDocuments:
           count: 0
   - it: should render Zonal GDC resources when gdc.enabled is true
     set:
+      apps:
+        enabled: false
       gdc:
         enabled: true
+        db:
+          base64EncodedPassword: "Y2ktZHVtbXktcGFzc3dvcmQ="
       global:
         namespace: custom-tenant-ns
     template: templates/gdc/resources.yaml
@@ -86,6 +93,10 @@ tests:
       - equal:
           path: metadata.name
           value: db-pw-event-db
+        documentIndex: 0
+      - equal:
+          path: data["event-db"]
+          value: "Y2ktZHVtbXktcGFzc3dvcmQ="
         documentIndex: 0
       - isKind:
           of: DBCluster
@@ -108,11 +119,57 @@ tests:
         documentIndex: 1
   - it: should keep Day-2 Failover disabled even when gdc.enabled is true unless explicitly triggered
     set:
+      apps:
+        enabled: false
       gdc:
         enabled: true
+        db:
+          base64EncodedPassword: "Y2ktZHVtbXktcGFzc3dvcmQ="
         failover:
           enabled: false
+      global:
+        namespace: custom-tenant-ns
     template: templates/gdc/failover.yaml
     asserts:
       - hasDocuments:
           count: 0
+  - it: should fail fast in apps/workloads.yaml when global.namespace is omitted
+    set:
+      global:
+        registry: registry.ci.internal/blueprints
+    template: templates/apps/workloads.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "global.namespace (or namespace) is required"
+  - it: should fail fast in apps/workloads.yaml when global.registry is omitted
+    set:
+      global:
+        namespace: custom-tenant-ns
+    template: templates/apps/workloads.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "global.registry (or registry) is required"
+  - it: should fail fast in gdc/resources.yaml when global.namespace is omitted
+    set:
+      apps:
+        enabled: false
+      gdc:
+        enabled: true
+        db:
+          base64EncodedPassword: "Y2ktZHVtbXktcGFzc3dvcmQ="
+    template: templates/gdc/resources.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "global.namespace (or namespace) is required"
+  - it: should fail fast in gdc/resources.yaml when gdc.db.base64EncodedPassword is omitted
+    set:
+      apps:
+        enabled: false
+      gdc:
+        enabled: true
+      global:
+        namespace: custom-tenant-ns
+    template: templates/gdc/resources.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "gdc.db.base64EncodedPassword is required when gdc.enabled is true"

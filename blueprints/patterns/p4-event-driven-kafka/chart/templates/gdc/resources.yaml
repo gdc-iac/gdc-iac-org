@@ -23,7 +23,7 @@ metadata:
     {{- include "p4-event-driven-kafka.labels" . | nindent 4 }}
 type: Opaque
 data:
-  event-db: {{ (.Values.gdc.db.base64EncodedPassword | default "Q0hBTkdFX01FX0RCX0FETUlOX1BBU1NXT1JE") | quote }}
+  event-db: {{ required "gdc.db.base64EncodedPassword is required when gdc.enabled is true" .Values.gdc.db.base64EncodedPassword | quote }}
 ---
 apiVersion: postgresql.dbadmin.gdc.goog/v1
 kind: DBCluster

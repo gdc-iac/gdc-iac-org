@@ -1,7 +1,10 @@
+{{- $ns := coalesce .Values.global.namespace .Values.namespace "<unset>" -}}
+{{- $projectId := coalesce .Values.global.projectId "<unset>" -}}
+{{- $registry := coalesce .Values.global.registry .Values.registry "<unset>" -}}
 Pattern Chart: p4-event-driven-kafka
-Target Namespace: {{ include "p4-event-driven-kafka.namespace" . }}
-Target GDC Project: {{ include "p4-event-driven-kafka.projectId" . }}
-Image Registry: {{ include "p4-event-driven-kafka.registry" . }}
+Target Namespace: {{ $ns }}
+Target GDC Project: {{ $projectId }}
+Image Registry: {{ $registry }}
 
 Execution Plane Status:
 - User Cluster Workloads (apps.enabled): {{ .Values.apps.enabled }}

@@ -39,7 +39,7 @@ templates:
 {{- $projectPredefined := list }}
 {{- $projectCustom := list }}
 {{- range $binding := $envData | get "iac.project.iamrolebindings" list }}
-  {{- $resolvedBinding := dict "role" $binding.role "subject_name" ($binding | get "subject_name" ($vals | get "iac_sa" "fop-iac@example.com")) "subject_kind" ($binding | get "subject_kind" "User") }}
+  {{- $resolvedBinding := dict "role" $binding.role "subject_name" ($binding | get "subject_name" ($vals | get "iac_sa" "fop-iac@example.com")) "subject_kind" ($binding | get "subject_kind" "User") "subject_namespace" ($binding | get "subject_namespace" ($envData | get "iac.project.namespace" "iac-root")) }}
   {{- if has $binding.role $customRolesList }}
     {{- $projectCustom = append $projectCustom $resolvedBinding }}
   {{- else }}
@@ -50,7 +50,7 @@ templates:
 {{- $globalPredefined := list }}
 {{- $globalCustom := list }}
 {{- range $binding := $envData | get "iac.global.iamrolebindings" list }}
-  {{- $resolvedBinding := dict "role" $binding.role "subject_name" ($binding | get "subject_name" ($vals | get "iac_sa" "fop-iac@example.com")) "subject_kind" ($binding | get "subject_kind" "User") }}
+  {{- $resolvedBinding := dict "role" $binding.role "subject_name" ($binding | get "subject_name" ($vals | get "iac_sa" "fop-iac@example.com")) "subject_kind" ($binding | get "subject_kind" "User") "subject_namespace" ($binding | get "subject_namespace" "") }}
   {{- if has $binding.role $customRolesList }}
     {{- $globalCustom = append $globalCustom $resolvedBinding }}
   {{- else }}

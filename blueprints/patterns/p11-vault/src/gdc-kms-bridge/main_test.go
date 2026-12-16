@@ -28,6 +28,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -36,16 +37,17 @@ func TestToGDCKeyName(t *testing.T) {
 		in       string
 		fallback string
 		want     string
+		wantErr  bool
 	}{
 		{
-			in:       "projects/iac-root/locations/zone1/keyRings/iac-root/cryptoKeys/vault-unseal-key",
+			in:       "projects/iac-root/locations/zone-a/keyRings/iac-root/cryptoKeys/vault-unseal-key",
 			fallback: "",
 			want:     "namespaces/iac-root/aeadKeys/vault-unseal-key",
 		},
 		{
-			in:       "projects/my-gdc-project/locations/zone1/keyRings/vault-ring/cryptoKeys/vault-unseal-key",
+			in:       "projects/tenant-beta/locations/zone-a/keyRings/vault-ring/cryptoKeys/vault-unseal-key",
 			fallback: "",
-			want:     "namespaces/my-gdc-project/aeadKeys/vault-unseal-key",
+			want:     "namespaces/tenant-beta/aeadKeys/vault-unseal-key",
 		},
 		{
 			in:       "namespaces/iac-root/aeadkeys/vault-unseal-key",
@@ -57,12 +59,44 @@ func TestToGDCKeyName(t *testing.T) {
 			fallback: "tenant-alpha",
 			want:     "namespaces/tenant-alpha/aeadKeys/vault-unseal-key",
 		},
+		{
+			in:       "invalid",
+			fallback: "",
+			wantErr:  true,
+		},
 	}
 	for _, tc := range cases {
-		got := toGDCKeyName(tc.in, tc.fallback)
+		got, err := toGDCKeyName(tc.in, tc.fallback)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("toGDCKeyName(%q, %q) succeeded with %q; want error", tc.in, tc.fallback, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("toGDCKeyName(%q, %q) unexpected error: %v", tc.in, tc.fallback, err)
+			continue
+		}
 		if got != tc.want {
 			t.Errorf("toGDCKeyName(%q, %q) = %q; want %q", tc.in, tc.fallback, got, tc.want)
 		}
+	}
+}
+
+func TestResolveKMSEndpoint(t *testing.T) {
+	if _, err := resolveKMSEndpoint("", false); err == nil {
+		t.Fatal("expected error when GDC_KMS_ENDPOINT is empty and initOnly is false")
+	}
+	if _, err := resolveKMSEndpoint("   ", false); err == nil {
+		t.Fatal("expected error when GDC_KMS_ENDPOINT is whitespace and initOnly is false")
+	}
+	got, err := resolveKMSEndpoint("", true)
+	if err != nil || got != "" {
+		t.Fatalf("expected empty endpoint to be allowed in INIT_ONLY mode, got (%q, %v)", got, err)
+	}
+	got, err = resolveKMSEndpoint(" https://kms.ci.internal ", false)
+	if err != nil || got != "https://kms.ci.internal" {
+		t.Fatalf("resolveKMSEndpoint returned (%q, %v); want (%q, nil)", got, err, "https://kms.ci.internal")
 	}
 }
 
@@ -172,7 +206,7 @@ func TestBridgeEncryptDecryptAndLoopbackGuard(t *testing.T) {
 	}
 
 	// 3. Loopback Encrypt -> Decrypt round-trip translates GCP resource URI to camelCase AEADKey URI.
-	gcpKeyURI := "projects/iac-root/locations/zone1/keyRings/iac-root/cryptoKeys/vault-unseal-key"
+	gcpKeyURI := "projects/iac-root/locations/zone-a/keyRings/iac-root/cryptoKeys/vault-unseal-key"
 	var encProto []byte
 	encProto = appendBytesField(encProto, 1, []byte(gcpKeyURI))
 	encProto = appendBytesField(encProto, 2, []byte("vault-master-key-32-bytes-secret"))
@@ -213,5 +247,35 @@ func TestBridgeEncryptDecryptAndLoopbackGuard(t *testing.T) {
 	decOut, _ := parseProtoFields(decRec.Body.Bytes()[5:])
 	if string(decOut[1]) != "vault-master-key-32-bytes-secret" {
 		t.Fatalf("Decrypt plaintext mismatch: got %q", string(decOut[1]))
+	}
+
+	// 4. Invalid key URI with empty defaultProject returns gRPC status 13 on Encrypt and Decrypt.
+	bsNoDefault := &bridgeServer{
+		saPath:         saFile,
+		kmsEndpoint:    mockGDC.URL,
+		defaultProject: "",
+		hc:             mockGDC.Client(),
+	}
+	for _, method := range []string{
+		"/google.cloud.kms.v1.KeyManagementService/Encrypt",
+		"/google.cloud.kms.v1.KeyManagementService/Decrypt",
+	} {
+		var badProto []byte
+		badProto = appendBytesField(badProto, 1, []byte("invalid-key-uri"))
+		badProto = appendBytesField(badProto, 2, []byte("payload"))
+		badReq := httptest.NewRequest(
+			"POST",
+			"https://cloudkms.googleapis.com"+method,
+			bytes.NewReader(makeGRPCFrame(badProto)),
+		)
+		badReq.RemoteAddr = "127.0.0.1:45680"
+		badRec := httptest.NewRecorder()
+		bsNoDefault.ServeHTTP(badRec, badReq)
+		if badRec.Header().Get("Grpc-Status") != "13" {
+			t.Fatalf("%s invalid key URI: expected Grpc-Status 13, got %q", method, badRec.Header().Get("Grpc-Status"))
+		}
+		if !strings.Contains(badRec.Header().Get("Grpc-Message"), "cannot derive GDC KMS namespace") {
+			t.Fatalf("%s invalid key URI: unexpected Grpc-Message %q", method, badRec.Header().Get("Grpc-Message"))
+		}
 	}
 }
