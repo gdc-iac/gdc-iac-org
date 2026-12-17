@@ -12,10 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# CI validation fixture for helm lint, helm template, kubeconform, and conftest.
+# CI validation fixture for helm lint, helm template, kubectl-validate, and conftest.
+global:
+  projectId: "ci-gemini-project"
+  namespace: "ci-gemini-ns"
+  registry: "registry.ci.internal/blueprints"
+
 apps:
-  s3Region: "us-virginia1-a"
-  geminiEndpoint: "vertexai-endpoint.org-1.gdc.local"
-  vertexLocation: "us-virginia1-a"
+  s3Endpoint: "https://objectstorage.ci.internal"
+  s3Region: "ci-zone-a"
+  s3CredentialsSecret: "object-storage-key-std-sa-ci"
+  geminiEndpoint: "vertexai-endpoint.ci.internal"
+  vertexLocation: "ci-zone-a"
   geminiAuth:
     credentialsSecret: "gemini-gui-sa-key"

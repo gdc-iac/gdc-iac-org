@@ -17,6 +17,9 @@ templates:
   - templates/gdc/resources.yaml
 tests:
   - it: should fail when apps.s3Endpoint is set without an explicit apps.s3Region
+    set:
+      apps:
+        s3Endpoint: https://objectstorage.ci.internal
     template: templates/apps/workloads.yaml
     asserts:
       - failedTemplate:
@@ -27,6 +30,7 @@ tests:
         imagePullSecrets:
           - name: harbor-creds
       apps:
+        s3Endpoint: https://objectstorage.ci.internal
         s3Region: us-virginia1-a
         s3CredentialsSecret: object-storage-key-std-sa-example
     template: templates/apps/workloads.yaml
@@ -46,7 +50,7 @@ tests:
         documentIndex: 0
       - equal:
           path: spec.template.spec.containers[0].env[3].value
-          value: https://objectstorage.gdc.goog
+          value: https://objectstorage.ci.internal
         documentIndex: 0
       - equal:
           path: spec.template.spec.containers[0].env[4].name

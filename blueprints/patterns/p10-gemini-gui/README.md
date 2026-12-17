@@ -454,6 +454,7 @@ helm upgrade --install p10-gemini-gui ./blueprints/patterns/p10-gemini-gui/chart
   --set global.projectId=my-gdc-project \
   --set global.namespace=my-gdc-project \
   --set global.registry=harbor.gdc.local/blueprint-images \
+  --set apps.s3Endpoint=<YOUR_GDC_S3_ENDPOINT> \
   --set apps.s3Region=<YOUR_GDC_ZONE> \
   --set apps.s3CredentialsSecret=object-storage-key-std-sa-<SA_HASH> \
   --set apps.geminiEndpoint=<YOUR_GDC_GEMINI_ENDPOINT> \

@@ -18,6 +18,9 @@ templates:
   - templates/gdc/failover.yaml
 tests:
   - it: should fail when apps.s3Endpoint is set without an explicit apps.s3Region
+    set:
+      apps:
+        s3Endpoint: https://objectstorage.ci.internal
     template: templates/apps/workloads.yaml
     asserts:
       - failedTemplate:
@@ -31,6 +34,7 @@ tests:
         imagePullSecrets:
           - name: harbor-creds
       apps:
+        s3Endpoint: https://objectstorage.ci.internal
         s3Region: us-virginia1-a
         s3CredentialsSecret: object-storage-key-std-sa-example
         geminiEndpoint: vertexai-endpoint.org-1.gdc.local
@@ -60,7 +64,7 @@ tests:
         documentIndex: 0
       - equal:
           path: spec.template.spec.containers[0].env[2].value
-          value: https://objectstorage.gdc.goog
+          value: https://objectstorage.ci.internal
         documentIndex: 0
       - equal:
           path: spec.template.spec.containers[0].env[3].name
@@ -212,6 +216,7 @@ tests:
         namespace: custom-tenant-ns
         projectId: custom-tenant-proj
       apps:
+        s3Endpoint: https://objectstorage.ci.internal
         s3Region: us-virginia1-a
         inputBucket: s3://fqbn-custom-tenant-bucket
         geminiEndpoint: vertexai-endpoint.org-1.gdc.local

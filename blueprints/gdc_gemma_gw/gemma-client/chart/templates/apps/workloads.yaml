@@ -277,7 +277,7 @@ metadata:
     {{- include "gemma-gemma-client.labels" . | nindent 4 }}
 spec:
   rules:
-  - host: gemma-gateway.shared-services.gdc.local
+  - host: {{ .Values.apps.ingressHost | default "gemma-gateway.shared-services.gdc.local" | quote }}
     http:
       paths:
       - path: /

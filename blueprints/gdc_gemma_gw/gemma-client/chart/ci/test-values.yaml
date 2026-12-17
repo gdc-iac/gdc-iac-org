@@ -12,6 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# CI validation fixture for helm lint, helm template, kubeconform, and conftest.
+# CI validation fixture for helm lint, helm template, kubectl-validate, and conftest.
+global:
+  projectId: "ci-gemma-project"
+  namespace: "ci-gemma-ns"
+  registry: "registry.ci.internal/blueprints"
+
 apps:
-  s3Region: "us-virginia1-a"
+  s3Endpoint: "https://objectstorage.ci.internal"
+  s3Region: "ci-zone-a"
+  s3CredentialsSecret: "object-storage-key-std-sa-ci"
+  ingressHost: "gemma-gateway.ci.internal"

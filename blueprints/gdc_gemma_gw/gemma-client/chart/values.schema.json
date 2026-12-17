@@ -112,6 +112,9 @@
         "gatewayUrl": {
           "type": "string"
         },
+        "ingressHost": {
+          "type": "string"
+        },
         "hostnames": {
           "type": "array",
           "items": {

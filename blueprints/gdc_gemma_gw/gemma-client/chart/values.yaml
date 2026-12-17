@@ -43,8 +43,9 @@ apps:
   imagePullPolicy: "IfNotPresent"
   inputBucket: ""
   enableGcsUpload: "true"
-  # GDC-ag Native Object Storage S3 endpoint (set to "" on GCP Stepping-Stone for GCS Workload Identity)
-  s3Endpoint: "https://objectstorage.gdc.goog"
+  # GDC-ag Native Object Storage S3 endpoint (e.g. "https://objectstorage.<zone>.<org>.<domain>").
+  # Leave "" on GCP Stepping-Stone for GCS Workload Identity.
+  s3Endpoint: ""
   # Required when apps.s3Endpoint is set (e.g. "us-virginia1-a"). No default: real GDC zones are not named "zone1".
   s3Region: ""
   # Kubernetes Secret containing GDC Object Storage credentials (`access-key-id`, `secret-access-key`).
@@ -60,4 +61,6 @@ apps:
   enableOidc: "true"
   keycloakUrl: "http://keycloak-svc:8080/auth/realms/gdc-rag-realm"
   gatewayUrl: "http://gemma-gateway/v1"
+  # Optional hostname override for cross-cluster-gateway-ingress (defaults to gemma-gateway.shared-services.gdc.local).
+  ingressHost: ""
   hostnames: []
