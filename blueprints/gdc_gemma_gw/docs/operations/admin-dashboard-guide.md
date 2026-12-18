@@ -34,7 +34,7 @@ It is designed specifically for **Google Distributed Cloud air-gapped (GDC-ag)**
 Because GKE standard environments isolate forwarded ports onto distinct web-preview subdomains under strict IAM boundaries, accessing the control plane requires aligning with your testing phase:
 
 ### 🧪 Pathway A: GKE Staging Sandbox (Cloud Workstations)
-To secure browser OIDC redirects and prevent cross-port cookie bans, all components (React Chat UI, FastAPI Backend APIs, and the Keycloak Identity Server) are exposed behind the GKE Gateway API (`gdc-platform-gateway` + `HTTPRoute/gemma-unified-routes`) and bridged to Port `8081` via `service/gdc-gateway-tunnel`:
+To secure browser OIDC redirects and prevent cross-port cookie bans, all components (React Chat UI, FastAPI Backend APIs, and the Keycloak Identity Server) are exposed behind the GKE Gateway API (`gdc-platform-gateway` + `HTTPRoute/gemma-unified-routes`) in GCP staging and bridged to Port `8081` via `service/gdc-gateway-tunnel` (on GDC-ag standard clusters, bind `HTTPRoute/gemma-unified-routes` to your customer-managed Gateway API controller, such as Envoy Gateway, or expose via a zonal `Service` `type: LoadBalancer`):
 
 1.  **Expose Gateway API L4 Tunnel**: Open a socket tunnel targeting `gdc-gateway-tunnel`:
     ```bash

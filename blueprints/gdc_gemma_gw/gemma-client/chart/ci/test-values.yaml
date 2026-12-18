@@ -22,4 +22,3 @@ apps:
   s3Endpoint: "https://objectstorage.ci.internal"
   s3Region: "ci-zone-a"
   s3CredentialsSecret: "object-storage-key-std-sa-ci"
-  ingressHost: "gemma-gateway.ci.internal"

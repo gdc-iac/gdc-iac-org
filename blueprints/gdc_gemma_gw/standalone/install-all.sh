@@ -1,6 +1,6 @@
 #!/bin/bash
-# Direct-to-Cluster (D2C) installation script for GDC-ag standalone testing.
-# Emulates the GitOps / ConfigSync workflow by applying charts locally.
+# Direct-to-Cluster (D2C) installation script for GDC-ag standard clusters (or GKE staging).
+# Alternative to GitOps (Argo CD, Flux, or GitLab CI / Helmfile) for local chart deployment.
 
 set -e
 

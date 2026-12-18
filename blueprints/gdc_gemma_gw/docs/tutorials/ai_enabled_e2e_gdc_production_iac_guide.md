@@ -10,7 +10,7 @@ Copyright 2026 Google. This software is provided as-is, without warranty or repr
 > **Orchestration Framework:** `gdc-iac-org` Multi-Stage Helmfile Foundations (`0-bootstrap` $\rightarrow$ `5-workload-factory`)  
 > **Integrated Blueprints:**  
 > - **Stage 2 Zonal Managed Infrastructure:** GDC Managed Harbor (`charts/gdc-harbors`), Zonal HA PostgreSQL + `pgvector` (`charts/gdc-dbs`), and GDC Native Object Storage Buckets (`charts/gdc-buckets`)  
-> - **Stage 3 Compute Clusters:** Shared GPU Cluster (`gpu-moe` & `gpu-dense` NVIDIA H100 node pools) & Standard/User Clusters (`charts/gdc-clusters`)  
+> - **Stage 3 Compute Clusters:** Project-scoped **Standard Cluster** (`charts/gdc-standard-clusters` + `charts/gdc-standard-clusters-rbac`, `gpu-moe` & `gpu-dense` NVIDIA H100 node pools; requires GDC-ag `1.16.2-hf1+`; shared clusters are not supported)  
 > - **Stage 5 Workload Factory (`5-workload-factory`):** Keycloak OIDC (`p12-keycloak`), Vault Secrets (`p11-vault`), Apache Kafka KRaft (`p4-event-driven-kafka`), vLLM Dual-Model Serving (`vllm-26b` + `vllm-31b`), Envoy `InferencePool` + `epp` (`gemma-envoy-pool`), Gemma 4 Gateway (`gemma-gateway`), Joint Intelligence E2E Tutorial + Integrated Chat Client (`gemma-client`), and Sovereign Developer Platform (`p13-gdc-dev`)
 
 ---
@@ -24,15 +24,15 @@ In a production **GDC-ag** environment, imperative `kubectl apply` and ad-hoc sh
 | **1. No In-Tree Environment State** | Zero environment secrets or mutable cluster states are committed to Git. Environment parameters live strictly in `foundations/bases/environments/<env>/` (`globals.yaml`, `contexts.yaml`, `charts.yaml`, `zone1/tenant-1.yaml`), while credentials are injected via **HashiCorp Vault (`p11-vault`)** / Kubernetes Secrets managed in the `iac-root` and tenant namespaces. |
 | **2. Artifact Publishing & Turnkey Air-Gap OCI Mirroring** | All container images (including `epp:v1.3.0`, `vllm-openai`, `gemma-proxy`, `gemma-client`, and `gdc-dev`) and Helm charts are verified via **SHA-256 BOM + Sigstore Cosign** and ingested into **GDC Managed Harbor** using `./scripts/ingest-airgap-bundle.sh` and `tools/mirror-images/mirror_images.py`. |
 | **3. Strictly Layered 6-Stage Execution Order** | Respects GDC custom resource dependencies by executing sequentially across Global, Zonal, and User Cluster kubecontexts: `0-bootstrap` $\rightarrow$ `0-org-setup` $\rightarrow$ `1-project-factory` $\rightarrow$ `2-resources` $\rightarrow$ `3-clusters` $\rightarrow$ `5-workload-factory`. |
-| **4. Separation of Zonal Managed Services vs. User Cluster Workloads** | **Stage 2 (`2-resources`)** provisions Zonal GDC Custom Resources (`DBCluster`, `Bucket`, `HarborInstance`) on the Org Admin / Zone cluster, whereas **Stage 5 (`5-workload-factory`)** deploys application charts to the User/Shared Cluster with `deploy_gdc_resources: false` and `deploy_apps: true`. |
+| **4. Separation of Zonal Managed Services vs. Standard Cluster Workloads** | **Stage 2 (`2-resources`)** provisions Zonal GDC Custom Resources (`DBCluster`, `Bucket`, `HarborInstance`) on the zonal management API server, whereas **Stage 5 (`5-workload-factory`)** deploys application charts to the project-scoped **Standard Cluster** with `deploy_gdc_resources: false` and `deploy_apps: true` (`apps.httpRoute.enabled` opt-in). |
 | **5. 4-Layer Offline Pre-Flight Validation** | Before any `helmfile apply`, all charts pass `helm lint` + `values.schema.json`, `helm-unittest`, `kubeconform`, and `conftest` (`policy/security.rego`) via `./scripts/test-charts.sh` and `./foundations/scripts/validate.sh <env>`. |
 
 ```mermaid
 flowchart LR
     S0["Stage 0: Bootstrap & Org Setup\n(Global Context: OrgPolicies, iac-root)"] --> S1["Stage 1: Project Factory\n(Global Context: gemma-inference & gdc-dev Projects, IAM, NetPols)"]
     S1 --> S2["Stage 2: Zonal Resources\n(Zone Context: Harbor, Zonal HA DBCluster, Object Buckets)"]
-    S2 --> S3["Stage 3: Compute Clusters\n(Zone Context: Shared GPU Cluster gpu-moe & gpu-densePools)"]
-    S3 --> S5["Stage 5: Workload Factory\n(User Cluster Context: vLLM 26B/31B, Envoy InferencePool, Gemma GW, E2E Client, gdc-dev)"]
+    S2 --> S3["Stage 3: Compute Clusters\n(Zone Context: Project-Scoped Standard Cluster gpu-moe & gpu-dense Pools)"]
+    S3 --> S5["Stage 5: Workload Factory\n(Standard Cluster Context: vLLM 26B/31B, Envoy InferencePool, Gemma GW, E2E Client, gdc-dev)"]
 ```
 
 ---
@@ -48,8 +48,8 @@ flowchart LR
 | Functional Surface | GCP Staging Port-Forward | GDC-ag Production Hostname / Route | Production Data Plane & Telemetry Source |
 | :--- | :--- | :--- | :--- |
 | **Gemma 4 Gateway Control Plane & OpenAI API (`/v1`)** | **Port `8080`** (`svc/gemma-gateway`) | `https://ai-gateway.gdc.local` (`HTTPRoute` + `AIGatewayRoute` in `gemma-inference`) | **Gemma Gateway + Envoy `InferencePool` (`epp`).** Scrapes **live** vLLM Prometheus metrics (`vllm:num_requests_waiting`, `vllm:gpu_cache_usage_perc`), enforces Envoy `BackendTrafficPolicy` per-user token budgets (`x-user-id`), and routes Tier 1 (`26B MoE`) vs. Tier 2 (`31B Dense`). |
-| **Joint Intelligence E2E Console + Chat Client (Gateway API Path)** | **Port `8081`** (`svc/gdc-gateway-tunnel`) | `https://intel.gdc.local` (`Gateway/gdc-platform-gateway` + `HTTPRoute/gemma-unified-routes`) | **Kubernetes Gateway API (`gateway.networking.k8s.io/v1`).** Primary GDC-ag hardware load balancer path terminating TLS via GDC Platform PKI (`cert-manager`) and routing `/`, `/api/`, `/v1/`, and `/auth/` on a single origin. |
-| **Joint Intelligence E2E Console + Chat Client (Ingress Path)** | **Port `8082`** (`svc/gemma-ingress-gateway`) | `https://intel-ingress.gdc.local` (GDC Internal LB `Ingress` with `networking.gdc.goog/internal-loadbalancer: "true"`) | **Kubernetes Ingress Controller.** Optional secondary ingress path exposing the exact same `gemma-client` service for organizations standardizing on `networking.k8s.io/v1` `Ingress`. |
+| **Joint Intelligence E2E Console + Chat Client (Gateway API Path)** | **Port `8081`** (`svc/gdc-gateway-tunnel`) | `https://intel.gdc.local` (Customer-managed `Gateway` + `HTTPRoute/gemma-unified-routes`, e.g. Envoy Gateway) | **Kubernetes Gateway API (`gateway.networking.k8s.io/v1`).** Primary L7 path on a standard cluster (backed by a zonal `Service` `type: LoadBalancer`), terminating TLS via `cert-manager` and routing `/`, `/api/`, `/v1/`, and `/auth/` on a single origin. |
+| **Joint Intelligence E2E Console + Chat Client (Zonal L4 LB Path)** | **Port `8082`** (`svc/gemma-ingress-gateway`) | Zonal ILB `Service` (`type: LoadBalancer`, `networking.gke.io/load-balancer-type: internal`) | **Zonal L4 Load Balancer.** On GDC-ag standard clusters, Kubernetes `Service` (`type: LoadBalancer`) is the only supported GDC load balancer mechanism. Pair with `ProjectNetworkPolicy` for cross-project callers. |
 | **`gdc-dev` Sovereign Admin & Telemetry Console** | **Port `8083`** (`deploy/gdc-dev-landing-page:8081`) | `https://admin.dev.gdc.local` (Dedicated Admin `HTTPRoute` $\rightarrow$ `:8081` in `gdc-dev`) | **Port-Isolated Admin Listener (`:8081`).** **Hybrid Telemetry:** Seeds `5` baseline verification events at startup, then tracks **live** GDC block PVC storage (`/home/dev/workspace`), **live** IDE AI Swarm latencies/invocations, and session eviction/hibernation controls. |
 | **`gdc-dev` Developer IDE & Multi-Agent Swarm** | **Port `8084`** (`deploy/gdc-dev-landing-page:8080`) | `https://dev.gdc.local` (`Gateway/gdc-dev-gateway` + `HTTPRoute` $\rightarrow$ `:8080` / `:3000` in `gdc-dev`) | **Port-Isolated Developer Listener (`:8080`).** Allocates per-developer `standard-rwo` PVCs (`workspace-pvc-<user>`) and connects the in-IDE AI Swarm (`Architect`, `Coder`, `Reviewer`, `Swarm`) to `http://gemma-gateway.gemma-inference.svc.cluster.local/v1`. |
 
@@ -370,18 +370,18 @@ prd:
                     enabled: true
 
       # ======================================================================
-      # Stage 3: Shared GPU & Standard Compute Clusters
+      # Stage 3: Project-Scoped Standard Cluster (GPU & Compute Node Pools)
+      # Requires GDC-ag 1.16.2-hf1+ for GPU node pools on standard clusters.
+      # Provisioned inside the project namespace (no platform namespace or projectBindings).
       # ======================================================================
       clusters:
-        - name: "shared-gpu-cluster"
-          namespace: "platform"
+        - name: "gemma-standard-cluster"
+          namespace: "gemma-inference"
           clusterNetwork:
             podCIDRSize: 21
             serviceCIDRSize: 23
           initialVersion:
-            kubernetesVersion: "1.35.3-gke.400"
-          loadBalancer:
-            ingressServiceIPSize: 21
+            kubernetesVersion: "1.32.13-gke.400"
           nodePools:
             - name: "gpu-moe"
               machineTypeName: "hgx-h100-1g"
@@ -392,7 +392,6 @@ prd:
             - name: "client-worker-pool"
               machineTypeName: "n3-standard-8-gdc"
               nodeCount: 3
-          projectBindings: *shared_infra_project_names
 ```
 
 ---
@@ -426,7 +425,7 @@ helmfile -e prd -l stage=1-project-factory apply
 helmfile -e prd -l stage=2-resources diff
 helmfile -e prd -l stage=2-resources apply
 
-# 5. Stage 3: Compute Clusters — Provisions 'shared-gpu-cluster' with gpu-moe & gpu-dense pools (Zone Context)
+# 5. Stage 3: Compute Clusters - Provisions project-scoped 'gemma-standard-cluster' with gpu-moe & gpu-dense pools (Zone Context)
 helmfile -e prd -l stage=3-clusters diff
 helmfile -e prd -l stage=3-clusters apply
 
@@ -631,7 +630,7 @@ with urllib.request.urlopen("https://ai-gateway.gdc.local/api/metrics", context=
 
 ## 8. Stage 5: Declarative IaC Cleanup Script & Staged Teardown Guidance
 
-In accordance with `gdc-iac-org` principles, **never run imperative `kubectl delete namespace` against Global or Zonal GDC management planes**. Instead, use `helmfile destroy` scoped by stage labels so that User Cluster application workloads (`stage=5-workload-factory`) can be torn down and re-tested without destroying the underlying Shared GPU Cluster (`stage=3-clusters`), Harbor Registry / SAN PVCs (`stage=2-resources`), or Tenant Projects (`stage=1-project-factory`).
+In accordance with `gdc-iac-org` principles, **never run imperative `kubectl delete namespace` against Global or Zonal GDC management planes**. Instead, use `helmfile destroy` scoped by stage labels so that Standard Cluster application workloads (`stage=5-workload-factory`) can be torn down and re-tested without destroying the underlying project-scoped Standard Cluster (`stage=3-clusters`), Harbor Registry / SAN PVCs (`stage=2-resources`), or Tenant Projects (`stage=1-project-factory`).
 
 ### 8.1. What `scripts/cleanup-e2e-gdc-iac.sh` Tears Down vs. Preserves
 
@@ -640,7 +639,7 @@ In accordance with `gdc-iac-org` principles, **never run imperative `kubectl del
 | **Stage 5 (`5-workload-factory`)**: `vllm-26b`, `vllm-31b`, `gemma-envoy-pool`, `gemma-gateway`, `gemma-e2e-client`, `kafka-telemetry`, `keycloak-sso`, `gdc-dev-platform` | **Destroyed (`helmfile -e <env> -l stage=5-workload-factory destroy`)** | Destroyed |
 | **Ephemeral Workspace PVCs in `gdc-dev`** | **Cleaned up** (releases dynamic `workspace-pvc-*` claims) | Cleaned up |
 | **GDC Object Storage Bucket (`gemma-rag-bucket`)** | **PRESERVED** | `--empty-bucket` deletes objects inside `s3://gemma-rag-bucket`; `--delete-bucket` empties and deletes the `Bucket` resource |
-| **Stage 3 (`3-clusters`)**: `shared-gpu-cluster` (`gpu-moe` & `gpu-dense` H100 pools) | **PRESERVED (Never Deleted)** | **PRESERVED (Never Deleted)** |
+| **Stage 3 (`3-clusters`)**: `gemma-standard-cluster` (`gpu-moe` & `gpu-dense` H100 pools) | **PRESERVED (Never Deleted)** | **PRESERVED (Never Deleted)** |
 | **Stage 2 (`2-resources`)**: Harbor Registry, `gemma-weights-rwx-pvc` (150Gi SAN weights), `DBCluster`, `Buckets` | **PRESERVED** (keeps 120 GB of model weights and Harbor images warm) | `--include-zonal-resources` destroys Stage 2 via `helmfile -e <env> -l stage=2-resources destroy` |
 | **Stages 0 & 1 (`0-org-setup`, `1-project-factory`)**: `gemma-inference` & `gdc-dev` Projects, IAM, ServiceAccounts | **PRESERVED** | Preserved |
 

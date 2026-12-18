@@ -4,10 +4,12 @@ Target GDC Project: {{ include "gemma-standalone.projectId" . }}
 Image Registry: {{ include "gemma-standalone.registry" . }}
 
 Execution Plane Status:
-- User Cluster Workloads (apps.enabled): {{ .Values.apps.enabled }}
+- Target Cluster Type: GDC-ag Standard Cluster (project-scoped; shared clusters are not supported)
+- Standard Cluster Workloads (apps.enabled): {{ .Values.apps.enabled }}
 - Zonal GDC Resources (gdc.enabled): {{ .Values.gdc.enabled }}
 - Day-2 DB Failover Trigger (gdc.failover.enabled): {{ .Values.gdc.failover.enabled }}
 
 Note: In the GDC IaC Framework (foundations/releases), Zonal databases and VMs are provisioned in
-Stage 2 (2-resources) via charts/gdc-dbs and charts/gdc-vm, while this pattern chart deploys
-User Cluster workloads in Stage 5 (5-workload-factory).
+Stage 2 (2-resources) via charts/gdc-dbs and charts/gdc-vm, project-scoped standard clusters are
+provisioned in Stage 3 (3-clusters), and this pattern chart deploys Standard Cluster workloads in
+Stage 5 (5-workload-factory).

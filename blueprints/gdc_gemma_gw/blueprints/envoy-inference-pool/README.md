@@ -65,7 +65,9 @@ Client / UI / IDE (Continue.dev, RAG, Data Analyst, Tactical Chat)
 
 ## 3. Prerequisites on the Cluster
 
-Before enabling `envoy-inference-pool`, ensure the following CRDs and controllers are installed on your cluster (pre-packaged in GDC-ag AI Gateway environments):
+This chart targets **GDC-ag standard clusters only** (project-scoped clusters where Application Operators hold `cluster-admin` via `StandardClusterRoleBinding` and can install custom CRDs, `ClusterRole`s, and `GatewayClass` resources; shared clusters do not support these custom controllers).
+
+Before enabling `envoy-inference-pool`, install the following customer-managed CRDs and controllers on your standard cluster (see the [AI Gateway with Envoy Agent Router reference implementation](https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/gdcag/solutions/ai-gateway/envoy/reference-implementation)):
 1. **Gateway API Inference Extension CRDs (`v1.3.0`)**:
    - `inferencepools.inference.networking.k8s.io`
    - `inferenceobjectives.inference.networking.x-k8s.io`
