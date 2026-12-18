@@ -36,7 +36,7 @@ spec:
       containers:
       - name: frontend
         image: gemma-client-frontend:latest
-        imagePullPolicy: Always
+        imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true

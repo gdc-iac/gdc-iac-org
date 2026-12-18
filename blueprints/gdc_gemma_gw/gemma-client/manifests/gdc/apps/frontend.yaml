@@ -38,7 +38,7 @@ spec:
           type: RuntimeDefault
       containers:
       - name: frontend
-        image: harbor.gdc.local/gemma-client-frontend:latest
+        image: harbor.gdc.local/blueprint-images/gemma-client-frontend:latest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false

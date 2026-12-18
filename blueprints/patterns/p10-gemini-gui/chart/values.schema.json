@@ -25,17 +25,51 @@
         }
       }
     },
+    "namespace": {
+      "type": "string"
+    },
+    "registry": {
+      "type": "string"
+    },
     "gdc": {
       "type": "object",
       "properties": {
         "enabled": {
           "type": "boolean"
         },
+        "global": {
+          "type": ["object", "null"],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "zonal": {
+          "type": ["object", "null"],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
         "db": {
           "type": "object",
           "properties": {
             "base64EncodedPassword": {
               "type": "string"
+            }
+          }
+        },
+        "bucket": {
+          "type": ["object", "null"],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "storageClass": {
+              "type": "string",
+              "enum": ["Standard", "Nearline"]
             }
           }
         },
@@ -54,6 +88,80 @@
       "properties": {
         "enabled": {
           "type": "boolean"
+        },
+        "imageTag": {
+          "type": "string"
+        },
+        "imagePullPolicy": {
+          "type": "string",
+          "enum": ["Always", "IfNotPresent", "Never"]
+        },
+        "inputBucket": {
+          "type": "string"
+        },
+        "s3Endpoint": {
+          "type": "string"
+        },
+        "s3Region": {
+          "type": "string"
+        },
+        "s3CredentialsSecret": {
+          "type": "string"
+        },
+        "caBundle": {
+          "type": ["object", "null"],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "secretName": {
+              "type": "string"
+            },
+            "certKey": {
+              "type": "string"
+            },
+            "mountPath": {
+              "type": "string"
+            },
+            "optional": {
+              "type": ["boolean", "null"]
+            }
+          }
+        },
+        "geminiEndpoint": {
+          "type": "string"
+        },
+        "vertexLocation": {
+          "type": "string"
+        },
+        "geminiModel": {
+          "type": "string"
+        },
+        "geminiAuth": {
+          "type": ["object", "null"],
+          "properties": {
+            "credentialsSecret": {
+              "type": "string"
+            },
+            "credentialsKey": {
+              "type": "string"
+            },
+            "mountPath": {
+              "type": "string"
+            },
+            "optional": {
+              "type": "boolean"
+            },
+            "tokenSecret": {
+              "type": "string"
+            },
+            "tokenKey": {
+              "type": "string"
+            },
+            "audience": {
+              "type": "string"
+            }
+          }
         }
       }
     }

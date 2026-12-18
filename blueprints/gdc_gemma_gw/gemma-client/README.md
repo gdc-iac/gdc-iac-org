@@ -84,10 +84,12 @@ The following environment variables can be configured in `manifests/apps/backend
 
 | Variable | Description | Default / GDC Example |
 | :--- | :--- | :--- |
-| `PROJECT_ID` | Your Google Cloud Project ID. | `your-project-id` |
-| `INPUT_BUCKET` | GCS Bucket for uploaded files. | `gs://gemma-client-files-${PROJECT_ID}` |
+| `PROJECT_ID` | Your GDC Project ID. | `your-project-id` |
+| `INPUT_BUCKET` | GDC Object Storage bucket for uploaded files. | `s3://gemma-client-files-${PROJECT_ID}` (or bucket `status.fullyQualifiedName`) |
+| `S3_ENDPOINT` | GDC Object Storage S3 endpoint. | `https://objectstorage.<zone>.<org>.<domain>` |
+| `S3_REGION` | GDC zone name (required when `S3_ENDPOINT` is set). | `<YOUR_GDC_ZONE>` |
 | `DATABASE_URL` | Connection string for PostgreSQL. | From Secret: `gemma-client-db-credentials` |
-| `GATEWAY_URL` | Endpoint for Gemma Inference Gateway. | **GCP:** `http://gemma-gateway.gemma-inference.svc.cluster.local/v1` |
+| `GATEWAY_URL` | Endpoint for Gemma Inference Gateway. | `http://gemma-gateway.gemma-inference.svc.cluster.local/v1` |
 | `GEMMA_MODEL` | Gemma Model ID. | `gemma4:26b` |
 
 ### GUI Model Configuration
@@ -177,12 +179,12 @@ export PROJECT_ID=<YOUR_PROJECT_ID>
 
 kubectl create sa gemma-client-sa -n $PROJECT_ID
 # Example for GDC Storage access (adjust role as needed for your specific GDC version)
-gdcloud projects add-iam-policy-binding "$PROJECT_ID" --role=roles/project-bucket-object-admin --member="serviceAccount:${PROJECT_ID}:gemma-client-sa"
+gdcloud projects add-iam-policy-binding "$PROJECT_ID" --role=project-bucket-object-admin --member="serviceAccount:${PROJECT_ID}:gemma-client-sa"
 ```
 
 **Option B: GitOps**
 
-Sync the `manifests/gdc/iam/` files (if available) to your cluster.
+Render and apply the Global API `IAMRoleBinding` via the Helm chart (`--set gdc.enabled=true --set gdc.global.enabled=true --set gdc.zonal.enabled=false --set apps.enabled=false`) against `GLOBAL_API_KUBECONFIG`.
 
 ### Step 2: Deploy Database
 
@@ -285,7 +287,7 @@ kubectl apply -f manifests/gdc/apps/frontend.yaml
 
 **Option B: GitOps**
 
-Sync the `manifests/gdc/apps/` directory to your cluster using Config Sync or Argo CD.
+Sync the `manifests/apps/` directory to your User Cluster using Argo CD or Flux.
 
 ## Testing
 
@@ -338,9 +340,9 @@ Refer to the newly staged master blueprints and scripts to run the integration:
 If you need to wipe all data and start fresh (e.g., to clear old chat history or reset the database), run the following commands:
 
 ```bash
-# 1. Clear GCS Bucket (WARNING: Deletes all uploaded files)
-# Ensure BUCKET_NAME is set
-gcloud storage rm -r ${BUCKET_NAME}/**
+# 1. Clear GDC Object Storage Bucket (WARNING: Deletes all uploaded files)
+# Ensure BUCKET_NAME is set to your bucket's status.fullyQualifiedName
+gdcloud storage rm -r "s3://${BUCKET_NAME}/*"
 
 # 2. Clear Database Tables (WARNING: Deletes all chat history and uploaded file metadata)
 # Connect to your GDC Database Service instance and run:
@@ -467,4 +469,37 @@ Once transferred to your secure GDC environment, you must unpack and deploy the 
 
 All Gemma Gateway and Gemma Client components include standardized Helm charts (`blueprints/ollama-gke`, `blueprints/vllm-gke`, `standalone/chart`, and `gemma-client/chart`) compatible with the `gdc-iac-org` layered Helmfile orchestration (`foundations/releases/5-workload-factory`).
 - **Zonal Managed Databases (`Stage 2: 2-resources`)**: Provisioned via core `charts/gdc-dbs` (`gdc.enabled: false` by default in `gemma-client/chart`).
-- **User Cluster Workloads (`Stage 5: 5-workload-factory`)**: Deployed via Helmfile or `helm upgrade --install` with `apps.enabled: true`.
+- **User Cluster Workloads (`Stage 5: 5-workload-factory`)**: Deployed via Helmfile or `helm upgrade --install` with `apps.enabled: true`. Pass `apps.s3Endpoint` (your GDC Object Storage S3 endpoint), `apps.s3Region` (your GDC zone), and `apps.s3CredentialsSecret` (`object-storage-key-std-sa-<SA_HASH>`) explicitly:
+
+```bash
+helm upgrade --install gemma-client ./blueprints/gdc_gemma_gw/gemma-client/chart \
+  --namespace my-gdc-project \
+  --set global.projectId=my-gdc-project \
+  --set global.namespace=my-gdc-project \
+  --set global.registry=harbor.gdc.local/blueprint-images \
+  --set apps.s3Endpoint=<YOUR_GDC_S3_ENDPOINT> \
+  --set apps.s3Region=<YOUR_GDC_ZONE> \
+  --set apps.s3CredentialsSecret=object-storage-key-std-sa-<SA_HASH>
+
+# Optional: Deploy Global API IAMRoleBinding to GLOBAL_API_KUBECONFIG
+helm upgrade --install gemma-client-gdc-global ./blueprints/gdc_gemma_gw/gemma-client/chart \
+  --kubeconfig "${GLOBAL_API_KUBECONFIG}" \
+  --namespace my-gdc-project \
+  --set gdc.enabled=true \
+  --set gdc.global.enabled=true \
+  --set gdc.zonal.enabled=false \
+  --set apps.enabled=false \
+  --set global.projectId=my-gdc-project \
+  --set global.namespace=my-gdc-project
+
+# Optional: Deploy Zonal Management API CRDs (DB Secret, DBCluster) to MANAGEMENT_API_SERVER_KUBECONFIG
+helm upgrade --install gemma-client-gdc-zonal ./blueprints/gdc_gemma_gw/gemma-client/chart \
+  --kubeconfig "${MANAGEMENT_API_SERVER_KUBECONFIG}" \
+  --namespace my-gdc-project \
+  --set gdc.enabled=true \
+  --set gdc.global.enabled=false \
+  --set gdc.zonal.enabled=true \
+  --set apps.enabled=false \
+  --set global.projectId=my-gdc-project \
+  --set global.namespace=my-gdc-project
+```

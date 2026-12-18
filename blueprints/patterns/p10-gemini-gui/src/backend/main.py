@@ -16,6 +16,7 @@ from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Hea
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from typing import List, Optional
+import asyncio
 import uuid
 from datetime import datetime
 
@@ -23,13 +24,16 @@ from database import db
 from auth import get_current_user
 from models import User, ChatRequest, ChatResponse, ChatSession, Message, FileMetadata
 from storage import upload_file_to_gcs, delete_file_from_gcs, get_blob_content
-from chat import generate_chat_response
+from chat import generate_chat_response, close_gdc_prediction_client, validate_model_name
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await db.connect()
-    yield
-    await db.disconnect()
+    try:
+        yield
+    finally:
+        close_gdc_prediction_client()
+        await db.disconnect()
 
 app = FastAPI(lifespan=lifespan)
 
@@ -115,10 +119,14 @@ async def get_file_content(file_id: str, user: User = Depends(get_current_user))
     if row['user_id'] != user.id and not row['is_shared']:
         raise HTTPException(status_code=403, detail="Not authorized")
 
-    # Get content from GCS
+    # Get content from object storage without blocking the event loop
     try:
-        print(f"DEBUG: Reading file {file_id} from GCS path: {row['gcs_path']}")
-        content = get_blob_content(row['gcs_path'])
+        print(f"DEBUG: Reading file {file_id} from storage path: {row['gcs_path']}")
+        content = await asyncio.to_thread(get_blob_content, row['gcs_path'])
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         print(f"ERROR: Failed to read file {file_id}: {e}")
         raise HTTPException(status_code=500, detail="Error reading file")
@@ -148,6 +156,11 @@ async def get_chat_messages(chat_id: str, user: User = Depends(get_current_user)
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest, user: User = Depends(get_current_user)):
+    try:
+        validated_model = validate_model_name(req.model)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
     chat_id = req.chat_id
     
     # Create chat if new
@@ -178,7 +191,7 @@ async def chat(req: ChatRequest, user: User = Depends(get_current_user)):
         message=req.message,
         history=history,
         file_ids=req.file_ids,
-        model_name=req.model,
+        model_name=validated_model,
         only_use_sources=req.only_use_sources
     )
 

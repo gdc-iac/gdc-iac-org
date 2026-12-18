@@ -88,11 +88,11 @@ docker login ${INSTANCE_URL} --username ${ROBOT_NAME} --password ${ROBOT_SECRET}
 ```
 2. Tag and push the custom chatbot images:
 ```bash
-docker tag p10-frontend:latest harbor.shared-services.gdc.local/my-org/p10-frontend:latest
-docker push harbor.shared-services.gdc.local/my-org/p10-frontend:latest
+docker tag p10-frontend:latest harbor.shared-services.gdc.local/blueprint-images/p10-frontend:latest
+docker push harbor.shared-services.gdc.local/blueprint-images/p10-frontend:latest
 
-docker tag p10-backend:latest harbor.shared-services.gdc.local/my-org/p10-backend:latest
-docker push harbor.shared-services.gdc.local/my-org/p10-backend:latest
+docker tag p10-backend:latest harbor.shared-services.gdc.local/blueprint-images/p10-backend:latest
+docker push harbor.shared-services.gdc.local/blueprint-images/p10-backend:latest
 ```
 
 ### 1.2 Create Image Pull Secret
@@ -363,9 +363,9 @@ kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" create secret generic gemini-d
   -n my-gdc-project
 ```
 
-### 2.4 Configure Storage Service Account
+### 2.4 Configure Storage & Gemini Service Account
 
-Create a `ServiceAccount` and bind GDC storage roles to enable the backend to access uploaded documents:
+Create a `ProjectServiceAccount` and bind both the GDC Object Storage (`project-bucket-object-admin`) and Gemini inference (`ai-large-gemini-developer`) roles:
 
 ```yaml
 # Apply on Global API (`GLOBAL_API_KUBECONFIG`):
@@ -388,13 +388,30 @@ spec:
       name: gemini-gui-sa
       namespace: my-gdc-project
   roleRef:
-    apiGroup: iam.global.gdc.goog/v1
+    apiGroup: iam.global.gdc.goog
     kind: IAMRole
     name: project-bucket-object-admin
+---
+apiVersion: iam.global.gdc.goog/v1
+kind: IAMRoleBinding
+metadata:
+  name: gemini-gui-sa--ai-large-gemini-developer
+  namespace: my-gdc-project
+  labels:
+    iam.global.gdc.goog/iam-role-name: ai-large-gemini-developer
+spec:
+  subjects:
+    - kind: ServiceAccount
+      name: gemini-gui-sa
+      namespace: my-gdc-project
+  roleRef:
+    apiGroup: iam.global.gdc.goog
+    kind: IAMRole
+    name: ai-large-gemini-developer
 ```
-Save as `iam-binding.yaml` and apply:
+Save as `iam-binding.yaml` and apply on the Global API server, then export a service account key for `gemini-gui-sa` and create the `gemini-gui-sa-key` Secret on the User Cluster (`--from-file=service-account.json=./gemini-gui-sa-key.json`) so the backend can authenticate GDC-ag Gemini gRPC requests via `GOOGLE_APPLICATION_CREDENTIALS`:
 ```shell
-kubectl apply -f iam-binding.yaml -n my-gdc-project
+kubectl --kubeconfig="${GLOBAL_API_KUBECONFIG}" apply -f iam-binding.yaml -n my-gdc-project
 ```
 
 ---
@@ -435,7 +452,8 @@ spec:
           type: RuntimeDefault
       containers:
       - name: backend
-        image: harbor.shared-services.gdc.local/my-org/p10-backend:latest
+        image: harbor.shared-services.gdc.local/blueprint-images/p10-backend:latest
+        imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -448,22 +466,64 @@ spec:
         - name: PROJECT_ID
           value: "my-gdc-project"
         - name: INPUT_BUCKET
-          value: "gs://gemini-gui-files-my-gdc-project"
+          value: "s3://gemini-gui-files-my-gdc-project"
+        - name: S3_ENDPOINT
+          value: "https://objectstorage.gdc.goog"
+        - name: S3_REGION
+          value: "<YOUR_GDC_ZONE>" # e.g., us-virginia1-a
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: object-storage-key-std-sa-<HASH>
+              key: access-key-id
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: object-storage-key-std-sa-<HASH>
+              key: secret-access-key
+        - name: AWS_CA_BUNDLE
+          value: "/etc/gdc-certs/ca.crt"
+        - name: REQUESTS_CA_BUNDLE
+          value: "/etc/gdc-certs/ca.crt"
         - name: DATABASE_URL
           valueFrom:
             secretKeyRef:
               name: gemini-gui-db-credentials
               key: connection_string
-        - name: REGION
-          value: "us-central1"
+        - name: GEMINI_ENDPOINT
+          value: "<YOUR_GDC_GEMINI_ENDPOINT>" # e.g., vertexai-endpoint.org-1.gdc.local
+        - name: VERTEX_LOCATION
+          value: "<YOUR_GDC_ZONE>" # e.g., us-virginia1-a
         - name: GEMINI_MODEL
           value: "gemini-2.5-flash"
+        - name: GOOGLE_APPLICATION_CREDENTIALS
+          value: "/etc/gdc-auth/service-account.json"
         volumeMounts:
         - name: tmp
           mountPath: /tmp
+        - name: gdc-ca-bundle
+          mountPath: /etc/gdc-certs
+          readOnly: true
+        - name: gdc-gemini-auth
+          mountPath: /etc/gdc-auth
+          readOnly: true
       volumes:
       - name: tmp
         emptyDir: {}
+      - name: gdc-ca-bundle
+        secret:
+          secretName: gdc-root-ca
+          optional: true
+          items:
+          - key: ca.crt
+            path: ca.crt
+      - name: gdc-gemini-auth
+        secret:
+          secretName: gemini-gui-sa-key
+          optional: true
+          items:
+          - key: service-account.json
+            path: service-account.json
 ---
 apiVersion: v1
 kind: Service
@@ -502,7 +562,7 @@ spec:
           type: RuntimeDefault
       containers:
       - name: frontend
-        image: harbor.shared-services.gdc.local/my-org/p10-frontend:latest
+        image: harbor.shared-services.gdc.local/blueprint-images/p10-frontend:latest
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -680,7 +740,7 @@ spec:
 
 | Symptom | Root Cause | Resolution |
 | :--- | :--- | :--- |
-| `File Upload fails` | ServiceAccount lacks permissions to write objects to the GCS Bucket. | Verify that the `IAMRoleBinding` (`iam.global.gdc.goog/v1`) binds `project-bucket-object-admin` to `gemini-gui-sa`. |
+| `File Upload fails` | ServiceAccount lacks permissions or S3 credentials to write objects to the GDC Object Storage Bucket. | Verify that the `IAMRoleBinding` (`roleRef.apiGroup: iam.global.gdc.goog`) binds `project-bucket-object-admin` to `gemini-gui-sa`, and that the propagated `object-storage-key-std-sa-*` Secret and GDC Root CA (`AWS_CA_BUNDLE`) are wired into the backend Deployment. |
 | `Chat history fails to save` | Database connection string in `gemini-gui-db-credentials` is misconfigured. | Verify database host address and secret string formatting. |
 | `CORS errors in browser` | Browser tries to reach the API directly on port 8000 instead of route paths. | Verify HTTPRoute path rewrite rules are active and that frontend configuration uses `/api` base path. |
 

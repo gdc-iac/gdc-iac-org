@@ -76,7 +76,7 @@ async def generate_chat_response(
             filename = row['filename']
             gcs_path = row['gcs_path']
             try:
-                file_bytes = get_blob_content(gcs_path)
+                file_bytes = await asyncio.to_thread(get_blob_content, gcs_path)
                 text_content = file_bytes.decode("utf-8", errors="ignore")
                 file_context += f"\n--- Document: {filename} ---\n{text_content}\n--- End Document ---\n"
             except Exception as e:

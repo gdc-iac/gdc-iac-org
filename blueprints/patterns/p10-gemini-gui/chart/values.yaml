@@ -26,16 +26,62 @@ namespace: ""
 registry: ""
 
 # Control-plane execution gates:
-# - Stage 2 (2-resources) provisions Zonal databases/VMs via core charts/gdc-dbs & charts/gdc-vm,
-#   so gdc.enabled defaults to false for Stage 5 (5-workload-factory) User Cluster deployments.
-# - Set gdc.enabled=true only when deploying GDC CRDs directly from this wrapper chart to a Zonal context.
+# - Stage 1/2 Global API (`GLOBAL_API_KUBECONFIG`): set `gdc.enabled=true`, `gdc.global.enabled=true`, `gdc.zonal.enabled=false`, `apps.enabled=false`
+# - Stage 2 Zonal Management API (`MANAGEMENT_API_SERVER_KUBECONFIG`): set `gdc.enabled=true`, `gdc.global.enabled=false`, `gdc.zonal.enabled=true`, `apps.enabled=false`
+# - Stage 5 User Cluster (`USER_CLUSTER_KUBECONFIG`): default `gdc.enabled=false`, `apps.enabled=true`
 gdc:
   enabled: false
+  global:
+    enabled: true
+  zonal:
+    enabled: true
   db:
     base64EncodedPassword: "Q0hBTkdFX01FX0RCX0FETUlOX1BBU1NXT1JE"
+  bucket:
+    name: ""
+    storageClass: "Standard"
   failover:
     enabled: false # Day-2 manual failover trigger; must remain false during normal sync
 
 # User Cluster workload execution gate (Stage 5: 5-workload-factory)
 apps:
   enabled: true
+  imageTag: "latest"
+  imagePullPolicy: "IfNotPresent"
+  # Optional override for GDC-ag Fully Qualified Bucket Name (status.fullyQualifiedName).
+  # Defaults to "gemini-gui-files-<global.projectId>" when empty.
+  inputBucket: ""
+  # GDC-ag Native Object Storage S3 endpoint (e.g. "https://objectstorage.<zone>.<org>.<domain>").
+  # Leave "" on GCP Stepping-Stone for GCS Workload Identity.
+  s3Endpoint: ""
+  # Required when apps.s3Endpoint is set (e.g. "us-virginia1-a"). No default: real GDC zones are not named "zone1".
+  s3Region: ""
+  # Kubernetes Secret containing GDC Object Storage credentials (`access-key-id`, `secret-access-key`).
+  # Required when apps.s3Endpoint is set (use the propagated `object-storage-key-std-sa-<hash>` Secret for gemini-gui-sa).
+  s3CredentialsSecret: ""
+  # GDC Root CA bundle mounted for S3 (`AWS_CA_BUNDLE`), HTTPS (`REQUESTS_CA_BUNDLE`), and gRPC Gemini calls.
+  # Mounted only when apps.s3Endpoint or apps.geminiEndpoint is set; optional defaults to false when apps.s3Endpoint is set.
+  caBundle:
+    enabled: true
+    secretName: "gdc-root-ca"
+    certKey: "ca.crt"
+    mountPath: "/etc/gdc-certs"
+    optional: null
+  # GDC-ag Gemini PredictionService gRPC endpoint hostname (e.g. "vertexai-endpoint.org-1.gdc.local").
+  # Leave "" on GCP Stepping-Stone to use Vertex AI SDK with apps.vertexLocation (e.g. "us-central1").
+  geminiEndpoint: ""
+  # Explicit Vertex AI / Gemini zone or region (decoupled from s3Region; e.g. GDC zone "us-virginia1-a" or GCP region "us-central1").
+  vertexLocation: ""
+  geminiModel: "gemini-2.5-flash"
+  # Optional GDC-ag Gemini gRPC authentication credentials (paired with ai-large-gemini-developer IAMRoleBinding):
+  # - credentialsSecret: Secret containing the ProjectServiceAccount JSON key mounted at GOOGLE_APPLICATION_CREDENTIALS.
+  # - tokenSecret: optional Secret containing a pre-minted identity token injected as GEMINI_API_TOKEN.
+  # - audience: optional override for GDCH STS token audience (defaults to https://<geminiEndpoint-host>).
+  geminiAuth:
+    credentialsSecret: ""
+    credentialsKey: "service-account.json"
+    mountPath: "/etc/gdc-auth"
+    optional: true
+    tokenSecret: ""
+    tokenKey: "token"
+    audience: ""

@@ -37,7 +37,7 @@ spec:
       containers:
       - name: backend
         image: gemma-client-backend:latest
-        imagePullPolicy: Always
+        imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -63,16 +63,32 @@ spec:
         - name: PROJECT_ID
           value: "PROJECT_ID_PLACEHOLDER" # Placeholder
         - name: INPUT_BUCKET
-          value: "gs://INPUT_BUCKET_PLACEHOLDER" # Placeholder
+          value: "s3://INPUT_BUCKET_PLACEHOLDER" # Placeholder
+        - name: S3_ENDPOINT
+          value: "https://objectstorage.gdc.goog"
+        - name: S3_REGION
+          value: "GDC_ZONE_PLACEHOLDER" # Required: set to your GDC zone (e.g., us-virginia1-a)
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: object-storage-key-std-sa-placeholder # Replace with propagated object-storage-key-std-sa-<hash> Secret
+              key: access-key-id
+              optional: true
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: object-storage-key-std-sa-placeholder # Replace with propagated object-storage-key-std-sa-<hash> Secret
+              key: secret-access-key
+              optional: true
+        - name: AWS_CA_BUNDLE
+          value: "/etc/gdc-certs/ca.crt"
+        - name: REQUESTS_CA_BUNDLE
+          value: "/etc/gdc-certs/ca.crt"
         - name: DATABASE_URL
           valueFrom:
             secretKeyRef:
               name: gemma-client-db-credentials
               key: connection_string
-        - name: REGION
-          value: "us-central1"
-        # - name: GEMINI_ENDPOINT
-        #   value: "us-central1-aiplatform.googleapis.com" # Uncomment to override
         - name: GEMMA_MODEL
           value: "gemma4:26b"
         - name: GATEWAY_URL
@@ -83,12 +99,22 @@ spec:
         - name: db-ca
           mountPath: /etc/db-tls
           readOnly: true
+        - name: gdc-ca-bundle
+          mountPath: /etc/gdc-certs
+          readOnly: true
       volumes:
       - name: tmp
         emptyDir: {}
       - name: db-ca
         secret:
           secretName: gemma-client-db-credentials
+          optional: true
+          items:
+          - key: ca.crt
+            path: ca.crt
+      - name: gdc-ca-bundle
+        secret:
+          secretName: gdc-root-ca
           optional: true
           items:
           - key: ca.crt
