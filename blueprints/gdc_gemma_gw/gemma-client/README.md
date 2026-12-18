@@ -213,8 +213,9 @@ DB_HOST="${DB_URL%:5432}"
 kubectl --kubeconfig="${ZONE_KUBECONFIG}" get secret dbs-certificates \
   -n "${PROJECT_ID}" -o jsonpath="{.data['dbs-pg-cert-gemma-client-db']}" | base64 -d > gemma-client-db-ca.crt
 
-# 3. Create Connection Secret (including TLS CA certificate) on the User Cluster
-kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" create secret generic gemma-client-db-credentials \
+# 3. Create Connection Secret (including TLS CA certificate) on the Standard Cluster
+# Obtain credentials with: gdcloud clusters get-credentials <CLUSTER> --standard --project="${PROJECT_ID}"
+kubectl --kubeconfig="${STANDARD_CLUSTER_KUBECONFIG}" create secret generic gemma-client-db-credentials \
   --namespace="${PROJECT_ID}" \
   --from-file=ca.crt=./gemma-client-db-ca.crt \
   --from-literal=connection_string="postgresql://dbsadmin:${DB_ADMIN_PASSWORD}@${DB_HOST}:5432/postgres?sslmode=verify-ca&sslrootcert=/etc/db-tls/ca.crt"
@@ -287,7 +288,7 @@ kubectl apply -f manifests/gdc/apps/frontend.yaml
 
 **Option B: GitOps**
 
-Sync the `manifests/apps/` directory to your User Cluster using Argo CD or Flux.
+Sync the `manifests/gdc/apps/` directory to your standard cluster using Argo CD, Flux, or GitLab CI / Helmfile.
 
 ## Testing
 
@@ -469,10 +470,11 @@ Once transferred to your secure GDC environment, you must unpack and deploy the 
 
 All Gemma Gateway and Gemma Client components include standardized Helm charts (`blueprints/ollama-gke`, `blueprints/vllm-gke`, `standalone/chart`, and `gemma-client/chart`) compatible with the `gdc-iac-org` layered Helmfile orchestration (`foundations/releases/5-workload-factory`).
 - **Zonal Managed Databases (`Stage 2: 2-resources`)**: Provisioned via core `charts/gdc-dbs` (`gdc.enabled: false` by default in `gemma-client/chart`).
-- **User Cluster Workloads (`Stage 5: 5-workload-factory`)**: Deployed via Helmfile or `helm upgrade --install` with `apps.enabled: true`. Pass `apps.s3Endpoint` (your GDC Object Storage S3 endpoint), `apps.s3Region` (your GDC zone), and `apps.s3CredentialsSecret` (`object-storage-key-std-sa-<SA_HASH>`) explicitly:
+- **Standard Cluster Workloads (`Stage 5: 5-workload-factory`)**: Deployed to a project-scoped GDC-ag standard cluster via Helmfile or `helm upgrade --install` with `apps.enabled: true`. `HTTPRoute` rendering is opt-in (`apps.httpRoute.enabled: false` by default; enable only after installing a customer-managed Gateway API controller). Pass `apps.s3Endpoint` (your GDC Object Storage S3 endpoint), `apps.s3Region` (your GDC zone), and `apps.s3CredentialsSecret` (`object-storage-key-std-sa-<SA_HASH>`) explicitly:
 
 ```bash
 helm upgrade --install gemma-client ./blueprints/gdc_gemma_gw/gemma-client/chart \
+  --kubeconfig "${STANDARD_CLUSTER_KUBECONFIG}" \
   --namespace my-gdc-project \
   --set global.projectId=my-gdc-project \
   --set global.namespace=my-gdc-project \

@@ -20,26 +20,23 @@ Deploying the full **Gemma 4 Dedicated Inference Gateway** stack in production G
 > **GCP Staging & Sandbox Emulation Note:**
 > If you are testing or validating this entire serving setup inside a GCP GKE development sandbox rather than a live air-gapped GDC production rack, refer to the **[GCP Quickstart Guide](../tutorials/quickstart_on_GCP.md)**. The guide contains the exact commands to provision the GKE GPU cluster, configure symmetrical node labels (`app=vllm-26b`, `app=vllm-31b`, `app=client`), and deploy PostgreSQL database emulation (`statefulset-postgres.yaml`).
 
-### 1. Target GDC Shared Platform/System Cluster
-* **Why?** GPU hardware cores (NVIDIA H100/A100) are the most restricted resource inside air-gapped environments. Deploying dynamic model engines inside individual Tenant/User clusters strands valuable GPU memory and causes cold-starts.
-* **Constraint**: The gateway and model backends **must** be deployed in a central **Shared Cluster** (System or Platform Namespace). It operates as a central platform utility time-sharing dynamic resources across multiple client namespaces.
-* **API Configuration**: The shared cluster and its GPU-enabled node pools are provisioned in the GDC management cluster namespace using the GDC cluster API (`cluster.gdc.goog/v1`).
-  
-  **Example: GPU NodePool Resource (`vllm-gpu-nodepool.yaml`)**
+### 1. Target GDC Standard Cluster (Project-Scoped Only)
+* **Constraint**: This blueprint targets **project-scoped GDC-ag standard clusters only** (zonal `cluster.gdc.goog/v1` `Cluster` in `<your-project-id>`). Shared clusters (organization-scoped clusters in `platform`) are not supported because standard clusters provide control over custom namespaces, CRDs, `ClusterRole`s, and customer-managed L7 controllers (Envoy Gateway, Envoy Agent Router, `InferencePool`).
+* **Minimum Version**: GPU node pools on standard clusters are officially supported starting in **GDC air-gapped `1.16.2-hf1`** (MIG partitioning schemes are not automatically reconciled on standard clusters, and full physical GPUs are allocated).
+* **API Configuration**: Declare GPU node pools inline under `spec.nodePools` on your project-scoped `Cluster` resource on the zonal management API server (not a separate `NodePool` CR):
+
+  **Example: GPU Node Pool inside `Cluster` (`standard-cluster.yaml`)**
   ```yaml
-  apiVersion: cluster.gdc.goog/v1
-  kind: NodePool
-  metadata:
-    name: vllm-gpu-nodepool
-    namespace: <your-project-id>
+  # Excerpt inside apiVersion: cluster.gdc.goog/v1, kind: Cluster, namespace: <your-project-id>
   spec:
-    clusterName: shared-platform-cluster
-    nodeCount: 2
-    machineType: a3-highgpu-1g-gdc  # GDC H100/A100-enabled hardware type
-    taints:
-    - key: nvidia.com/gpu
-      value: "present"
-      effect: NoSchedule
+    nodePools:
+    - name: vllm-gpu-nodepool
+      machineTypeName: a3-highgpu-1g-gdc  # GDC H100/A100-enabled hardware type
+      nodeCount: 2
+      taints:
+      - key: nvidia.com/gpu
+        value: "present"
+        effect: NoSchedule
   ```
 
 ### 2. GDC Database Services (PostgreSQL)
@@ -92,7 +89,7 @@ Deploying the full **Gemma 4 Dedicated Inference Gateway** stack in production G
      kubectl --kubeconfig="${ZONE_KUBECONFIG}" get secret dbs-certificates \
        -n <your-project-id> -o jsonpath="{.data['dbs-pg-cert-gemma-client-db']}" | base64 -d > gemma-client-db-ca.crt
 
-     kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" create secret generic gemma-client-db-credentials \
+     kubectl --kubeconfig="${STANDARD_CLUSTER_KUBECONFIG}" create secret generic gemma-client-db-credentials \
        --namespace=<your-project-id> \
        --from-file=ca.crt=./gemma-client-db-ca.crt \
        --from-literal=connection_string="postgresql://dbsadmin:<DBSADMIN_PASSWORD>@${DB_HOST}:5432/postgres?sslmode=verify-ca&sslrootcert=/etc/db-tls/ca.crt"
@@ -441,15 +438,15 @@ This section explains how applications running in different project namespaces a
 
 ### 4.1. Cross-Namespace Network Routing
 
-Depending on whether the client application is deployed in the **same GKE cluster** (different project namespaces) or an **entirely different GKE user cluster** within the GDC organization, configure network connectivity accordingly:
+Depending on whether the client application runs in the **same standard cluster** (different namespaces) or a **separate standard cluster / project** within the GDC organization, configure network connectivity accordingly:
 
-#### Pathway A: Same-Cluster Service Sharing (KubeDNS)
-Workloads running in different namespaces within the same GKE cluster can directly address the Inference Gateway via its internal Kubernetes cluster-DNS domain:
+#### Pathway A: Same Standard Cluster (KubeDNS)
+Workloads running in different namespaces within the same standard cluster can directly address the Inference Gateway via internal Kubernetes DNS:
 `http://gemma-gateway.gemma-inference.svc.cluster.local/v1`
 
-Because GDC namespaces are isolated by default, the operator must apply a `NetworkPolicy` inside the serving namespace (`gemma-inference`) to explicitly authorize incoming traffic from your tenant projects.
+Apply a standard Kubernetes `NetworkPolicy` inside the serving namespace (`gemma-inference`) to authorize incoming traffic from caller namespaces. Note that GDC network policies evaluate additively: `NetworkPolicy` `Allow` rules isolate intra-cluster pods and namespaces only after removing or replacing the default `base-policy-allow-intra-project-traffic` policy, or adding explicit `Deny` `ProjectNetworkPolicy` rules:
 
-**Example: Cross-Project NetworkPolicy (`gateway-allow-ingress.yaml`)**
+**Example: Intra-Cluster NetworkPolicy (`gateway-allow-ingress.yaml`)**
 ```yaml
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -466,38 +463,37 @@ spec:
   - from:
     - namespaceSelector:
         matchLabels:
-          kubernetes.io/metadata.name: <your-tenant-project-namespace>
+          kubernetes.io/metadata.name: <your-caller-namespace>
     ports:
     - protocol: TCP
-      port: 80
+      port: 8080
 ```
 
-##### Pathway B: Cross-Cluster/Tenant Project Sharing (Gateway API)
-If the client application resides in a completely separate GKE cluster or tenant project, it cannot use cluster-local DNS. Instead, the gateway must be exposed via standard Kubernetes Gateway API resources (`Gateway`, `HTTPRoute`).
+##### Pathway B: Cross-Cluster / Cross-Project Access (Zonal ILB or Customer-Managed Gateway API)
+If the client application resides in a separate standard cluster or project, it cannot use cluster-local DNS. On standard clusters, Kubernetes `Service` (`type: LoadBalancer`) is the only supported GDC load balancer mechanism (zonal only), and no managed L7 Gateway controller is pre-installed.
 
-1. **Deploy the GDC Platform Gateway (Load Balancer):**
-   If not already provisioned by platform operators, deploy the `Gateway` resource bound to the platform `GatewayClass` representing the hardware load balancer:
-
+1. **Zonal Internal Load Balancer (L4, `standalone/manifests/03-gateway-ilb-service.yaml`):**
    ```yaml
-   # 02-gateway-loadbalancer.yaml
-   apiVersion: gateway.networking.k8s.io/v1
-   kind: Gateway
+   apiVersion: v1
+   kind: Service
    metadata:
-     name: gdc-platform-gateway
+     name: gemma-gateway-ilb
      namespace: gemma-inference
+     annotations:
+       networking.gke.io/load-balancer-type: internal
    spec:
-     gatewayClassName: gdc-platform-gateway # Native GDC hardware load balancer class
-     listeners:
-     - name: http
-       protocol: HTTP
-       port: 80
-       allowedRoutes:
-         namespaces:
-           from: All
+     type: LoadBalancer
+     ports:
+     - port: 80
+       protocol: TCP
+       targetPort: 8080
+     selector:
+       app: gemma-gateway
    ```
+   Pair this with a `ProjectNetworkPolicy` on the zonal management API server authorizing caller projects (or client `ipBlocks` if exposing via ELB without the `internal` annotation, because ELB uses Direct Server Return).
 
-2. **Deploy the HTTPRoute (`02-gateway-httproute.yaml`):**
-   Expose the gateway by binding an `HTTPRoute` mapping rule to the programmed gateway:
+2. **Optional Customer-Managed L7 Gateway API (`02-gateway-httproute.yaml`):**
+   If you have installed a customer-managed Gateway API controller (such as Envoy Gateway) backed by a standard-cluster `LoadBalancer` Service, bind an `HTTPRoute` to your `Gateway` (or enable `apps.httpRoute.enabled=true` in `standalone/chart`):
 
    ```yaml
    apiVersion: gateway.networking.k8s.io/v1
@@ -509,10 +505,10 @@ If the client application resides in a completely separate GKE cluster or tenant
      parentRefs:
      - group: gateway.networking.k8s.io
        kind: Gateway
-       name: gdc-platform-gateway
-       namespace: gemma-inference # References shared platform gateway
+       name: envoy-gateway # Replace with your customer-managed Gateway name
+       namespace: gemma-inference
      hostnames:
-     - "gemma-gateway.shared-services.gdc.local"
+     - "gemma-gateway.gdc.local"
      rules:
      - matches:
        - path:
@@ -522,7 +518,7 @@ If the client application resides in a completely separate GKE cluster or tenant
        - name: gemma-gateway
          port: 80
    ```
-Once applied, external projects can resolve the FQDN `http://gemma-gateway.shared-services.gdc.local/v1` inside the private GDC network.
+Once applied and registered in private DNS, caller projects can resolve `http://gemma-gateway.gdc.local/v1` (or the ILB VIP) inside the private GDC network.
 
 ---
 

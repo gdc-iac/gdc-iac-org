@@ -26,10 +26,10 @@ This guide outlines how to transition the P6 Resilient RAG Agent and Gemma Clien
     *   `user`
 4.  **Create Users:** Assign roles to users.
 
-### GDC Ingress & Gateway Configuration (Gateway API Standard)
-> [!WARNING]
-> **CRITICAL GDC COMPLIANCE REQUIREMENT:**
-> The legacy Nginx Ingress Controller standard (`networking.k8s.io/v1 Ingress`) is **RETIRING** from GDC production racks. Physical environments utilize the modern **Kubernetes Gateway API** standard (`gateway.networking.k8s.io/v1`). You must expose Keycloak in production using an `HTTPRoute` resource mapped to the shared platform gateway:
+### GDC Standard Cluster Ingress & Gateway Configuration (Gateway API)
+> [!NOTE]
+> **Standard Cluster Requirement:**
+> GDC-ag standard clusters do not ship a pre-installed managed L7 Gateway API controller. Install a customer-managed Gateway API controller (such as Envoy Gateway or NGINX Gateway Fabric) backed by a standard-cluster `Service` (`type: LoadBalancer`), then expose Keycloak using an `HTTPRoute` pointing at your `Gateway`:
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -41,8 +41,8 @@ spec:
   parentRefs:
   - group: gateway.networking.k8s.io
     kind: Gateway
-    name: gdc-platform-gateway
-    namespace: gemma-inference # References shared platform gateway
+    name: envoy-gateway # Replace with your customer-managed Gateway name
+    namespace: gemma-inference
   hostnames:
   - "app.gdc.local" # Production enterprise FQDN domain target
   rules:
@@ -315,10 +315,10 @@ To maintain operational compliance, you must separate the emulated staging sandb
 
 | Operational Dimension | GCP GKE Staging Sandbox VM (Cloud Workstations) | GDC Air-Gapped Physical Production Racks |
 | :--- | :--- | :--- |
-| **Unified Exposure Gateway** | **GKE Gateway API (`gdc-platform-gateway`)** via L4 TCP Bridge (`gdc-gateway-tunnel`) | Platform **Hardware Load Balancers & Ingress Controller Gateway** |
-| **Exposure Entry Port** | Port-forwarded unified preview port **Port `8081`** | Native HTTPS **Port `443`** (SSL/TLS terminated natively at platform entry) |
+| **Unified Exposure Gateway** | **GKE Gateway API (`gdc-platform-gateway`)** via L4 TCP Bridge (`gdc-gateway-tunnel`) | Customer-managed **L7 Gateway API controller** (e.g. Envoy Gateway) backed by a standard-cluster `Service` (`type: LoadBalancer`) |
+| **Exposure Entry Port** | Port-forwarded unified preview port **Port `8081`** | Native HTTPS **Port `443`** (TLS terminated at the customer-managed Gateway) |
 | **Domain Host Target** | Dynamic browser subdomain mapping (`8081-w-...cloudworkstations.dev`) | Secure, Unified Enterprise Domain FQDN (e.g. `https://app.gdc.local`) |
-| **K8s API Standard** | **Kubernetes Gateway API** (`gateway.networking.k8s.io/v1`, `gke-l7-rilb`) | GDC standard: **Kubernetes Gateway API** (`gateway.networking.k8s.io/v1`) |
+| **K8s API Standard** | **Kubernetes Gateway API** (`gateway.networking.k8s.io/v1`, `gke-l7-rilb`) | Customer-managed **Kubernetes Gateway API** (`gateway.networking.k8s.io/v1`) or zonal L4 `Service` (`type: LoadBalancer`) |
 | **Dynamic Key Resolution** | Internal KubeDNS lookup mapping on sandbox namespace | Hardened service-to-service routing utilizing GDC internal DNS |
 
 ---
@@ -350,8 +350,8 @@ To maintain operational compliance, you must separate the emulated staging sandb
 
 When migrating your tested OIDC architecture into actual production deployment on physical GDC Air-Gapped rack hardware, you must harden four critical boundaries:
 
-### 1. Transition to Kubernetes Gateway API
-Do not deploy the Nginx sidecar proxy container inside GDC production. Expose Keycloak, RAG backend services, and static UI bundles using the GDC-ag dynamic Gateway API standard:
+### 1. Transition to Customer-Managed Kubernetes Gateway API
+Do not deploy the staging Nginx sidecar proxy container inside GDC production. On a GDC-ag standard cluster, expose Keycloak, RAG backend services, and static UI bundles through a customer-managed Gateway API controller (such as Envoy Gateway) backed by a standard-cluster `Service` (`type: LoadBalancer`):
 
 ```yaml
 # production-gateway-routing.yaml
@@ -366,8 +366,8 @@ spec:
   parentRefs:
   - group: gateway.networking.k8s.io
     kind: Gateway
-    name: gdc-platform-gateway
-    namespace: gemma-inference # References shared platform gateway
+    name: envoy-gateway # Replace with your customer-managed Gateway name
+    namespace: gemma-inference
   hostnames:
   - "app.gdc.local" # Production enterprise FQDN target
   rules:

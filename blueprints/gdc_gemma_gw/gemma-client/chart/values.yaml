@@ -28,7 +28,7 @@ registry: ""
 # Control-plane execution gates:
 # - Stage 1/2 Global API (`GLOBAL_API_KUBECONFIG`): set `gdc.enabled=true`, `gdc.global.enabled=true`, `gdc.zonal.enabled=false`, `apps.enabled=false`
 # - Stage 2 Zonal Management API (`MANAGEMENT_API_SERVER_KUBECONFIG`): set `gdc.enabled=true`, `gdc.global.enabled=false`, `gdc.zonal.enabled=true`, `apps.enabled=false`
-# - Stage 5 User Cluster (`USER_CLUSTER_KUBECONFIG`): default `gdc.enabled=false`, `apps.enabled=true`
+# - Stage 5 Standard Cluster (`STANDARD_CLUSTER_KUBECONFIG`): default `gdc.enabled=false`, `apps.enabled=true`
 gdc:
   enabled: false
   global:
@@ -40,7 +40,7 @@ gdc:
   failover:
     enabled: false # Day-2 manual failover trigger; must remain false during normal sync
 
-# User Cluster workload execution gate (Stage 5: 5-workload-factory)
+# Standard Cluster workload execution gate (Stage 5: 5-workload-factory; project-scoped clusters only)
 apps:
   enabled: true
   imageTag: "latest"
@@ -66,6 +66,25 @@ apps:
   enableOidc: "true"
   keycloakUrl: "http://keycloak-svc:8080/auth/realms/gdc-rag-realm"
   gatewayUrl: "http://gemma-gateway/v1"
-  # Optional hostname override for cross-cluster-gateway-ingress (defaults to gemma-gateway.shared-services.gdc.local).
-  ingressHost: ""
   hostnames: []
+  # Frontend Kubernetes Service exposure (standard clusters configure L4 ILB/ELB via Service type=LoadBalancer).
+  # For zonal ILB, set type: "LoadBalancer" and internal: true
+  # (which emits networking.gke.io/load-balancer-type: internal).
+  frontendService:
+    type: "ClusterIP"
+    port: 80
+    internal: false
+    annotations: {}
+  # Intra-cluster Kubernetes NetworkPolicy for standard clusters.
+  # Cross-project and org-external traffic is controlled separately via ProjectNetworkPolicy on the zonal API server.
+  networkPolicy:
+    enabled: true
+    allowedNamespaces: [] # Additional same-cluster namespaces permitted to reach app=gemma-gateway on TCP 8080
+    allowedCidrs: []      # Optional CIDRs (e.g. customer-managed ingress or load balancer CIDR)
+  # Optional Gateway API HTTPRoute. Standard clusters do not ship a managed L7 Gateway controller;
+  # enable only when a customer-managed controller (e.g. Envoy Gateway) is installed in the cluster.
+  httpRoute:
+    enabled: false
+    gatewayName: ""      # Required when httpRoute.enabled is true (e.g. "envoy-gateway")
+    gatewayNamespace: "" # Defaults to the release namespace when empty
+    hostnames: []        # Falls back to apps.hostnames when empty

@@ -1,3 +1,7 @@
+# Optional Gateway API HTTPRoute for GDC-ag standard clusters.
+# Standard clusters do not ship a managed L7 Gateway controller. Apply this manifest only
+# after installing a customer-managed controller (for example, Envoy Gateway) and replace
+# `envoy-gateway` and `gemma-gateway.gdc.local` with your Gateway name and private DNS host.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -9,10 +13,10 @@ spec:
   parentRefs:
   - group: gateway.networking.k8s.io
     kind: Gateway
-    name: gdc-platform-gateway
-    namespace: gemma-inference
+    name: envoy-gateway # Replace with your customer-managed Gateway name
+    namespace: gemma-inference # Replace if your Gateway runs in another namespace
   hostnames:
-  - "gemma-gateway.shared-services.gdc.local"
+  - "gemma-gateway.gdc.local"
   rules:
   - matches:
     - path:

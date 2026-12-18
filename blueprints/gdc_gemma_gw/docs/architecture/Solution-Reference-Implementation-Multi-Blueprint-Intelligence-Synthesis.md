@@ -62,7 +62,7 @@ This multi-blueprint solution integrates five foundational GDC patterns into an 
                                                  ▼
   ┌─────────────────────────────────────────────────────────────────────────────────────────────┐
   │ [PATTERN 10 & 12] Joint Intelligence & Readiness Console (gemma-client + Keycloak)          │
-  │ • GDC Kubernetes Gateway API (gdc-shared-gateway / HTTPRoute)                             │
+  │ • Customer-Managed L7 Gateway API (envoy-gateway / HTTPRoute) or Zonal ILB                │
   │ • Enterprise OIDC Authentication & RBAC (Analyst vs Commander Personas)                     │
   │ • Unified Pane: Live Kafka Feeds, All-Source RAG Synthesis, Read-Only SQL Audit             │
   └─────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -90,13 +90,13 @@ The solution supports two interchangeable backend engines. Because the **Gemma I
 | Dimension | Connected Staging Workstation (GKE) | GDC Air-Gapped Production Rack |
 | :--- | :--- | :--- |
 | **Inference Engine** | Ollama (Demo / Testing) | **vLLM Distributed Serving Engine** (or Ollama for lightweight clusters) |
-| **Ingress & Networking** | Kubernetes Gateway API (`gdc-platform-gateway` + `HTTPRoute` via `service/gdc-gateway-tunnel`) | Kubernetes Gateway API standard (`gateway.networking.k8s.io/v1`) via Envoy L7 Load Balancer with mutual TLS. |
+| **Ingress & Networking** | Kubernetes Gateway API (`gdc-platform-gateway` + `HTTPRoute` via `service/gdc-gateway-tunnel`) | Zonal L4 `Service` (`type: LoadBalancer` with `networking.gke.io/load-balancer-type: internal` for ILB) and optional customer-managed L7 Gateway API controller (e.g. Envoy Gateway) on a standard cluster. |
 | **Object Storage** | Google Cloud Storage (GCS) with Workload Identity | GDC Native Object Storage Bucket (S3-compatible API with internal IAM credentials). |
 | **Database Tier** | Ephemeral `pgvector/pgvector:pg16` StatefulSet | GDC Database Service (Managed PostgreSQL High Availability cluster across fault domains). |
 | **Identity Provider** | Keycloak staging with in-memory H2 dev database | Keycloak clustered deployment backed by GDC Managed PostgreSQL, federated with corporate Active Directory / LDAP. |
 | **Inference Hardware** | 1x NVIDIA L4 GPU with CPU layer offloading | Multi-node NVIDIA A100/H100 GPU pools (`gpu-moe` and `gpu-dense` node pools). |
 | **Image Distribution** | Google Artifact Registry (`${REGION}-docker.pkg.dev`) | Air-gapped Harbor Registry (`harbor.gdc.local/library/`) with image signature verification. |
-| **Deployment Standard**| Direct `kubectl apply` execution | GitOps declarative management via GDC Config Sync (`RepoSync` / `RootSync`). |
+| **Deployment Standard**| Direct `kubectl apply` execution | GitOps declarative management via self-managed **Argo CD**, **Flux**, or GitLab CI / Helmfile (Config Sync is not applicable on GDC-ag). |
 
 ---
 
@@ -230,30 +230,27 @@ spec:
   # namespaces/intel-operations/aeadKeys/intel-key
 ```
 
-#### 3. Provision GDC Dedicated GPU NodePools (Required for Option B: vLLM)
-In production GDC air-gapped environments, NVIDIA A100/H100 GPU pools are provisioned in the shared platform cluster:
+#### 3. Provision GDC Standard Cluster GPU Node Pools (Required for Option B: vLLM)
+This blueprint targets **project-scoped standard clusters only** (GPU node pools require GDC-ag `1.16.2-hf1` or later; shared clusters are not supported). Declare GPU node pools inline under `spec.nodePools` on the `cluster.gdc.goog/v1` `Cluster` resource in your project namespace on the zonal management API server:
 
 ```yaml
-apiVersion: cluster.gdc.goog/v1
-kind: NodePool
-metadata:
-  name: vllm-gpu-nodepool
-  namespace: intel-operations
+# Excerpt inside Cluster (apiVersion: cluster.gdc.goog/v1, kind: Cluster, namespace: intel-operations)
 spec:
-  clusterName: shared-platform-cluster
-  nodeCount: 2
-  machineType: a3-highgpu-1g-gdc  # GDC A100/H100 hardware type
-  taints:
-  - key: nvidia.com/gpu
-    value: "present"
-    effect: NoSchedule
+  nodePools:
+  - name: vllm-gpu-nodepool
+    machineTypeName: a3-highgpu-1g-gdc  # GDC H100/A100-enabled hardware type
+    nodeCount: 2
+    taints:
+    - key: nvidia.com/gpu
+      value: "present"
+      effect: NoSchedule
 ```
 
 ---
 
-### **Phase 4: Expose Unified Services via Kubernetes Gateway API**
+### **Phase 4: Expose Unified Services via Customer-Managed Kubernetes Gateway API**
 
-In GDC production, the NGINX staging proxy is replaced by the standard **Kubernetes Gateway API** (`HTTPRoute`) bound to the platform's Envoy Gateway:
+Standard clusters do not pre-install a managed L7 Gateway controller. In GDC production, install a customer-managed Gateway API controller (such as Envoy Gateway) backed by a standard-cluster `Service` (`type: LoadBalancer`), then bind an `HTTPRoute` to your `Gateway`:
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -263,8 +260,8 @@ metadata:
   namespace: intel-operations
 spec:
   parentRefs:
-  - name: gdc-shared-gateway
-    namespace: gdc-system
+  - name: envoy-gateway # Replace with your customer-managed Gateway name
+    namespace: intel-operations
   hostnames:
   - "intel-console.gdc.local"
   rules:
@@ -346,24 +343,28 @@ env:
     value: "http://vllm-gemma-31b:8000/v1"
 ```
 
-#### 3. Deploy Multi-Blueprint Workloads via GitOps (Config Sync)
-Declare the multi-blueprint deployment in your internal GitLab repository under `manifests/intel-operations/`. Config Sync's `RepoSync` controller will continuously reconcile the desired cluster state:
+#### 3. Deploy Multi-Blueprint Workloads via GitOps (Argo CD / Flux / Helmfile)
+Standard clusters support self-managed GitOps controllers such as **Argo CD** or **Flux** (as well as GitLab CI / Helmfile). Declare the multi-blueprint deployment in your internal GitLab repository under `manifests/intel-operations/` and reconcile it with an Argo CD `Application` (or equivalent Flux `Kustomization`):
 
 ```yaml
-apiVersion: configsync.gke.io/v1beta1
-kind: RepoSync
+apiVersion: argoproj.io/v1alpha1
+kind: Application
 metadata:
   name: intel-operations-sync
-  namespace: intel-operations
+  namespace: argocd
 spec:
-  sourceType: git
-  git:
-    repo: "https://gitlab.gdc.local/mission-ops/gdc-blueprints.git"
-    branch: "main"
-    dir: "manifests/intel-operations"
-    auth: token
-    secretRef:
-      name: git-creds
+  project: default
+  source:
+    repoURL: "https://gitlab.gdc.local/mission-ops/gdc-blueprints.git"
+    targetRevision: "main"
+    path: "manifests/intel-operations"
+  destination:
+    server: "https://kubernetes.default.svc"
+    namespace: intel-operations
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
 ```
 
 ---

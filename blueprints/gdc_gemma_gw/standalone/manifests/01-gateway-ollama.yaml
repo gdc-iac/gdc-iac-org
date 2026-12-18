@@ -67,6 +67,8 @@ metadata:
   name: gemma-gateway
   namespace: gemma-inference
 spec:
+  # Standard clusters support L4 load balancing via Service type=LoadBalancer (zonal only).
+  # Keep ClusterIP for same-cluster callers, or see 03-gateway-ilb-service.yaml for zonal ILB exposure.
   type: ClusterIP
   ports:
   - port: 80

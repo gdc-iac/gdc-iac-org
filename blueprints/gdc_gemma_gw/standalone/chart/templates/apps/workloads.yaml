@@ -15,6 +15,9 @@
 */ -}}
 {{- if .Values.apps.enabled }}
 {{- $registry := .Values.registry | default .Values.global.registry -}}
+{{- $svc := .Values.apps.service | default dict -}}
+{{- $svcPort := $svc.port | default 80 -}}
+{{- $releaseNs := include "gemma-standalone.namespace" . -}}
 {{- if .Values.apps.createNamespace }}
 apiVersion: v1
 kind: Namespace
@@ -128,33 +131,46 @@ apiVersion: v1
 kind: Service
 metadata:
   name: gemma-gateway
-  namespace: {{ include "gemma-standalone.namespace" . }}
+  namespace: {{ $releaseNs }}
   labels:
     {{- include "gemma-standalone.labels" . | nindent 4 }}
+  {{- if or $svc.internal $svc.annotations }}
+  annotations:
+    {{- if $svc.internal }}
+    networking.gke.io/load-balancer-type: internal
+    {{- end }}
+    {{- with $svc.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
 spec:
-  type: ClusterIP
+  type: {{ $svc.type | default "ClusterIP" }}
   ports:
-  - port: 80
+  - port: {{ $svcPort }}
     targetPort: 8080
   selector:
     app: gemma-gateway
+{{- if and .Values.apps.httpRoute .Values.apps.httpRoute.enabled }}
+{{- $gwName := required "apps.httpRoute.gatewayName is required when apps.httpRoute.enabled is true" .Values.apps.httpRoute.gatewayName }}
+{{- $gwNamespace := .Values.apps.httpRoute.gatewayNamespace | default $releaseNs }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: gemma-gateway-route
-  namespace: {{ include "gemma-standalone.namespace" . }}
+  namespace: {{ $releaseNs }}
   labels:
     {{- include "gemma-standalone.labels" . | nindent 4 }}
 spec:
   parentRefs:
   - group: gateway.networking.k8s.io
     kind: Gateway
-    name: gdc-platform-gateway
-    namespace: gemma-inference
+    name: {{ $gwName | quote }}
+    namespace: {{ $gwNamespace | quote }}
+  {{- with .Values.apps.httpRoute.hostnames }}
   hostnames:
-  - ai-gateway.gdc.local
-  - gemma-gateway.shared-services.gdc.local
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   rules:
   - matches:
     - path:
@@ -162,5 +178,6 @@ spec:
         value: /
     backendRefs:
     - name: gemma-gateway
-      port: 80
+      port: {{ $svcPort }}
+{{- end }}
 {{- end }}

@@ -10,15 +10,15 @@ This document provides step-by-step instructions for deploying and configuring t
 
 ## **Architecture**
 
-The architecture consists of a multi-replica **Gemma 4 Gateway Proxy (`gemma-gateway`)** deployment exposed via standard **Kubernetes Gateway API** resources (`Gateway`, `HTTPRoute`) bound to a platform-configured `GatewayClass` (`gdc-platform-gateway`). The proxy authenticates callers via **Keycloak OIDC (`GCPS-12`)** or API keys, classifies prompt complexity on the isolated user turn, normalizes payloads, and routes `/v1/chat/completions` requests either through the **Envoy AI Gateway & Gateway API Inference Extension (`gemma-envoy-inference-pool`)** for per-user token rate limiting and KV-cache-aware Endpoint Picker (`epp`) pod scoring, or directly over internal KubeDNS to the underlying **vLLM** (production) or **Ollama** (sandbox) serving engines running on NVIDIA H200, H100, or A100 GPU node pools.
+The architecture consists of a multi-replica **Gemma 4 Gateway Proxy (`gemma-gateway`)** deployment running in a project-scoped **GDC-ag standard cluster** (shared clusters are not supported). Expose `gemma-gateway` either via a zonal L4 **Internal Load Balancer (`Service` `type: LoadBalancer` with `networking.gke.io/load-balancer-type: internal`)** or via an optional **customer-managed Kubernetes Gateway API controller** (such as Envoy Gateway or NGINX Gateway Fabric) backed by a standard-cluster `LoadBalancer` Service. The proxy authenticates callers via **Keycloak OIDC (`GCPS-12`)** or API keys, classifies prompt complexity on the isolated user turn, normalizes payloads, and routes `/v1/chat/completions` requests either through the **Envoy AI Gateway & Gateway API Inference Extension (`gemma-envoy-inference-pool`)** for per-user token rate limiting and KV-cache-aware Endpoint Picker (`epp`) pod scoring, or directly over internal KubeDNS to the underlying **vLLM** (production) or **Ollama** (sandbox) serving engines running on NVIDIA H200, H100, or A100 GPU node pools.
 
 ```
          [ Downstream Clients & AI Blueprints: GCPS-20a, GCPS-13, GCPS-06, GCPS-07 ]
                                               │
                                               ▼
-                 [ GDC PLATFORM HLB / KUBERNETES GATEWAY API ]
-                   Gateway: gdc-platform-gateway | HTTPRoute: gemma-gateway-route
-                   Host: gemma-gateway.shared-services.gdc.local (TLS: gdc-ca-issuer)
+            [ CUSTOMER-MANAGED L7 GATEWAY API  OR  ZONAL L4 ILB SERVICE ]
+               Gateway: envoy-gateway (optional) | HTTPRoute: gemma-gateway-route
+               Host: gemma-gateway.gdc.local (TLS via cert-manager / CA issuer)
                                               │
                                               ▼
   ┌──────────────────────┐      ┌───────────────────────────┐      ┌──────────────────────┐
@@ -84,14 +84,14 @@ The Gemma 4 Gateway Proxy serves an interactive, OIDC RBAC-protected HTML **Admi
 
 Ensure the following prerequisites are met:
 
-* GDC air-gapped version 1.15.1 or higher.
-* User cluster created with GPU-enabled node pools and sufficient GPU memory.
+* GDC air-gapped version **1.16.2 hotfix 1 (`1.16.2-hf1`)** or higher (required for GPU node pools on standard clusters; MIG partitioning schemes are not automatically reconciled on standard clusters, and full physical GPUs are allocated).
+* Project-scoped **standard cluster** created with GPU-enabled node pools and sufficient GPU memory (shared clusters are not supported).
 * Minimum of 1 NVIDIA A100 (80GB) GPU for the 26B MoE model; minimum of 2 NVIDIA A100 (80GB) GPUs for the 31B Dense model.
 * Harbor container registry instance available and accessible.
-* All required container images (vLLM serving, NGINX sidecar, Gateway proxy) packaged and sideloaded into your local GDC-ag registry. See **[Air-Gapped Packaging & Sideloading Guide](../operations/sideloading-guide.md)** for detailed export/import steps.
-* `kubectl` and `gdcloud` CLIs configured to access the user cluster.
+* All required container images (vLLM serving, Gateway proxy, and optional Envoy Gateway / `epp` images) packaged and sideloaded into your local GDC-ag registry. See **[Air-Gapped Packaging & Sideloading Guide](../operations/sideloading-guide.md)** for detailed export/import steps.
+* `kubectl` and `gdcloud` CLIs configured to access the standard cluster (`--standard --project=<PROJECT_ID>`).
 * Docker client installed and configured on the workstation to push to Harbor.
-* Necessary IAM permissions granted (e.g., Namespace Admin, Cluster Developer).
+* Necessary IAM permissions granted: **Standard Cluster Admin** (`standard-cluster-admin`) in the project namespace (plus `project-iam-admin` if managing access), **and** a `StandardClusterRoleBinding` (`iam.gdc.goog/v1`) binding your user to `StandardClusterRole` `cluster-admin` on the zonal management API server (project roles alone grant no in-cluster permissions).
 * Hugging Face account and authentication token configured for weights download.
 
 # Section 1: Common Setup
@@ -130,9 +130,9 @@ docker login ${INSTANCE_URL} --username ${ROBOT_NAME} --password ${ROBOT_SECRET}
 Use `kubectl` to create a secret of type `docker-registry` in your project namespace, using the Docker configuration file updated in the previous step:
 
 ```shell
-# Login into GDC air-gapped
+# Login into GDC air-gapped and fetch standard cluster credentials
 gdcloud auth login --login-config-cert /path/to/web-tls-cert.pem
-gdcloud clusters get-credentials user-cluster-1
+gdcloud clusters get-credentials gemma-standard-cluster --standard --project=gemma-inference
 kubectl config set-context --current --namespace=gemma-inference
 
 export SECRET_NAME="gemma-pull-secret" # You can select an alternative name 
@@ -167,7 +167,7 @@ The tables below provide the detailed breakdown of CPU, RAM, and GPU requirement
 
 ### 1.2.2. Recommended Node Pool Configurations
 
-To ensure zonal high availability (HA) and avoid resource contention, configure two separate node pools in the user cluster:
+To ensure zonal high availability (HA) and avoid resource contention, configure separate CPU and GPU node pools in the standard cluster:
 
 #### 1. GPU Accelerator Node Pool (Inference Serving Workloads)
 * **Purpose**: Dedicated to hosting GPU-intensive model serving deployments (`vllm-26b` and `vllm-31b`).
@@ -183,96 +183,12 @@ To ensure zonal high availability (HA) and avoid resource contention, configure 
 * **Total Resource Pool**: 16 vCPUs, 64Gi RAM, and standard SSD-backed persistent storage.
 * **High Availability**: Spreading workloads across at least 2 compute nodes ensures that frontend/backend replicas are distributed across different nodes to withstand a single-node failure without downtime.
 
-### 1.2.3. Declaring the Cluster & Node Pools in GDC (Declarative Provisioning)
+### 1.2.3. Declaring the Standard Cluster & Node Pools in GDC (Declarative Provisioning)
 
-In Google Distributed Cloud (GDC) air-gapped environments, GKE user clusters and node pools are provisioned by Platform Administrators (PAs) using `kubectl` against the zonal Management API server (`MANAGEMENT_API_SERVER`).
+This blueprint targets **project-scoped standard clusters only** (zonal `cluster.gdc.goog/v1` `Cluster` created inside the project namespace). Shared clusters (organization-scoped clusters in `platform` with `ProjectBinding`) are not supported because standard clusters give Application Operators control over custom namespaces, CRDs, `ClusterRole`s, and customer-managed L7 controllers (such as Envoy Gateway).
 
-Depending on your organizational topology, select one of the following deployment paths:
-
-#### Option A: Using an Existing Shared Cluster or Creating a New One
-For multi-tenant environments, you can use an existing shared cluster or create a new one that meets the resource requirements of both the gateway and the client application. Shared clusters span multiple GDC projects. GDC projects must be explicitly bound to the cluster using a `ProjectBinding` resource before application workloads can be deployed.
-
-**1. Create the Shared Cluster YAML (`shared-cluster.yaml`):**
-
-```yaml
-apiVersion: cluster.gdc.goog/v1
-kind: Cluster
-metadata:
-  name: gemma-shared-cluster
-  namespace: platform
-spec:
-  clusterNetwork:
-    podCIDRSize: 21
-    serviceCIDRSize: 23
-  initialVersion:
-    kubernetesVersion: 1.26.5-gke.2100 # Replace with your target GDC-ag version
-  nodePools:
-  # 1. Standard Node Pool for Gateway Proxy, Keycloak, Frontend, Backend, and DB workloads
-  - name: cpu-node-pool
-    machineTypeName: n2-standard-8-gdc # Sized at 8 vCPUs, 32G RAM per node
-    nodeCount: 2
-    labels:
-      pool: cpu
-  # 2. GPU Node Pool for Gemma 4 26B MoE serving workloads (1x A100 80GB)
-  - name: gpu-moe-pool
-    machineTypeName: a2-ultragpu-1g-gdc # Predefined GDC-ag machine type with 1x A100 80GB
-    nodeCount: 1
-    labels:
-      pool: gpu-moe
-    taints:
-    - key: nvidia.com/gpu
-      value: "present"
-      effect: NoSchedule
-  # 3. GPU Node Pool for Gemma 4 31B Dense serving workloads (2x A100 80GB)
-  - name: gpu-dense-pool
-    machineTypeName: a2-ultragpu-2g-gdc # Predefined GDC-ag machine type with 2x A100 80GB
-    nodeCount: 1
-    labels:
-      pool: gpu-dense
-    taints:
-    - key: nvidia.com/gpu
-      value: "present"
-      effect: NoSchedule
-  releaseChannel:
-    channel: UNSPECIFIED
-```
-
-**2. Create the Project Binding YAML (`project-binding.yaml`):**
-
-To authorize client applications in your project namespace (e.g., `gemma-inference`) to access resources on the shared cluster, you must create a `ProjectBinding` resource in the `platform` namespace:
-
-```yaml
-apiVersion: resourcemanager.gdc.goog/v1
-kind: ProjectBinding
-metadata:
-  name: gemma-shared-cluster-binding
-  namespace: platform
-  labels:
-    resourcemanager.gdc.goog/projectbinding-for-user-project: "true"
-spec:
-  clusterRef:
-    name: gemma-shared-cluster
-  selector:
-    nameSelector:
-      matchNames:
-      - gemma-inference # Name of your GDC project/namespace
-```
-
-**3. Apply the Manifests using the Zonal Management Kubeconfig:**
-
-```shell
-# Set the environment variable to your zonal management API server's kubeconfig path
-export MANAGEMENT_KUBECONFIG="/path/to/zonal-management.kubeconfig"
-
-# Apply cluster and binding configurations
-kubectl --kubeconfig ${MANAGEMENT_KUBECONFIG} apply -f shared-cluster.yaml
-kubectl --kubeconfig ${MANAGEMENT_KUBECONFIG} apply -f project-binding.yaml
-```
-
----
-
-#### Option B: Creating a Standard Cluster (Single-Tenant/Self-Contained Workload)
-Standard clusters are isolated, single-tenant clusters scoped directly to a specific GDC project namespace.
+> [!NOTE]
+> GPU node pools on standard clusters are officially supported starting in **GDC air-gapped `1.16.2-hf1`**. MIG partitioning schemes are not automatically reconciled on standard clusters, and full physical GPUs are allocated.
 
 **1. Create the Standard Cluster YAML (`standard-cluster.yaml`):**
 
@@ -287,15 +203,15 @@ spec:
     podCIDRSize: 21
     serviceCIDRSize: 23
   initialVersion:
-    kubernetesVersion: 1.26.5-gke.2100 # Replace with your target GDC-ag version
+    kubernetesVersion: 1.32.13-gke.400 # Replace with your target GDC-ag standard cluster Kubernetes version
   nodePools:
-  # 1. Standard Node Pool for Gateway Proxy, Keycloak, Frontend, Backend, and DB workloads
+  # 1. Standard Node Pool for Gateway Proxy, Keycloak, Frontend, and Backend workloads
   - name: cpu-node-pool
     machineTypeName: n2-standard-8-gdc
     nodeCount: 2
     labels:
       pool: cpu
-  # 2. GPU Node Pool for Gemma 4 26B MoE serving workloads (1x A100 80GB)
+  # 2. GPU Node Pool for Gemma 4 26B MoE serving workloads (1x A100 80GB; or hgx-h200-1g)
   - name: gpu-moe-pool
     machineTypeName: a2-ultragpu-1g-gdc
     nodeCount: 1
@@ -305,7 +221,7 @@ spec:
     - key: nvidia.com/gpu
       value: "present"
       effect: NoSchedule
-  # 3. GPU Node Pool for Gemma 4 31B Dense serving workloads (2x A100 80GB)
+  # 3. GPU Node Pool for Gemma 4 31B Dense serving workloads (2x A100 80GB; or hgx-h200-1g)
   - name: gpu-dense-pool
     machineTypeName: a2-ultragpu-2g-gdc
     nodeCount: 1
@@ -322,11 +238,31 @@ spec:
 **2. Apply the Manifest using the Zonal Management Kubeconfig:**
 
 ```shell
-# Set the environment variable to your zonal management API server's kubeconfig path
 export MANAGEMENT_KUBECONFIG="/path/to/zonal-management.kubeconfig"
+kubectl --kubeconfig "${MANAGEMENT_KUBECONFIG}" apply -f standard-cluster.yaml
+```
 
-# Apply the cluster configuration directly in the project namespace
-kubectl --kubeconfig ${MANAGEMENT_KUBECONFIG} apply -f standard-cluster.yaml
+**3. Grant In-Cluster `cluster-admin` Access (`StandardClusterRoleBinding`):**
+
+Project-level roles (`standard-cluster-admin`) do not grant permissions inside the standard cluster. Ask an IAM Project Admin to bind your operator account to `StandardClusterRole` `cluster-admin` on the zonal management API server (required to create namespaces, CRDs, `ClusterRole`s, and `GatewayClass` resources):
+
+```shell
+cat <<EOF | kubectl --kubeconfig "${MANAGEMENT_KUBECONFIG}" apply -f -
+apiVersion: iam.gdc.goog/v1
+kind: StandardClusterRoleBinding
+metadata:
+  name: gemma-operator-cluster-admin
+  namespace: gemma-inference
+spec:
+  roleRef:
+    apiGroup: iam.gdc.goog
+    kind: StandardClusterRole
+    name: cluster-admin
+  subjects:
+    - apiGroup: rbac.authorization.k8s.io
+      kind: User
+      name: <IDP_PREFIX>-<USER_EMAIL>
+EOF
 ```
 
 ### 1.2.4. Workload Pod Assignment & Scheduling Configuration
@@ -670,18 +606,20 @@ helm upgrade --install vllm-31b ./blueprints/vllm-gke -n gemma-inference \
 
 ## 2.5 Configure Network Policy
 
-Apply a `ProjectNetworkPolicy` to restrict and secure access to the vLLM backends. Create `vllm-netpol.yaml`:
+On a standard cluster, intra-cluster pod-to-pod traffic is controlled with a standard Kubernetes `NetworkPolicy` (`networking.k8s.io/v1`) applied directly to the standard cluster. Create `vllm-netpol.yaml`:
 
 ```yaml
-apiVersion: networking.gdc.goog/v1
-kind: ProjectNetworkPolicy
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
 metadata:
   name: allow-vllm-routing-ingress
   namespace: gemma-inference
 spec:
-  subject:
-    subjectType: UserWorkload
-  policyType: Ingress
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: vllm-gke
+  policyTypes:
+  - Ingress
   ingress:
   - from:
     - podSelector:
@@ -860,18 +798,20 @@ kubectl apply -f ollama-serving.yaml
 
 ## 3.4 Configure Network Policy
 
-Create `ollama-netpol.yaml` to authorize ingress traffic from the gateway proxy to both Ollama service backends:
+Create a standard Kubernetes `NetworkPolicy` (`ollama-netpol.yaml`) on the standard cluster to authorize ingress from the gateway proxy to both Ollama service backends:
 
 ```yaml
-apiVersion: networking.gdc.goog/v1
-kind: ProjectNetworkPolicy
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
 metadata:
   name: allow-ollama-routing-ingress
   namespace: gemma-inference
 spec:
-  subject:
-    subjectType: UserWorkload
-  policyType: Ingress
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ollama-gke
+  policyTypes:
+  - Ingress
   ingress:
   - from:
     - podSelector:
@@ -989,38 +929,41 @@ kubectl apply -f 01-gateway.yaml
 > * `http://vllm-26b-vllm-gke-service.gemma-inference.svc.cluster.local:8000`
 > * `http://vllm-31b-vllm-gke-service.gemma-inference.svc.cluster.local:8000`
 
-# Section 5: High-Performance Exposure (Gateway API)
+# Section 5: Exposing the Gateway on a Standard Cluster
 
-To satisfy GDC air-gapped production networking requirements, legacy Kubernetes Ingress resources and raw Services of `type: LoadBalancer` are retired. Expose the `gemma-gateway` service using standard Kubernetes Gateway API resources (`Gateway`, `HTTPRoute`).
+On GDC-ag **standard clusters**, Kubernetes `Service` (`type: LoadBalancer`) is the only supported way to provision GDC load balancers (zonal L4 passthrough only; global LBs and `ForwardingRule*` KRM objects are not used for standard clusters). Standard clusters also do **not** ship a pre-installed managed L7 Gateway API controller.
 
-## 5.1. Provision the GDC Platform Gateway (Load Balancer)
-First, ensure the `Gateway` resource bound to the platform `GatewayClass` (which provisions the platform's hardware load balancer) is created inside the namespace:
+Choose one of the following exposure options:
+
+## 5.1. Option A: Zonal Internal Load Balancer (`Service` `type: LoadBalancer`)
+Use a zonal ILB (provided in `standalone/manifests/03-gateway-ilb-service.yaml`) to expose `gemma-gateway` to other clusters or projects inside the same GDC organization:
 
 ```yaml
-# 02-gateway-loadbalancer.yaml
-apiVersion: gateway.networking.k8s.io/v1
-kind: Gateway
+apiVersion: v1
+kind: Service
 metadata:
-  name: gdc-platform-gateway
+  name: gemma-gateway-ilb
   namespace: gemma-inference
+  annotations:
+    networking.gke.io/load-balancer-type: internal
 spec:
-  gatewayClassName: gdc-platform-gateway # Platform hardware load balancer class
-  listeners:
-  - name: http
-    protocol: HTTP
-    port: 80
-    allowedRoutes:
-      namespaces:
-        from: All
+  type: LoadBalancer
+  ports:
+  - port: 80
+    protocol: TCP
+    targetPort: 8080
+  selector:
+    app: gemma-gateway
 ```
 
-Apply the Gateway resource:
 ```shell
-kubectl apply -f 02-gateway-loadbalancer.yaml -n gemma-inference
+kubectl apply -f standalone/manifests/03-gateway-ilb-service.yaml -n gemma-inference
 ```
 
-## 5.2. Deploy the HTTPRoute
-Expose the `gemma-gateway` service by binding an `HTTPRoute` mapping rule to the programmed gateway:
+*(For organization-external ELB exposure, omit the `networking.gke.io/load-balancer-type: internal` annotation and create a `ProjectNetworkPolicy` on the zonal management API server allowing client `ipBlocks`, because GDC ELBs use Direct Server Return.)*
+
+## 5.2. Option B: Customer-Managed Gateway API (`Gateway` + `HTTPRoute`)
+If you require L7 host/path routing or TLS termination, install a customer-managed Gateway API controller (such as [Envoy Gateway](https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/gdcag/solutions/ai-gateway/envoy/reference-implementation) or NGINX Gateway Fabric) backed by a standard-cluster `LoadBalancer` Service, then deploy `standalone/manifests/02-gateway-httproute.yaml` (or enable `apps.httpRoute.enabled=true` in `standalone/chart`):
 
 ```yaml
 # 02-gateway-httproute.yaml
@@ -1035,10 +978,10 @@ spec:
   parentRefs:
   - group: gateway.networking.k8s.io
     kind: Gateway
-    name: gdc-platform-gateway
+    name: envoy-gateway # Replace with your customer-managed Gateway name
     namespace: gemma-inference
   hostnames:
-  - "gemma-gateway.shared-services.gdc.local"
+  - "gemma-gateway.gdc.local"
   rules:
   - matches:
     - path:
@@ -1051,12 +994,16 @@ spec:
 
 Apply the routing manifest:
 ```shell
-kubectl apply -f 02-gateway-httproute.yaml -n gemma-inference
+kubectl apply -f standalone/manifests/02-gateway-httproute.yaml -n gemma-inference
 ```
 
 # Section 6: Network Isolation Security Policies
 
-GDC namespaces restrict cross-project traffic by default. Apply a custom ingress policy allowing tenant applications (e.g. `gemma-client`) in project namespaces to access the gateway:
+On a standard cluster, use Kubernetes `NetworkPolicy` (`networking.k8s.io/v1`) for intra-cluster namespace-to-namespace traffic. For cross-project or org-external callers reaching a zonal ILB/ELB, create a `ProjectNetworkPolicy` (`networking.gdc.goog/v1`) on the zonal management API server inside the project namespace targeting the standard cluster and workload namespace.
+
+> **Note (Additive Policy Evaluation):** GDC network policies evaluate additively. Because projects include `base-policy-allow-intra-project-traffic` by default, standard Kubernetes `NetworkPolicy` `Allow` rules isolate intra-cluster pods and namespaces only after you remove or replace `base-policy-allow-intra-project-traffic`, or add explicit `Deny` `ProjectNetworkPolicy` rules.
+
+Apply a custom intra-cluster ingress policy allowing same-cluster client namespaces (e.g. `gemma-client`) to reach the gateway:
 
 ```yaml
 # gateway-network-policy.yaml

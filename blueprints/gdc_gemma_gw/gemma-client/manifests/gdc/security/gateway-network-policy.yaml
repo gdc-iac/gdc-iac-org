@@ -1,3 +1,10 @@
+# Intra-cluster Kubernetes NetworkPolicy for GDC-ag standard clusters.
+# Controls pod-to-pod traffic between namespaces inside the same standard cluster.
+# Note: GDC network policies evaluate additively. NetworkPolicy Allow rules isolate
+# intra-cluster pods/namespaces only after removing or replacing
+# base-policy-allow-intra-project-traffic or adding explicit Deny ProjectNetworkPolicy rules.
+# Cross-project and org-external traffic (including ELB DSR clients) must be authorized
+# separately using a ProjectNetworkPolicy applied to the zonal management API server.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -16,15 +23,9 @@ spec:
           kubernetes.io/metadata.name: gemma-inference
     - namespaceSelector:
         matchLabels:
-          kubernetes.io/metadata.name: test-project
-    - ipBlock:
-        cidr: 172.16.0.0/12
-    - ipBlock:
-        cidr: 10.0.0.0/8
-    - ipBlock:
-        cidr: 35.191.0.0/16
-    - ipBlock:
-        cidr: 130.211.0.0/22
+          kubernetes.io/metadata.name: test-project # kpt-set: ${namespace}
+    # Add additional namespaceSelector entries for other same-cluster consumer namespaces,
+    # or explicit ipBlock entries only if a customer-managed ingress/LB requires them.
     ports:
     - protocol: TCP
       port: 8080

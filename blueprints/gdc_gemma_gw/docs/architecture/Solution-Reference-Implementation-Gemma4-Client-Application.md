@@ -39,19 +39,19 @@ To prevent browser CORS violations and Cookie preview blocks, the frontend React
 * **Stateless Resilience & Persistent Data Tiers**: Maintains stateless, horizontally scalable frontend and backend application layers, delegating persistence to GDC platform services (managed PostgreSQL database for session history and GDC Object Storage for files).
 * **Direct Context Grounding**: Supports document ingestion (such as PDFs) to GDC Object Storage with metadata indexed in PostgreSQL, loading file contents directly into the prompt context window to enable precise document-grounded reasoning.
 * **Model Selection Override & Dynamic UI Sync**: Lets users manually target specific model variants (the latency-optimized 26B MoE or reasoning-optimized 31B Dense) or select auto-routing, with the frontend dynamically updating UI badges in real-time based on the model resolved by the Inference Gateway.
-* **GDC Air-Gapped Sovereignty**: Adheres to strict GDC-ag isolated constraints—all application components, databases, storage services, and identity systems run locally within the user cluster with zero external internet dependencies.
+* **GDC Air-Gapped Sovereignty**: Adheres to strict GDC-ag isolated constraints: all application components run locally within a project-scoped standard cluster alongside managed GDC PostgreSQL, Object Storage, and Keycloak, with zero external internet dependencies.
 
 ## **Before you Begin**
 
 Ensure the following prerequisites are met:
 
-* GDC air-gapped version 1.15.1 or higher.
-* GDC Database Service (PostgreSQL) pre-provisioned via the GDC cluster API.
+* GDC air-gapped version **1.16.2 hotfix 1 (`1.16.2-hf1`)** or higher (required when hosting GPU node pools for `gdc_gemma_gw` on the same standard cluster).
+* GDC Database Service (PostgreSQL) pre-provisioned on the zonal management API server.
 * GDC Object Storage Bucket pre-created.
-* GDC user cluster and Kubeconfig settings configured on your workstation.
+* Project-scoped **GDC standard cluster** and kubeconfig configured on your workstation (shared clusters are not supported).
 * Harbor container registry instance available and accessible.
-* All required container images (client frontend, backend, Keycloak, NGINX sidecar) packaged and sideloaded into your local GDC-ag registry. See **[Air-Gapped Packaging & Sideloading Guide](../operations/sideloading-guide.md)** for detailed export/import steps.
-* `kubectl` and `gdcloud` CLIs configured to access the user cluster.
+* All required container images (client frontend, backend, Keycloak, and optional customer-managed Gateway API controller) packaged and sideloaded into your local GDC-ag registry. See **[Air-Gapped Packaging & Sideloading Guide](../operations/sideloading-guide.md)** for detailed export/import steps.
+* `kubectl` and `gdcloud` CLIs configured to access the standard cluster (`--standard --project=<PROJECT_ID>`), with `standard-cluster-admin` and a `StandardClusterRoleBinding` to `cluster-admin`.
 
 # Section 1: Common Setup
 
@@ -89,9 +89,9 @@ docker login ${INSTANCE_URL} --username ${ROBOT_NAME} --password ${ROBOT_SECRET}
 Use `kubectl` to create a secret of type `docker-registry` in your project namespace, using the Docker configuration file updated in the previous step:
 
 ```shell
-# Login into GDC air-gapped
+# Login into GDC air-gapped and fetch standard cluster credentials
 gdcloud auth login --login-config-cert /path/to/web-tls-cert.pem
-gdcloud clusters get-credentials user-cluster-1
+gdcloud clusters get-credentials gemma-standard-cluster --standard --project=gemma-inference
 kubectl config set-context --current --namespace=gemma-inference
 
 export SECRET_NAME="client-pull-secret"  # you can select an alternative name
@@ -145,7 +145,7 @@ CREATE INDEX IF NOT EXISTS idx_files_user_id ON files(user_id);
 
 ## 2.2 Kubernetes DB Secret Creation
 
-Retrieve the primary endpoint (`.status.primary.url`, stripping the `:5432` port suffix) and server TLS CA certificate (`Secret/dbs-certificates`) from `ZONE_KUBECONFIG`, then create `Secret/gemma-client-db-credentials` on the User Cluster with `ca.crt` mounted at `/etc/db-tls/ca.crt`:
+Retrieve the primary endpoint (`.status.primary.url`, stripping the `:5432` port suffix) and server TLS CA certificate (`Secret/dbs-certificates`) from `ZONE_KUBECONFIG`, then create `Secret/gemma-client-db-credentials` on the Standard Cluster with `ca.crt` mounted at `/etc/db-tls/ca.crt`:
 
 ```shell
 DB_URL=$(kubectl --kubeconfig="${ZONE_KUBECONFIG}" get dbcluster.postgresql.dbadmin.gdc.goog gemma-client-db \
@@ -155,7 +155,7 @@ DB_HOST="${DB_URL%:5432}"
 kubectl --kubeconfig="${ZONE_KUBECONFIG}" get secret dbs-certificates \
   -n gemma-inference -o jsonpath="{.data['dbs-pg-cert-gemma-client-db']}" | base64 -d > gemma-client-db-ca.crt
 
-kubectl --kubeconfig="${USER_CLUSTER_KUBECONFIG}" create secret generic gemma-client-db-credentials \
+kubectl --kubeconfig="${STANDARD_CLUSTER_KUBECONFIG}" create secret generic gemma-client-db-credentials \
   --from-literal=username=dbsadmin \
   --from-literal=password="${DB_ADMIN_PASSWORD}" \
   --from-literal=db_name=postgres \
@@ -532,7 +532,7 @@ kubectl apply -f client-deployments.yaml
 To satisfy strict web-browser OIDC and CORS constraints, the Keycloak auth server, FastAPI backend, and React frontend must share the same origin hostname (`app.gdc.local`). Expose them using standard Kubernetes Gateway API resources (`Gateway`, `HTTPRoute`) bound to the platform `GatewayClass` with rewrite routing:
 
 ```yaml
-# production-gateway-routing.yaml
+# production-gateway-routing.yaml (targets a customer-managed Gateway on a standard cluster)
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -544,7 +544,7 @@ spec:
   parentRefs:
   - group: gateway.networking.k8s.io
     kind: Gateway
-    name: gdc-platform-gateway
+    name: envoy-gateway # Replace with your customer-managed Gateway name
     namespace: gemma-inference
   hostnames:
   - "app.gdc.local"
@@ -588,10 +588,10 @@ kubectl apply -f production-gateway-routing.yaml -n gemma-inference
 By default, GDC air-gapped environments enforce strict network isolation (deny-by-default) between different namespaces and project boundaries. When client applications attempt to connect to a shared Inference Gateway proxy, additional configuration is required depending on your cluster architecture.
 
 ## 6.1. Same-Cluster Service Sharing (Cross-Namespace Network Policies)
-If the client application (e.g. `backend` deployment) is running in a different project namespace (such as `test-project`) within the same GKE user cluster as the Inference Gateway (`gemma-inference`), it can address the gateway directly using KubeDNS:
+If the client application (e.g. `backend` deployment) is running in a different namespace within the same standard cluster as the Inference Gateway (`gemma-inference`), it can address the gateway directly using KubeDNS:
 `http://gemma-gateway.gemma-inference.svc.cluster.local`
 
-To allow this traffic through the default GDC namespace isolation barriers, the operator must apply a `NetworkPolicy` inside the serving namespace (`gemma-inference`) that whitelists ingress from the client namespace:
+To allow this traffic once intra-project traffic is restricted, apply a `NetworkPolicy` inside the serving namespace (`gemma-inference`) that permits ingress from the client namespace. Note that GDC network policies evaluate additively: `NetworkPolicy` `Allow` rules isolate intra-cluster pods and namespaces only after removing or replacing the default `base-policy-allow-intra-project-traffic` policy, or adding explicit `Deny` `ProjectNetworkPolicy` rules:
 
 ```yaml
 # gateway-network-policy.yaml
@@ -621,19 +621,18 @@ Apply this network policy:
 kubectl apply -f gateway-network-policy.yaml -n gemma-inference
 ```
 
-## 6.2. Cluster Deployment Models (Shared vs. Standard Clusters)
+## 6.2. Supported Cluster Deployment Model (Standard Clusters Only)
 
-The architecture described in these reference guides is fully compatible with both GDC deployment topologies:
+This blueprint targets **project-scoped GDC standard clusters only**. Shared clusters (organization-scoped clusters in `platform`) are not supported.
 
-### 1. Shared GDC Clusters (Multi-Tenant Platform Utility)
-* **Topology**: The Inference Gateway and its GPU serving backends are hosted centrally in a shared platform namespace (`gemma-inference`). Downstream client applications run in separate tenant namespaces (e.g. `test-project`) or completely separate GKE user clusters.
-* **Routing**: Same-cluster tenants connect via KubeDNS (using the cross-namespace `NetworkPolicy` shown above). Cross-cluster tenants connect via the platform-wide `Gateway` IP (`app.gdc.local` or `gemma-gateway.shared-services.gdc.local`).
-* **Resource Optimization**: PAs/IOs can centralize expensive GPU nodes, maximizing hardware utilization.
+### 1. Single Standard Cluster (Co-Located Client and Gateway)
+* **Topology**: The client application, Keycloak auth server, and Inference Gateway proxy/serving backends run inside the **same** project-scoped standard cluster (same namespace or separate namespaces), while managed PostgreSQL and Object Storage live in the project on GDC.
+* **Routing**: Components communicate via standard Kubernetes `ClusterIP` DNS (e.g. `http://gemma-gateway.gemma-inference.svc.cluster.local/v1`, restricted by Kubernetes `NetworkPolicy` if across namespaces).
 
-### 2. Standard GDC Clusters (Single-Tenant/Self-Contained)
-* **Topology**: The client application, Keycloak auth server, PostgreSQL database, and Inference Gateway proxy/serving backends are all deployed within the **same** project namespace.
-* **Routing**: Since all components share a single namespace, they communicate locally using standard Kubernetes ClusterIP service names (e.g. `http://gemma-gateway:8080` for backend-to-proxy calls). No cross-namespace network policies or external load balancers are strictly required for internal service-to-service calls.
-* **Data Sovereignty**: High-security projects can keep model execution, database queries, and storage files entirely isolated within their own single-tenant cluster boundaries.
+### 2. Multiple Standard Clusters (Cross-Cluster / Cross-Project Access)
+* **Topology**: `gdc_gemma_gw` runs in a dedicated inference project's standard cluster, while `gemma-client` (or another consumer) runs in a separate standard cluster in the same or another GDC project.
+* **Routing**: Expose `gemma-gateway` with a zonal **Internal Load Balancer (`Service` `type: LoadBalancer` with annotation `networking.gke.io/load-balancer-type: internal`)** or a customer-managed L7 Gateway API controller backed by an ILB, and authorize caller projects using a `ProjectNetworkPolicy` on the zonal management API server.
+* **Data Sovereignty**: High-security projects keep model execution, database queries, and storage files isolated within project-scoped standard cluster boundaries.
 
 ---
 

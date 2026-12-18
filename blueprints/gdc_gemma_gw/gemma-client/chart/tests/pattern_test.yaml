@@ -45,7 +45,7 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "apps\\.caBundle\\.enabled must be true when apps\\.s3Endpoint is set"
-  - it: should render User Cluster workloads with GDC-ag S3 credentials, CA bundle, and imagePullSecrets
+  - it: should render Standard Cluster workloads with GDC-ag S3 credentials, CA bundle, and imagePullSecrets
     set:
       global:
         imagePullSecrets:
@@ -57,7 +57,7 @@ tests:
     template: templates/apps/workloads.yaml
     asserts:
       - hasDocuments:
-          count: 7
+          count: 5
       - isKind:
           of: Deployment
         documentIndex: 0
@@ -187,7 +187,7 @@ tests:
     template: templates/apps/workloads.yaml
     asserts:
       - hasDocuments:
-          count: 7
+          count: 5
       - equal:
           path: spec.template.spec.containers[0].env[1].value
           value: gs://test-project-gemma-input
@@ -222,6 +222,53 @@ tests:
             name: gdc-ca-bundle
           any: true
         documentIndex: 0
+  - it: should render HTTPRoute targeting a customer-managed Gateway when enabled
+    set:
+      global:
+        namespace: gemma-inference
+      apps:
+        s3Region: us-virginia1-a
+        httpRoute:
+          enabled: true
+          gatewayName: envoy-gateway
+          hostnames:
+            - app.gdc.local
+    template: templates/apps/workloads.yaml
+    asserts:
+      - hasDocuments:
+          count: 6
+      - isKind:
+          of: HTTPRoute
+        documentIndex: 5
+      - equal:
+          path: spec.parentRefs[0].name
+          value: envoy-gateway
+        documentIndex: 5
+      - equal:
+          path: spec.parentRefs[0].namespace
+          value: gemma-inference
+        documentIndex: 5
+      - equal:
+          path: spec.hostnames[0]
+          value: app.gdc.local
+        documentIndex: 5
+  - it: should support zonal ILB frontendService annotations on standard clusters
+    set:
+      apps:
+        s3Region: us-virginia1-a
+        frontendService:
+          type: LoadBalancer
+          internal: true
+    template: templates/apps/workloads.yaml
+    asserts:
+      - equal:
+          path: spec.type
+          value: LoadBalancer
+        documentIndex: 3
+      - equal:
+          path: metadata.annotations["networking.gke.io/load-balancer-type"]
+          value: internal
+        documentIndex: 3
   - it: should not render GDC resources by default
     set:
       apps:

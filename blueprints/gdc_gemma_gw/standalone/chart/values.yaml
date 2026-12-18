@@ -27,14 +27,14 @@ registry: ""
 
 # Control-plane execution gates:
 # - Stage 2 (2-resources) provisions Zonal databases/VMs via core charts/gdc-dbs & charts/gdc-vm,
-#   so gdc.enabled defaults to false for Stage 5 (5-workload-factory) User Cluster deployments.
+#   so gdc.enabled defaults to false for Stage 5 (5-workload-factory) Standard Cluster deployments.
 # - Set gdc.enabled=true only when deploying GDC CRDs directly from this wrapper chart to a Zonal context.
 gdc:
   enabled: false
   failover:
     enabled: false # Day-2 manual failover trigger; must remain false during normal sync
 
-# User Cluster workload execution gate (Stage 5: 5-workload-factory)
+# Standard Cluster workload execution gate (Stage 5: 5-workload-factory; project-scoped clusters only)
 apps:
   enabled: true
   replicas: 1
@@ -57,3 +57,18 @@ apps:
     enabled: false
     serviceUrl: "http://gemma-envoy-inference-pool:80"
     url: ""
+  # Kubernetes Service exposure (standard clusters configure L4 ILB/ELB via Service type=LoadBalancer).
+  # For cross-cluster/cross-project zonal ILB, set type: "LoadBalancer" and internal: true
+  # (which emits networking.gke.io/load-balancer-type: internal).
+  service:
+    type: "ClusterIP"
+    port: 80
+    internal: false
+    annotations: {}
+  # Optional Gateway API HTTPRoute. Standard clusters do not ship a managed L7 Gateway controller;
+  # enable only when a customer-managed controller (e.g. Envoy Gateway) is installed in the cluster.
+  httpRoute:
+    enabled: false
+    gatewayName: ""      # Required when httpRoute.enabled is true (e.g. "envoy-gateway")
+    gatewayNamespace: "" # Defaults to the release namespace when empty
+    hostnames: []        # e.g. ["ai-gateway.<org>.<domain>"]
