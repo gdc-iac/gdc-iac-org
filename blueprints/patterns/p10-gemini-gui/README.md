@@ -70,10 +70,13 @@ The following environment variables can be configured in `manifests/apps/backend
 
 | Variable | Description | Default / GDC Example |
 | :--- | :--- | :--- |
-| `PROJECT_ID` | Your Google Cloud Project ID. | `your-project-id` |
-| `INPUT_BUCKET` | GCS Bucket for uploaded files. | `gs://gemini-gui-files-${PROJECT_ID}` |
+| `PROJECT_ID` | Your GDC Project ID. | `your-project-id` |
+| `INPUT_BUCKET` | Object storage bucket for uploaded files. | **GDC:** `s3://gemini-gui-files-${PROJECT_ID}` (or bucket `status.fullyQualifiedName`) |
+| `S3_ENDPOINT` | GDC Object Storage S3 endpoint (leave empty only on GCP Stepping-Stone). | `https://objectstorage.<zone>.<org>.<domain>` |
+| `S3_REGION` | GDC zone name (required when `S3_ENDPOINT` is set). | `<YOUR_GDC_ZONE>` |
 | `DATABASE_URL` | Connection string for PostgreSQL. | From Secret: `gemini-gui-db-credentials` |
-| `GEMINI_ENDPOINT` | Endpoint for Gemini API. | **GCP:** `https://us-central1-aiplatform.googleapis.com/...` <br> **GDC:** `https://<GDC_ENDPOINT>/v1/...` |
+| `GEMINI_ENDPOINT` | GDC-ag Gemini gRPC endpoint hostname (leave empty on GCP Stepping-Stone). | **GDC:** `vertexai-endpoint.<org>.<domain>` |
+| `VERTEX_LOCATION` | GDC zone (or GCP region on GCP Stepping-Stone when `GEMINI_ENDPOINT` is empty). | `<YOUR_GDC_ZONE>` |
 | `GEMINI_MODEL` | Gemini Model ID. | `gemini-2.5-flash` |
 
 ### GUI Model Configuration
@@ -115,16 +118,18 @@ The backend service needs to know where to send requests for the Gemini API. Thi
 
 To change or set the `GEMINI_ENDPOINT`, you must update the Kubernetes manifests for the backend deployment.
 
-1. Open `manifests/apps/backend.yaml` (and/or `manifests/gdc/apps/backend.yaml` if deploying to GDC).
+1. Open `manifests/apps/backend.yaml` (or pass `--set apps.geminiEndpoint=...` via the Helm chart in `chart/`).
 2. Locate the `env` section under the container definition.
-3. Uncomment or add the `GEMINI_ENDPOINT` environment variable:
+3. For GDC air-gapped deployments, set `GEMINI_ENDPOINT` to your local GDC Gemini gRPC endpoint hostname and `VERTEX_LOCATION` to your GDC zone:
    ```yaml
    env:
    # ... other variables ...
    - name: GEMINI_ENDPOINT
-     value: "us-central1-aiplatform.googleapis.com" # Or your GDC endpoint (e.g., https://<GDC_ENDPOINT>/v1/...)
+     value: "vertexai-endpoint.<org>.<domain>"
+   - name: VERTEX_LOCATION
+     value: "<YOUR_GDC_ZONE>"
    ```
-   *Note: If testing against Vertex AI on GCP, use the appropriate regional endpoint. For a GDC air-gapped environment, use the provided local endpoint for the model.*
+   *Note: On GDC air-gapped environments, the backend uses `PredictionServiceClient` over gRPC against `GEMINI_ENDPOINT`. If testing on a GCP Stepping-Stone cluster against public Vertex AI, leave `GEMINI_ENDPOINT` empty and set `VERTEX_LOCATION` to your GCP region (for example, `us-central1`).*
 
 ### Blueprint Configuration
 
@@ -172,7 +177,7 @@ gdcloud projects add-iam-policy-binding "$PROJECT_ID" --role=ai-large-gemini-dev
 
 **Option B: GitOps**
 
-Sync the `manifests/gdc/iam/` files (if available) to your cluster.
+Render and apply the Global API IAM resources (`ProjectServiceAccount` and `IAMRoleBinding`) via the Helm chart (`--set gdc.enabled=true --set gdc.global.enabled=true --set gdc.zonal.enabled=false --set apps.enabled=false`) against `GLOBAL_API_KUBECONFIG`.
 
 ### Step 2: Deploy Database
 
@@ -267,7 +272,7 @@ kubectl apply -f manifests/gdc/apps/frontend.yaml
 
 **Option B: GitOps**
 
-Sync the `manifests/gdc/apps/` directory to your cluster using Config Sync or Argo CD.
+Sync the `manifests/apps/` directory to your User Cluster using Argo CD or Flux.
 
 ## Testing
 
@@ -309,9 +314,9 @@ bash tests/run-local.sh
 If you need to wipe all data and start fresh (e.g., to clear old chat history or reset the database), run the following commands:
 
 ```bash
-# 1. Clear GCS Bucket (WARNING: Deletes all uploaded files)
-# Ensure BUCKET_NAME is set
-gcloud storage rm -r ${BUCKET_NAME}/**
+# 1. Clear GDC Object Storage Bucket (WARNING: Deletes all uploaded files)
+# Ensure BUCKET_NAME is set to your bucket's status.fullyQualifiedName
+gdcloud storage rm -r "s3://${BUCKET_NAME}/*"
 
 # 2. Clear Database Tables (WARNING: Deletes all chat history and uploaded file metadata)
 # Connect to your GDC Database Service instance and run:
@@ -461,10 +466,24 @@ helm upgrade --install p10-gemini-gui ./blueprints/patterns/p10-gemini-gui/chart
   --set apps.vertexLocation=<YOUR_GDC_ZONE> \
   --set apps.geminiAuth.credentialsSecret=gemini-gui-sa-key
 
-# Optional: Render/deploy Zonal & Global GDC CRDs directly from the wrapper chart
-helm upgrade --install p10-gemini-gui-gdc ./blueprints/patterns/p10-gemini-gui/chart \
+# Optional: Deploy Global API CRDs (ProjectServiceAccount, IAMRoleBindings) to GLOBAL_API_KUBECONFIG
+helm upgrade --install p10-gemini-gui-gdc-global ./blueprints/patterns/p10-gemini-gui/chart \
+  --kubeconfig "${GLOBAL_API_KUBECONFIG}" \
   --namespace my-gdc-project \
   --set gdc.enabled=true \
+  --set gdc.global.enabled=true \
+  --set gdc.zonal.enabled=false \
+  --set apps.enabled=false \
+  --set global.projectId=my-gdc-project \
+  --set global.namespace=my-gdc-project
+
+# Optional: Deploy Zonal Management API CRDs (DB Secret, DBCluster, Bucket) to MANAGEMENT_API_SERVER_KUBECONFIG
+helm upgrade --install p10-gemini-gui-gdc-zonal ./blueprints/patterns/p10-gemini-gui/chart \
+  --kubeconfig "${MANAGEMENT_API_SERVER_KUBECONFIG}" \
+  --namespace my-gdc-project \
+  --set gdc.enabled=true \
+  --set gdc.global.enabled=false \
+  --set gdc.zonal.enabled=true \
   --set apps.enabled=false \
   --set global.projectId=my-gdc-project \
   --set global.namespace=my-gdc-project

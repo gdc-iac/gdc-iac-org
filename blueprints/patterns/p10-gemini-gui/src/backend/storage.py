@@ -49,8 +49,12 @@ def _normalize_bucket_name(raw_bucket: str) -> str:
     return val.strip()
 
 
-def _resolve_ca_bundle(ca_bundle: str | bool | None = None) -> str | bool:
-    """Resolve optional CA bundle path; fall back to system trust store if optional mount is absent."""
+def _resolve_ca_bundle(
+    ca_bundle: str | bool | None = None,
+    *,
+    require_ca: bool = False,
+) -> str | bool:
+    """Resolve CA bundle path; fail fast when require_ca=True (GDC-ag S3 requires org Root CA)."""
     if isinstance(ca_bundle, bool):
         return ca_bundle
     candidate = (
@@ -58,13 +62,31 @@ def _resolve_ca_bundle(ca_bundle: str | bool | None = None) -> str | bool:
         if isinstance(ca_bundle, str) and ca_bundle.strip()
         else (os.getenv("AWS_CA_BUNDLE") or os.getenv("REQUESTS_CA_BUNDLE") or "")
     ).strip()
-    if candidate:
-        try:
-            if Path(candidate).is_file():
-                return candidate
-        except OSError as exc:
-            print(f"Warning: Cannot access CA bundle path '{candidate}': {exc}")
-    return True
+    if not candidate:
+        if require_ca:
+            raise ValueError(
+                "GDC Root CA bundle is required when S3_ENDPOINT is set: "
+                "configure AWS_CA_BUNDLE (or REQUESTS_CA_BUNDLE) pointing to a readable CA certificate file."
+            )
+        return True
+    try:
+        path = Path(candidate)
+        if not path.is_file():
+            if require_ca:
+                raise ValueError(
+                    f"GDC Root CA bundle path '{candidate}' does not exist or is not a regular file."
+                )
+            return True
+        with path.open("rb"):
+            pass
+        return candidate
+    except OSError as exc:
+        if require_ca:
+            raise ValueError(
+                f"Cannot read GDC Root CA bundle at '{candidate}': {exc}"
+            ) from exc
+        print(f"Warning: Cannot access CA bundle path '{candidate}': {exc}")
+        return True
 
 
 def _build_s3_client(
@@ -108,7 +130,7 @@ def _build_s3_client(
         endpoint_url=clean_endpoint,
         aws_access_key_id=(access_key_id or "").strip() or None,
         aws_secret_access_key=(secret_access_key or "").strip() or None,
-        verify=_resolve_ca_bundle(ca_bundle),
+        verify=_resolve_ca_bundle(ca_bundle, require_ca=True),
         config=boto_cfg,
         region_name=clean_region,
     )
@@ -155,11 +177,12 @@ AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID", "").strip()
 AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY", "").strip()
 # No hardcoded "zone1" default: real GDC air-gapped zones must be configured explicitly
 S3_REGION = (os.getenv("S3_REGION") or os.getenv("REGION") or "").strip()
-S3_CA_BUNDLE = _resolve_ca_bundle()
+S3_CA_BUNDLE: str | bool = True
 
 s3_client = None
 if S3_ENDPOINT:
     try:
+        S3_CA_BUNDLE = _resolve_ca_bundle(require_ca=True)
         s3_client = _build_s3_client(
             endpoint=S3_ENDPOINT,
             region=S3_REGION,
@@ -169,7 +192,10 @@ if S3_ENDPOINT:
         )
     except Exception as e:
         print(f"Warning: Could not initialize GDC S3 Object Storage Client: {e}")
+        S3_CA_BUNDLE = False
         s3_client = None
+else:
+    S3_CA_BUNDLE = _resolve_ca_bundle(require_ca=False)
 
 # Initialize optional GCS Client ONLY when S3_ENDPOINT is NOT configured (GCP Stepping-Stone).
 # Even if google-cloud-aiplatform transitively installs google-cloud-storage, GDC-ag pods with
@@ -189,7 +215,8 @@ if not S3_ENDPOINT:
 
 def _sanitize_segment(name: str) -> str:
     safe = os.path.basename((name or "").replace("\\", "/")).strip()
-    if not safe or safe in (".", ".."):
+    decoded = unquote(unquote(safe))
+    if not safe or safe in (".", "..") or "/" in decoded or _has_unsafe_path_tokens(safe):
         raise HTTPException(status_code=400, detail="Invalid file or user path segment")
     return safe
 
@@ -357,13 +384,13 @@ def get_blob_content(gcs_path: str) -> bytes:
     bucket_name, blob_name = _parse_object_uri(gcs_path)
 
     if s3_client:
+        body = None
         try:
             resp = s3_client.get_object(Bucket=bucket_name, Key=blob_name)
+            body = resp.get("Body")
+            return body.read() if body is not None else b""
         except (BotoCoreError, ClientError) as exc:
             raise _map_s3_error(exc, "download") from exc
-        body = resp.get("Body")
-        try:
-            return body.read() if body is not None else b""
         finally:
             if body is not None:
                 close_fn = getattr(body, "close", None)

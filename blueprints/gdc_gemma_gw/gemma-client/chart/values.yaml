@@ -26,11 +26,15 @@ namespace: ""
 registry: ""
 
 # Control-plane execution gates:
-# - Stage 2 (2-resources) provisions Zonal databases/VMs via core charts/gdc-dbs & charts/gdc-vm,
-#   so gdc.enabled defaults to false for Stage 5 (5-workload-factory) User Cluster deployments.
-# - Set gdc.enabled=true only when deploying GDC CRDs directly from this wrapper chart to a Zonal context.
+# - Stage 1/2 Global API (`GLOBAL_API_KUBECONFIG`): set `gdc.enabled=true`, `gdc.global.enabled=true`, `gdc.zonal.enabled=false`, `apps.enabled=false`
+# - Stage 2 Zonal Management API (`MANAGEMENT_API_SERVER_KUBECONFIG`): set `gdc.enabled=true`, `gdc.global.enabled=false`, `gdc.zonal.enabled=true`, `apps.enabled=false`
+# - Stage 5 User Cluster (`USER_CLUSTER_KUBECONFIG`): default `gdc.enabled=false`, `apps.enabled=true`
 gdc:
   enabled: false
+  global:
+    enabled: true
+  zonal:
+    enabled: true
   db:
     base64EncodedPassword: "Q0hBTkdFX01FX0RCX0FETUlOX1BBU1NXT1JE"
   failover:
@@ -49,15 +53,16 @@ apps:
   # Required when apps.s3Endpoint is set (e.g. "us-virginia1-a"). No default: real GDC zones are not named "zone1".
   s3Region: ""
   # Kubernetes Secret containing GDC Object Storage credentials (`access-key-id`, `secret-access-key`).
-  # On GDC-ag, set to the propagated `object-storage-key-std-sa-<hash>` Secret for gemma-client-sa.
-  s3CredentialsSecret: "object-storage-key-std-sa-placeholder"
-  # GDC Root CA bundle mounted for S3 (`AWS_CA_BUNDLE`) and HTTPS (`REQUESTS_CA_BUNDLE`) verification
+  # Required when apps.s3Endpoint is set (use the propagated `object-storage-key-std-sa-<hash>` Secret for gemma-client-sa).
+  s3CredentialsSecret: ""
+  # GDC Root CA bundle mounted for S3 (`AWS_CA_BUNDLE`) and HTTPS (`REQUESTS_CA_BUNDLE`) verification.
+  # Mounted only when apps.s3Endpoint is set; optional defaults to false when apps.s3Endpoint is set.
   caBundle:
     enabled: true
     secretName: "gdc-root-ca"
     certKey: "ca.crt"
     mountPath: "/etc/gdc-certs"
-    optional: true
+    optional: null
   enableOidc: "true"
   keycloakUrl: "http://keycloak-svc:8080/auth/realms/gdc-rag-realm"
   gatewayUrl: "http://gemma-gateway/v1"

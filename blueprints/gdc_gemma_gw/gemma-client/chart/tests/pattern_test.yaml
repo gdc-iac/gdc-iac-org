@@ -24,6 +24,27 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "apps\\.s3Region is required when apps\\.s3Endpoint is set"
+  - it: should fail when apps.s3Endpoint is set without apps.s3CredentialsSecret
+    set:
+      apps:
+        s3Endpoint: https://objectstorage.ci.internal
+        s3Region: us-virginia1-a
+    template: templates/apps/workloads.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "apps\\.s3CredentialsSecret is required when apps\\.s3Endpoint is set"
+  - it: should fail when apps.s3Endpoint is set with apps.caBundle.enabled false
+    set:
+      apps:
+        s3Endpoint: https://objectstorage.ci.internal
+        s3Region: us-virginia1-a
+        s3CredentialsSecret: object-storage-key-std-sa-example
+        caBundle:
+          enabled: false
+    template: templates/apps/workloads.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "apps\\.caBundle\\.enabled must be true when apps\\.s3Endpoint is set"
   - it: should render User Cluster workloads with GDC-ag S3 credentials, CA bundle, and imagePullSecrets
     set:
       global:
@@ -134,7 +155,7 @@ tests:
         documentIndex: 0
       - equal:
           path: spec.template.spec.volumes[2].secret.optional
-          value: true
+          value: false
         documentIndex: 0
       - equal:
           path: spec.template.spec.imagePullSecrets[0].name
@@ -156,11 +177,13 @@ tests:
           path: spec.ports[0].targetPort
           value: 8080
         documentIndex: 3
-  - it: should omit S3 env vars and use gs:// when apps.s3Endpoint is empty (GCP Stepping-Stone)
+  - it: should omit S3 and CA bundle env vars, use gs://, and honor boolean false flags when apps.s3Endpoint is empty (GCP Stepping-Stone)
     set:
       apps:
         s3Endpoint: ""
         s3Region: ""
+        enableGcsUpload: false
+        enableOidc: false
     template: templates/apps/workloads.yaml
     asserts:
       - hasDocuments:
@@ -169,9 +192,35 @@ tests:
           path: spec.template.spec.containers[0].env[1].value
           value: gs://test-project-gemma-input
         documentIndex: 0
-      - equal:
-          path: spec.template.spec.containers[0].env[3].name
-          value: AWS_CA_BUNDLE
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ENABLE_GCS_UPLOAD
+            value: "false"
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ENABLE_OIDC
+            value: "false"
+        documentIndex: 0
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AWS_CA_BUNDLE
+          any: true
+        documentIndex: 0
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: REQUESTS_CA_BUNDLE
+          any: true
+        documentIndex: 0
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: gdc-ca-bundle
+          any: true
         documentIndex: 0
   - it: should not render GDC resources by default
     set:
@@ -181,7 +230,7 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
-  - it: should render Zonal DBCluster Secret, DBCluster, and Global IAMRoleBinding when gdc.enabled is true
+  - it: should render Global IAMRoleBinding and Zonal DBCluster resources when gdc.enabled is true
     set:
       gdc:
         enabled: true
@@ -195,39 +244,82 @@ tests:
       - hasDocuments:
           count: 3
       - isKind:
-          of: Secret
+          of: IAMRoleBinding
         documentIndex: 0
+      - equal:
+          path: spec.roleRef.apiGroup
+          value: iam.global.gdc.goog
+        documentIndex: 0
+      - equal:
+          path: spec.roleRef.name
+          value: project-bucket-object-admin
+        documentIndex: 0
+      - isKind:
+          of: Secret
+        documentIndex: 1
       - equal:
           path: metadata.name
           value: db-pw-gemma-client-db
+        documentIndex: 1
+      - isKind:
+          of: DBCluster
+        documentIndex: 2
+      - equal:
+          path: metadata.name
+          value: gemma-client-db
+        documentIndex: 2
+      - equal:
+          path: spec.availability.enableHighAvailability
+          value: true
+        documentIndex: 2
+      - equal:
+          path: spec.primarySpec.version
+          value: "15"
+        documentIndex: 2
+      - equal:
+          path: spec.primarySpec.adminUser.passwordRef.name
+          value: db-pw-gemma-client-db
+        documentIndex: 2
+  - it: should render only Global API IAMRoleBinding when gdc.global.enabled is true and gdc.zonal.enabled is false
+    set:
+      gdc:
+        enabled: true
+        global:
+          enabled: true
+        zonal:
+          enabled: false
+      apps:
+        enabled: false
+      global:
+        projectId: gemma-inference
+        namespace: gemma-inference
+    template: templates/gdc/resources.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: IAMRoleBinding
+        documentIndex: 0
+  - it: should render only Zonal Management API CRDs when gdc.global.enabled is false and gdc.zonal.enabled is true
+    set:
+      gdc:
+        enabled: true
+        global:
+          enabled: false
+        zonal:
+          enabled: true
+      apps:
+        enabled: false
+      global:
+        projectId: gemma-inference
+        namespace: gemma-inference
+    template: templates/gdc/resources.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: Secret
         documentIndex: 0
       - isKind:
           of: DBCluster
         documentIndex: 1
-      - equal:
-          path: metadata.name
-          value: gemma-client-db
-        documentIndex: 1
-      - equal:
-          path: spec.availability.enableHighAvailability
-          value: true
-        documentIndex: 1
-      - equal:
-          path: spec.primarySpec.version
-          value: "15"
-        documentIndex: 1
-      - equal:
-          path: spec.primarySpec.adminUser.passwordRef.name
-          value: db-pw-gemma-client-db
-        documentIndex: 1
-      - isKind:
-          of: IAMRoleBinding
-        documentIndex: 2
-      - equal:
-          path: spec.roleRef.apiGroup
-          value: iam.global.gdc.goog
-        documentIndex: 2
-      - equal:
-          path: spec.roleRef.name
-          value: project-bucket-object-admin
-        documentIndex: 2

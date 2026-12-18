@@ -13,46 +13,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 */ -}}
-{{- if .Values.gdc.enabled }}
+{{- $gdc := .Values.gdc | default dict -}}
+{{- if $gdc.enabled }}
 {{- $ns := include "p10-gemini-gui.namespace" . -}}
 {{- $projectId := include "p10-gemini-gui.projectId" . -}}
-{{- $bucketCfg := .Values.gdc.bucket | default dict -}}
-{{- $bucketName := $bucketCfg.name | default (printf "gemini-gui-files-%s" $projectId) -}}
+{{- $globalCfg := $gdc.global | default dict -}}
+{{- $zonalCfg := $gdc.zonal | default dict -}}
+{{- $renderGlobal := true -}}
+{{- if hasKey $globalCfg "enabled" -}}
+  {{- $renderGlobal = $globalCfg.enabled -}}
+{{- end -}}
+{{- $renderZonal := true -}}
+{{- if hasKey $zonalCfg "enabled" -}}
+  {{- $renderZonal = $zonalCfg.enabled -}}
+{{- end -}}
+{{- $bucketCfg := $gdc.bucket | default dict -}}
+{{- $bucketName := $bucketCfg.name | default (printf "gemini-gui-files-%s" $projectId | trunc 55 | trimSuffix "-") -}}
 {{- $storageClass := $bucketCfg.storageClass | default "Standard" -}}
-apiVersion: v1
-kind: Secret
-metadata:
-  name: db-pw-gemini-db
-  namespace: {{ $ns }}
-  labels:
-    {{- include "p10-gemini-gui.labels" . | nindent 4 }}
-type: Opaque
-data:
-  gemini-db: {{ (.Values.gdc.db.base64EncodedPassword | default "Q0hBTkdFX01FX0RCX0FETUlOX1BBU1NXT1JE") | quote }}
----
-apiVersion: postgresql.dbadmin.gdc.goog/v1
-kind: DBCluster
-metadata:
-  name: gemini-db
-  namespace: {{ $ns }}
-  labels:
-    {{- include "p10-gemini-gui.labels" . | nindent 4 }}
-spec:
-  availability:
-    enableHighAvailability: true
-    enableAutoFailover: true
-  primarySpec:
-    adminUser:
-      passwordRef:
-        name: db-pw-gemini-db
-    version: "15"
-    resources:
-      cpu: 2
-      memory: 8Gi
-      disks:
-        - name: DataDisk
-          size: 50Gi
----
+
+{{- if $renderGlobal }}
+# ==============================================================================
+# Global API (`GLOBAL_API_KUBECONFIG`: `*.global.gdc.goog/v1`)
+# ==============================================================================
 apiVersion: resourcemanager.global.gdc.goog/v1
 kind: ProjectServiceAccount
 metadata:
@@ -96,6 +78,49 @@ spec:
     - kind: ServiceAccount
       name: gemini-gui-sa
       namespace: {{ $projectId }}
+{{- end }}
+
+{{- if and $renderGlobal $renderZonal }}
+---
+{{- end }}
+
+{{- if $renderZonal }}
+# ==============================================================================
+# Zonal Management API (`MANAGEMENT_API_SERVER_KUBECONFIG`: DBCluster, Bucket)
+# ==============================================================================
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-pw-gemini-db
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p10-gemini-gui.labels" . | nindent 4 }}
+type: Opaque
+data:
+  gemini-db: {{ ($gdc.db.base64EncodedPassword | default "Q0hBTkdFX01FX0RCX0FETUlOX1BBU1NXT1JE") | quote }}
+---
+apiVersion: postgresql.dbadmin.gdc.goog/v1
+kind: DBCluster
+metadata:
+  name: gemini-db
+  namespace: {{ $ns }}
+  labels:
+    {{- include "p10-gemini-gui.labels" . | nindent 4 }}
+spec:
+  availability:
+    enableHighAvailability: true
+    enableAutoFailover: true
+  primarySpec:
+    adminUser:
+      passwordRef:
+        name: db-pw-gemini-db
+    version: "15"
+    resources:
+      cpu: 2
+      memory: 8Gi
+      disks:
+        - name: DataDisk
+          size: 50Gi
 ---
 apiVersion: object.gdc.goog/v1
 kind: Bucket
@@ -107,4 +132,5 @@ metadata:
 spec:
   description: "Uploaded document and image storage for Pattern 10 Gemini GUI Chatbot"
   storageClass: {{ $storageClass }}
+{{- end }}
 {{- end }}

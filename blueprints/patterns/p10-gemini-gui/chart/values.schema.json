@@ -37,6 +37,22 @@
         "enabled": {
           "type": "boolean"
         },
+        "global": {
+          "type": ["object", "null"],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "zonal": {
+          "type": ["object", "null"],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
         "db": {
           "type": "object",
           "properties": {
@@ -108,7 +124,7 @@
               "type": "string"
             },
             "optional": {
-              "type": "boolean"
+              "type": ["boolean", "null"]
             }
           }
         },

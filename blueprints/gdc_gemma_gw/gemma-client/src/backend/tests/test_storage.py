@@ -206,6 +206,8 @@ class TestGemmaClientS3Storage(unittest.TestCase):
 
     def test_build_s3_client_typeerror_fallback_for_older_botocore(self):
         storage = self._load_storage({"ENABLE_GCS_UPLOAD": "false"})
+        ca_file = self.tmp_path / "ca.crt"
+        ca_file.write_text("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n")
         calls = []
 
         def fake_config(**kwargs):
@@ -223,6 +225,7 @@ class TestGemmaClientS3Storage(unittest.TestCase):
             storage._build_s3_client(
                 endpoint="https://objectstorage.gdc.goog",
                 region="us-virginia1-a",
+                ca_bundle=str(ca_file),
             )
 
         self.assertEqual(len(calls), 2)
@@ -249,7 +252,7 @@ class TestGemmaClientS3Storage(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "S3_REGION"):
             storage._build_s3_client(endpoint="https://objectstorage.gdc.goog", region="")
 
-    def test_resolve_ca_bundle_falls_back_when_file_missing(self):
+    def test_resolve_ca_bundle_fails_fast_when_required(self):
         missing_ca = self.tmp_path / "missing-ca.crt"
         storage = self._load_storage(
             {
@@ -257,19 +260,45 @@ class TestGemmaClientS3Storage(unittest.TestCase):
                 "AWS_CA_BUNDLE": f"  {missing_ca}  ",
             }
         )
+        # Optional mode falls back to True
         self.assertIs(storage._resolve_ca_bundle(), True)
         self.assertIs(storage._resolve_ca_bundle("   "), True)
+        # Required mode (GDC-ag S3) fails fast on unset or missing CA bundle
+        with self.assertRaisesRegex(ValueError, "does not exist"):
+            storage._resolve_ca_bundle(require_ca=True)
+        with self.assertRaisesRegex(ValueError, "does not exist"):
+            storage._build_s3_client(
+                endpoint="https://objectstorage.gdc.goog",
+                region="us-virginia1-a",
+            )
+        with self.assertRaisesRegex(ValueError, "GDC Root CA bundle is required"):
+            self._load_storage({"ENABLE_GCS_UPLOAD": "false"})._resolve_ca_bundle(
+                require_ca=True
+            )
 
-    def test_resolve_ca_bundle_falls_back_on_permission_error(self):
+    def test_resolve_ca_bundle_fails_fast_on_permission_error_when_s3_enabled(self):
         with patch.object(Path, "is_file", side_effect=PermissionError(13, "Permission denied")):
             storage = self._load_storage(
                 {
-                    "ENABLE_GCS_UPLOAD": "false",
+                    "ENABLE_GCS_UPLOAD": "true",
+                    "S3_ENDPOINT": "https://objectstorage.gdc.goog",
+                    "S3_REGION": "us-virginia1-a",
                     "AWS_CA_BUNDLE": "/restricted/gdc-root-ca.crt",
                 }
             )
-            self.assertIs(storage.S3_CA_BUNDLE, True)
-            self.assertIs(storage._resolve_ca_bundle("/restricted/gdc-root-ca.crt"), True)
+            self.assertIs(storage.S3_CA_BUNDLE, False)
+            self.assertIsNone(storage.s3_client)
+            with self.assertRaisesRegex(ValueError, "Cannot read GDC Root CA bundle"):
+                storage._resolve_ca_bundle("/restricted/gdc-root-ca.crt", require_ca=True)
+
+    def test_sanitize_segment_rejects_unsafe_path_tokens(self):
+        storage = self._load_storage({"ENABLE_GCS_UPLOAD": "false"})
+        self.assertEqual(storage._sanitize_segment("note.txt"), "note.txt")
+        for bad_seg in ("", ".", "..", "%2e%2e", "%252e%252e", "a%2fb", "file\x00.txt"):
+            with self.subTest(seg=bad_seg):
+                with self.assertRaises(HTTPException) as ctx:
+                    storage._sanitize_segment(bad_seg)
+                self.assertEqual(ctx.exception.status_code, 400)
 
     def test_parse_object_uri_rejects_traversal_and_cross_bucket(self):
         storage = self._load_storage(
@@ -344,6 +373,15 @@ class TestGemmaClientS3Storage(unittest.TestCase):
         fake_s3.get_object.return_value = {"Body": body_mock}
         self.assertEqual(storage.get_blob_content(uri), b"from-s3")
         body_mock.close.assert_called_once()
+
+        # 4b. Body.read() BotoCoreError maps to HTTP 502 and still closes Body
+        failing_body = MagicMock()
+        failing_body.read.side_effect = BotoCoreError()
+        fake_s3.get_object.return_value = {"Body": failing_body}
+        with self.assertRaises(HTTPException) as read_502:
+            storage.get_blob_content(uri)
+        self.assertEqual(read_502.exception.status_code, 502)
+        failing_body.close.assert_called_once()
 
         # 5. Structured error mapping on get_object failure
         fake_s3.get_object.side_effect = ClientError(

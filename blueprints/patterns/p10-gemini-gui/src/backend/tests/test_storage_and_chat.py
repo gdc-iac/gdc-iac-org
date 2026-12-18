@@ -214,6 +214,8 @@ class TestP10StorageAndChat(unittest.TestCase):
 
     def test_build_s3_client_typeerror_fallback(self):
         storage = self._load_storage({})
+        ca_file = self.tmp_path / "ca.crt"
+        ca_file.write_text("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n")
         calls = []
 
         def fake_config(**kwargs):
@@ -231,6 +233,7 @@ class TestP10StorageAndChat(unittest.TestCase):
             storage._build_s3_client(
                 endpoint="https://objectstorage.gdc.goog",
                 region="us-virginia1-a",
+                ca_bundle=str(ca_file),
             )
 
         self.assertEqual(len(calls), 2)
@@ -258,21 +261,47 @@ class TestP10StorageAndChat(unittest.TestCase):
             asyncio.run(storage.upload_file_to_gcs(upload, "u1", False))
         self.assertEqual(ctx_503.exception.status_code, 503)
 
-    def test_resolve_ca_bundle_missing_file_falls_back_to_true(self):
+    def test_resolve_ca_bundle_missing_file_fails_fast_when_required(self):
         missing_ca = self.tmp_path / "missing-ca.crt"
         storage = self._load_storage({"AWS_CA_BUNDLE": f" {missing_ca} "})
+        # Optional mode falls back to True
         self.assertIs(storage._resolve_ca_bundle(), True)
         self.assertIs(storage._resolve_ca_bundle("  "), True)
+        # Required mode (GDC-ag S3) fails fast on unset or missing CA bundle
+        with self.assertRaisesRegex(ValueError, "does not exist"):
+            storage._resolve_ca_bundle(require_ca=True)
+        with self.assertRaisesRegex(ValueError, "does not exist"):
+            storage._build_s3_client(
+                endpoint="https://objectstorage.gdc.goog",
+                region="us-virginia1-a",
+            )
+        with self.assertRaisesRegex(ValueError, "GDC Root CA bundle is required"):
+            self._load_storage({})._resolve_ca_bundle(require_ca=True)
 
-    def test_resolve_ca_bundle_falls_back_on_permission_error(self):
+    def test_resolve_ca_bundle_fails_fast_on_permission_error_when_s3_enabled(self):
         with patch.object(
             Path, "is_file", side_effect=PermissionError(13, "Permission denied")
         ):
             storage = self._load_storage(
-                {"AWS_CA_BUNDLE": "/restricted/gdc-root-ca.crt"}
+                {
+                    "S3_ENDPOINT": "https://objectstorage.gdc.goog",
+                    "S3_REGION": "us-virginia1-a",
+                    "AWS_CA_BUNDLE": "/restricted/gdc-root-ca.crt",
+                }
             )
-            self.assertIs(storage.S3_CA_BUNDLE, True)
-            self.assertIs(storage._resolve_ca_bundle("/restricted/gdc-root-ca.crt"), True)
+            self.assertIs(storage.S3_CA_BUNDLE, False)
+            self.assertIsNone(storage.s3_client)
+            with self.assertRaisesRegex(ValueError, "Cannot read GDC Root CA bundle"):
+                storage._resolve_ca_bundle("/restricted/gdc-root-ca.crt", require_ca=True)
+
+    def test_sanitize_segment_rejects_unsafe_path_tokens(self):
+        storage = self._load_storage({})
+        self.assertEqual(storage._sanitize_segment("brief.pdf"), "brief.pdf")
+        for bad_seg in ("", ".", "..", "%2e%2e", "%252e%252e", "a%2fb", "file\x00.txt"):
+            with self.subTest(seg=bad_seg):
+                with self.assertRaises(HTTPException) as ctx:
+                    storage._sanitize_segment(bad_seg)
+                self.assertEqual(ctx.exception.status_code, 400)
 
     def test_parse_object_uri_validation(self):
         storage = self._load_storage({"INPUT_BUCKET": "s3://p10-bucket/extra/subpath"})
@@ -353,6 +382,15 @@ class TestP10StorageAndChat(unittest.TestCase):
         self.assertEqual(storage.get_blob_content(uri), b"payload")
         body_mock.close.assert_called_once()
 
+        # get_object Body.read() BotoCoreError -> 502 and Body is still closed
+        failing_body = MagicMock()
+        failing_body.read.side_effect = BotoCoreError()
+        fake_s3.get_object.return_value = {"Body": failing_body}
+        with self.assertRaises(HTTPException) as read_502:
+            storage.get_blob_content(uri)
+        self.assertEqual(read_502.exception.status_code, 502)
+        failing_body.close.assert_called_once()
+
         # get_object BotoCoreError -> 502
         fake_s3.get_object.side_effect = BotoCoreError()
         with self.assertRaises(HTTPException) as get_502:
@@ -412,6 +450,8 @@ class TestP10StorageAndChat(unittest.TestCase):
         fake_types.content = fake_content_types  # type: ignore[attr-defined]
         fake_types.prediction_service = fake_pred_types  # type: ignore[attr-defined]
 
+        fake_channel = MagicMock()
+        fake_grpc.secure_channel.return_value = fake_channel
         sys.modules.pop("chat", None)
         with patch.dict(
             sys.modules,
@@ -437,6 +477,7 @@ class TestP10StorageAndChat(unittest.TestCase):
                     only_use_sources=False,
                 )
             )
+            chat.close_gdc_prediction_client()
 
         self.assertEqual(reply, "GDC Gemini answer")
         fake_vertexai.init.assert_not_called()
@@ -448,8 +489,13 @@ class TestP10StorageAndChat(unittest.TestCase):
         self.assertEqual(chan_kwargs["target"], "vertexai-endpoint.org-1.gdc.local:443")
         self.assertEqual(
             chan_kwargs["options"],
-            (("grpc.ssl_target_name_override", "vertexai-endpoint.org-1.gdc.local"),),
+            (
+                ("grpc.ssl_target_name_override", "vertexai-endpoint.org-1.gdc.local"),
+                ("grpc.max_send_message_length", -1),
+                ("grpc.max_receive_message_length", -1),
+            ),
         )
+        fake_channel.close.assert_called_once()
         gen_call = fake_client.generate_content.call_args.kwargs
         self.assertEqual(
             gen_call["request"].model,
@@ -458,6 +504,7 @@ class TestP10StorageAndChat(unittest.TestCase):
         self.assertEqual(
             gen_call["metadata"], [("authorization", "Bearer test-identity-token")]
         )
+        self.assertEqual(gen_call["timeout"], 120.0)
 
     def test_chat_has_no_zone1_default_and_decouples_from_s3_region(self):
         self._reset_env({"S3_REGION": "us-virginia1-a"})
@@ -518,18 +565,22 @@ class TestP10StorageAndChat(unittest.TestCase):
                 self.expired = True
                 self.token = None
                 self.audience = None
+                self._ca_cert_path = "/nonexistent/workstation/ca.crt"
                 self.refresh_calls = 0
+                self.lock_held_during_refresh = None
 
             def with_gdch_audience(self, audience: str):
                 self.audience = audience
                 return self
 
             def refresh(self, request):
+                self.lock_held_during_refresh = chat_ref["mod"]._gdc_adc_lock.locked()
                 self.refresh_calls += 1
                 self.token = f"adc-token-{self.refresh_calls}"
                 self.valid = True
                 self.expired = False
 
+        chat_ref: dict[str, types.ModuleType] = {}
         fake_creds = _FakeCreds()
         default_mock = MagicMock(return_value=(fake_creds, "sovereign-proj"))
 
@@ -548,6 +599,7 @@ class TestP10StorageAndChat(unittest.TestCase):
         class _FakeSession:
             def __init__(self):
                 self.verify = True
+                self.trust_env = True
                 self.closed = False
                 sessions_created.append(self)
 
@@ -572,14 +624,18 @@ class TestP10StorageAndChat(unittest.TestCase):
             },
         ):
             chat = importlib.import_module("chat")
+            chat_ref["mod"] = chat
 
-            # 1st call: acquires ADC, sets GDCH audience, refreshes once, closes session
+            # 1st call: acquires ADC, clears stale _ca_cert_path, sets trust_env=False, refreshes outside lock
             meta1 = chat._get_gdc_auth_metadata("https://vertexai-endpoint.org-1.gdc.local")
             self.assertEqual(meta1, [("authorization", "Bearer adc-token-1")])
             self.assertEqual(default_mock.call_count, 1)
             self.assertEqual(fake_creds.audience, "https://vertexai-endpoint.org-1.gdc.local")
+            self.assertIsNone(fake_creds._ca_cert_path)
+            self.assertFalse(fake_creds.lock_held_during_refresh)
             self.assertEqual(fake_creds.refresh_calls, 1)
             self.assertEqual(len(sessions_created), 1)
+            self.assertFalse(sessions_created[0].trust_env)
             self.assertTrue(sessions_created[0].closed)
 
             # 2nd call while valid and not expired: reuses cached token without refresh
@@ -687,6 +743,70 @@ class TestP10StorageAndChat(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "empty token"):
                 chat._get_gdc_auth_metadata("https://vertexai-endpoint.org-1.gdc.local")
             self.assertIsNone(chat._gdc_adc_creds)
+
+    def test_chat_validates_model_name_and_skips_thought_parts(self):
+        self._reset_env(
+            {
+                "PROJECT_ID": "sovereign-proj",
+                "VERTEX_LOCATION": "us-virginia1-a",
+            }
+        )
+        sys.modules.pop("chat", None)
+        with patch.dict(
+            sys.modules,
+            {
+                "database": SimpleNamespace(db=SimpleNamespace(fetch_one=AsyncMock())),
+                "storage": SimpleNamespace(get_blob_content=MagicMock()),
+                "models": SimpleNamespace(Message=SimpleNamespace),
+            },
+        ):
+            chat = importlib.import_module("chat")
+
+        self.assertEqual(
+            chat._format_gdc_model_resource(
+                "sovereign-proj", "us-virginia1-a", "gemini-2.5-flash"
+            ),
+            "projects/sovereign-proj/locations/us-virginia1-a/endpoints/gemini-2.5-flash",
+        )
+        valid_full = (
+            "projects/sovereign-proj/locations/us-virginia1-a/endpoints/gemini-2.5-pro"
+        )
+        self.assertEqual(
+            chat._format_gdc_model_resource(
+                "sovereign-proj", "us-virginia1-a", valid_full
+            ),
+            valid_full,
+        )
+
+        for bad_model in (
+            "projects/other-proj/locations/us-virginia1-a/endpoints/gemini-2.5-flash",
+            "projects/sovereign-proj/locations/other-zone/endpoints/gemini-2.5-flash",
+            "projects/sovereign-proj/locations/us-virginia1-a/endpoints/a/b",
+            "../evil",
+            "gemini/flash",
+            "gemini?foo=bar",
+            "-leading-dash",
+        ):
+            with self.subTest(model=bad_model):
+                with self.assertRaises(ValueError):
+                    chat._format_gdc_model_resource(
+                        "sovereign-proj", "us-virginia1-a", bad_model
+                    )
+
+        response = SimpleNamespace(
+            candidates=[
+                SimpleNamespace(
+                    content=SimpleNamespace(
+                        parts=[
+                            SimpleNamespace(text="internal reasoning", thought=True),
+                            SimpleNamespace(text="Final answer", thought=False),
+                            SimpleNamespace(text="."),
+                        ]
+                    )
+                )
+            ]
+        )
+        self.assertEqual(chat._extract_grpc_response_text(response), "Final answer.")
 
 
 if __name__ == "__main__":

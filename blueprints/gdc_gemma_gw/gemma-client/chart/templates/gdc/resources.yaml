@@ -13,9 +13,52 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 */ -}}
-{{- if .Values.gdc.enabled }}
+{{- $gdc := .Values.gdc | default dict -}}
+{{- if $gdc.enabled }}
 {{- $ns := include "gemma-gemma-client.namespace" . -}}
 {{- $projectId := .Values.global.projectId | default $ns -}}
+{{- $globalCfg := $gdc.global | default dict -}}
+{{- $zonalCfg := $gdc.zonal | default dict -}}
+{{- $renderGlobal := true -}}
+{{- if hasKey $globalCfg "enabled" -}}
+  {{- $renderGlobal = $globalCfg.enabled -}}
+{{- end -}}
+{{- $renderZonal := true -}}
+{{- if hasKey $zonalCfg "enabled" -}}
+  {{- $renderZonal = $zonalCfg.enabled -}}
+{{- end -}}
+
+{{- if $renderGlobal }}
+# ==============================================================================
+# Global API (`GLOBAL_API_KUBECONFIG`: `*.global.gdc.goog/v1`)
+# ==============================================================================
+apiVersion: iam.global.gdc.goog/v1
+kind: IAMRoleBinding
+metadata:
+  name: gemma-client-sa--project-bucket-object-admin
+  namespace: {{ $projectId }}
+  labels:
+    iam.global.gdc.goog/iam-role-name: project-bucket-object-admin
+    {{- include "gemma-gemma-client.labels" . | nindent 4 }}
+spec:
+  roleRef:
+    apiGroup: iam.global.gdc.goog
+    kind: IAMRole
+    name: project-bucket-object-admin
+  subjects:
+    - kind: ServiceAccount
+      name: gemma-client-sa
+      namespace: {{ $projectId }}
+{{- end }}
+
+{{- if and $renderGlobal $renderZonal }}
+---
+{{- end }}
+
+{{- if $renderZonal }}
+# ==============================================================================
+# Zonal Management API (`MANAGEMENT_API_SERVER_KUBECONFIG`: DBCluster)
+# ==============================================================================
 apiVersion: v1
 kind: Secret
 metadata:
@@ -25,7 +68,7 @@ metadata:
     {{- include "gemma-gemma-client.labels" . | nindent 4 }}
 type: Opaque
 data:
-  gemma-client-db: {{ .Values.gdc.db.base64EncodedPassword | default "Q0hBTkdFX01FX0RCX0FETUlOX1BBU1NXT1JE" | quote }}
+  gemma-client-db: {{ ($gdc.db.base64EncodedPassword | default "Q0hBTkdFX01FX0RCX0FETUlOX1BBU1NXT1JE") | quote }}
 ---
 apiVersion: postgresql.dbadmin.gdc.goog/v1
 kind: DBCluster
@@ -49,22 +92,5 @@ spec:
       disks:
         - name: DataDisk
           size: 50Gi
----
-apiVersion: iam.global.gdc.goog/v1
-kind: IAMRoleBinding
-metadata:
-  name: gemma-client-sa--project-bucket-object-admin
-  namespace: {{ $projectId }}
-  labels:
-    iam.global.gdc.goog/iam-role-name: project-bucket-object-admin
-    {{- include "gemma-gemma-client.labels" . | nindent 4 }}
-spec:
-  roleRef:
-    apiGroup: iam.global.gdc.goog
-    kind: IAMRole
-    name: project-bucket-object-admin
-  subjects:
-    - kind: ServiceAccount
-      name: gemma-client-sa
-      namespace: {{ $projectId }}
+{{- end }}
 {{- end }}

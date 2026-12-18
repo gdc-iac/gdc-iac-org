@@ -23,13 +23,29 @@
 {{- if hasKey $caBundle "enabled" -}}
   {{- $caEnabled = $caBundle.enabled -}}
 {{- end -}}
+{{- $gdcTlsNeeded := not (not .Values.apps.s3Endpoint) -}}
+{{- if and .Values.apps.s3Endpoint (not $caEnabled) -}}
+  {{- fail "apps.caBundle.enabled must be true when apps.s3Endpoint is set (GDC-ag S3 requires the org Root CA)" -}}
+{{- end -}}
+{{- $mountCaBundle := and $gdcTlsNeeded $caEnabled -}}
 {{- $caSecretName := $caBundle.secretName | default "gdc-root-ca" -}}
 {{- $caCertKey := $caBundle.certKey | default "ca.crt" -}}
 {{- $caMountDir := ($caBundle.mountPath | default "/etc/gdc-certs") | trimSuffix "/" -}}
 {{- $caFilePath := printf "%s/%s" $caMountDir $caCertKey -}}
 {{- $caOptional := true -}}
-{{- if hasKey $caBundle "optional" -}}
+{{- if .Values.apps.s3Endpoint -}}
+  {{- $caOptional = false -}}
+{{- end -}}
+{{- if and (hasKey $caBundle "optional") (kindIs "bool" $caBundle.optional) -}}
   {{- $caOptional = $caBundle.optional -}}
+{{- end -}}
+{{- $enableGcsUpload := true -}}
+{{- if hasKey .Values.apps "enableGcsUpload" -}}
+  {{- $enableGcsUpload = .Values.apps.enableGcsUpload -}}
+{{- end -}}
+{{- $enableOidc := true -}}
+{{- if hasKey .Values.apps "enableOidc" -}}
+  {{- $enableOidc = .Values.apps.enableOidc -}}
 {{- end -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -91,28 +107,27 @@ spec:
         - name: INPUT_BUCKET
           value: {{ if .Values.apps.s3Endpoint }}{{ printf "s3://%s" $bucket | quote }}{{ else }}{{ printf "gs://%s" $bucket | quote }}{{ end }}
         - name: ENABLE_GCS_UPLOAD
-          value: {{ .Values.apps.enableGcsUpload | default "true" | quote }}
+          value: {{ $enableGcsUpload | toString | quote }}
         {{- if .Values.apps.s3Endpoint }}
         - name: S3_ENDPOINT
           value: {{ .Values.apps.s3Endpoint | quote }}
         - name: S3_REGION
           value: {{ required "apps.s3Region is required when apps.s3Endpoint is set (e.g., us-virginia1-a)" .Values.apps.s3Region | quote }}
-        {{- if .Values.apps.s3CredentialsSecret }}
+        {{- $s3CredsSecret := required "apps.s3CredentialsSecret is required when apps.s3Endpoint is set (e.g., object-storage-key-std-sa-<hash>)" .Values.apps.s3CredentialsSecret }}
         - name: AWS_ACCESS_KEY_ID
           valueFrom:
             secretKeyRef:
-              name: {{ .Values.apps.s3CredentialsSecret | quote }}
+              name: {{ $s3CredsSecret | quote }}
               key: access-key-id
               optional: true
         - name: AWS_SECRET_ACCESS_KEY
           valueFrom:
             secretKeyRef:
-              name: {{ .Values.apps.s3CredentialsSecret | quote }}
+              name: {{ $s3CredsSecret | quote }}
               key: secret-access-key
               optional: true
         {{- end }}
-        {{- end }}
-        {{- if $caEnabled }}
+        {{- if $mountCaBundle }}
         - name: AWS_CA_BUNDLE
           value: {{ $caFilePath | quote }}
         - name: REQUESTS_CA_BUNDLE
@@ -132,7 +147,7 @@ spec:
         - name: GATEWAY_URL
           value: {{ .Values.apps.gatewayUrl | default "http://gemma-gateway/v1" | quote }}
         - name: ENABLE_OIDC
-          value: {{ .Values.apps.enableOidc | default "true" | quote }}
+          value: {{ $enableOidc | toString | quote }}
         - name: KEYCLOAK_URL
           value: {{ .Values.apps.keycloakUrl | default "http://keycloak-svc:8080/auth/realms/gdc-rag-realm" | quote }}
         volumeMounts:
@@ -141,7 +156,7 @@ spec:
         - name: db-ca
           mountPath: /etc/db-tls
           readOnly: true
-        {{- if $caEnabled }}
+        {{- if $mountCaBundle }}
         - name: gdc-ca-bundle
           mountPath: {{ $caMountDir | quote }}
           readOnly: true
@@ -156,7 +171,7 @@ spec:
           items:
           - key: ca.crt
             path: ca.crt
-      {{- if $caEnabled }}
+      {{- if $mountCaBundle }}
       - name: gdc-ca-bundle
         secret:
           secretName: {{ $caSecretName | quote }}

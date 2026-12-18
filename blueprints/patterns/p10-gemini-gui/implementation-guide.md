@@ -88,11 +88,11 @@ docker login ${INSTANCE_URL} --username ${ROBOT_NAME} --password ${ROBOT_SECRET}
 ```
 2. Tag and push the custom chatbot images:
 ```bash
-docker tag p10-frontend:latest harbor.shared-services.gdc.local/my-org/p10-frontend:latest
-docker push harbor.shared-services.gdc.local/my-org/p10-frontend:latest
+docker tag p10-frontend:latest harbor.shared-services.gdc.local/blueprint-images/p10-frontend:latest
+docker push harbor.shared-services.gdc.local/blueprint-images/p10-frontend:latest
 
-docker tag p10-backend:latest harbor.shared-services.gdc.local/my-org/p10-backend:latest
-docker push harbor.shared-services.gdc.local/my-org/p10-backend:latest
+docker tag p10-backend:latest harbor.shared-services.gdc.local/blueprint-images/p10-backend:latest
+docker push harbor.shared-services.gdc.local/blueprint-images/p10-backend:latest
 ```
 
 ### 1.2 Create Image Pull Secret
@@ -562,7 +562,7 @@ spec:
           type: RuntimeDefault
       containers:
       - name: frontend
-        image: harbor.shared-services.gdc.local/my-org/p10-frontend:latest
+        image: harbor.shared-services.gdc.local/blueprint-images/p10-frontend:latest
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true

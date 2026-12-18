@@ -25,6 +25,27 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "apps\\.s3Region is required when apps\\.s3Endpoint is set"
+  - it: should fail when apps.s3Endpoint is set without apps.s3CredentialsSecret
+    set:
+      apps:
+        s3Endpoint: https://objectstorage.ci.internal
+        s3Region: us-virginia1-a
+    template: templates/apps/workloads.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "apps\\.s3CredentialsSecret is required when apps\\.s3Endpoint is set"
+  - it: should fail when apps.s3Endpoint is set with apps.caBundle.enabled false
+    set:
+      apps:
+        s3Endpoint: https://objectstorage.ci.internal
+        s3Region: us-virginia1-a
+        s3CredentialsSecret: object-storage-key-std-sa-example
+        caBundle:
+          enabled: false
+    template: templates/apps/workloads.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "apps\\.caBundle\\.enabled must be true when apps\\.s3Endpoint is set"
   - it: should render User Cluster workloads with GDC-ag S3 credentials, CA bundle, imagePullSecrets, and IfNotPresent
     set:
       global:
@@ -126,6 +147,10 @@ tests:
           path: spec.template.spec.volumes[2].secret.secretName
           value: gdc-root-ca
         documentIndex: 0
+      - equal:
+          path: spec.template.spec.volumes[2].secret.optional
+          value: false
+        documentIndex: 0
       - isKind:
           of: Deployment
         documentIndex: 2
@@ -168,7 +193,7 @@ tests:
           path: spec.ports[0].targetPort
           value: 8080
         documentIndex: 3
-  - it: should omit S3 env vars and decouple VERTEX_LOCATION when apps.s3Endpoint is empty (GCP Stepping-Stone)
+  - it: should omit S3 and CA bundle env vars and decouple VERTEX_LOCATION when apps.s3Endpoint and apps.geminiEndpoint are empty (GCP Stepping-Stone)
     set:
       global:
         projectId: gcp-stepping-proj
@@ -184,13 +209,29 @@ tests:
           path: spec.template.spec.containers[0].env[1].value
           value: gs://gemini-gui-files-gcp-stepping-proj
         documentIndex: 0
-      - equal:
-          path: spec.template.spec.containers[0].env[5].name
-          value: VERTEX_LOCATION
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: VERTEX_LOCATION
+            value: us-central1
         documentIndex: 0
-      - equal:
-          path: spec.template.spec.containers[0].env[5].value
-          value: us-central1
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AWS_CA_BUNDLE
+          any: true
+        documentIndex: 0
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: REQUESTS_CA_BUNDLE
+          any: true
+        documentIndex: 0
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: gdc-ca-bundle
+          any: true
         documentIndex: 0
       - notContains:
           path: spec.template.spec.containers[0].env
@@ -218,6 +259,7 @@ tests:
       apps:
         s3Endpoint: https://objectstorage.ci.internal
         s3Region: us-virginia1-a
+        s3CredentialsSecret: object-storage-key-std-sa-example
         inputBucket: s3://fqbn-custom-tenant-bucket
         geminiEndpoint: vertexai-endpoint.org-1.gdc.local
         vertexLocation: us-virginia1-a
@@ -291,7 +333,7 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
-  - it: should render DBCluster, ProjectServiceAccount, IAMRoleBindings, and Bucket when gdc.enabled is true
+  - it: should render Global and Zonal GDC resources when gdc.enabled is true
     set:
       gdc:
         enabled: true
@@ -305,63 +347,63 @@ tests:
       - hasDocuments:
           count: 6
       - isKind:
-          of: Secret
-        documentIndex: 0
-      - equal:
-          path: metadata.name
-          value: db-pw-gemini-db
-        documentIndex: 0
-      - isKind:
-          of: DBCluster
-        documentIndex: 1
-      - equal:
-          path: metadata.name
-          value: gemini-db
-        documentIndex: 1
-      - equal:
-          path: spec.availability.enableHighAvailability
-          value: true
-        documentIndex: 1
-      - equal:
-          path: spec.primarySpec.version
-          value: "15"
-        documentIndex: 1
-      - equal:
-          path: spec.primarySpec.adminUser.passwordRef.name
-          value: db-pw-gemini-db
-        documentIndex: 1
-      - isKind:
           of: ProjectServiceAccount
-        documentIndex: 2
+        documentIndex: 0
       - equal:
           path: metadata.name
           value: gemini-gui-sa
-        documentIndex: 2
+        documentIndex: 0
       - isKind:
           of: IAMRoleBinding
-        documentIndex: 3
+        documentIndex: 1
       - equal:
           path: spec.roleRef.apiGroup
           value: iam.global.gdc.goog
-        documentIndex: 3
+        documentIndex: 1
       - equal:
           path: spec.roleRef.name
           value: project-bucket-object-admin
-        documentIndex: 3
+        documentIndex: 1
       - isKind:
           of: IAMRoleBinding
-        documentIndex: 4
+        documentIndex: 2
       - equal:
           path: metadata.name
           value: gemini-gui-sa--ai-large-gemini-developer
-        documentIndex: 4
+        documentIndex: 2
       - equal:
           path: spec.roleRef.apiGroup
           value: iam.global.gdc.goog
-        documentIndex: 4
+        documentIndex: 2
       - equal:
           path: spec.roleRef.name
           value: ai-large-gemini-developer
+        documentIndex: 2
+      - isKind:
+          of: Secret
+        documentIndex: 3
+      - equal:
+          path: metadata.name
+          value: db-pw-gemini-db
+        documentIndex: 3
+      - isKind:
+          of: DBCluster
+        documentIndex: 4
+      - equal:
+          path: metadata.name
+          value: gemini-db
+        documentIndex: 4
+      - equal:
+          path: spec.availability.enableHighAvailability
+          value: true
+        documentIndex: 4
+      - equal:
+          path: spec.primarySpec.version
+          value: "15"
+        documentIndex: 4
+      - equal:
+          path: spec.primarySpec.adminUser.passwordRef.name
+          value: db-pw-gemini-db
         documentIndex: 4
       - isKind:
           of: Bucket
@@ -377,6 +419,62 @@ tests:
           path: spec.storageClass
           value: Standard
         documentIndex: 5
+  - it: should render only Global API CRDs when gdc.global.enabled is true and gdc.zonal.enabled is false
+    set:
+      gdc:
+        enabled: true
+        global:
+          enabled: true
+        zonal:
+          enabled: false
+      apps:
+        enabled: false
+      global:
+        namespace: custom-tenant-ns
+        projectId: custom-tenant-proj
+    template: templates/gdc/resources.yaml
+    asserts:
+      - hasDocuments:
+          count: 3
+      - isKind:
+          of: ProjectServiceAccount
+        documentIndex: 0
+      - isKind:
+          of: IAMRoleBinding
+        documentIndex: 1
+      - isKind:
+          of: IAMRoleBinding
+        documentIndex: 2
+  - it: should render only Zonal Management API CRDs and cap Bucket name at 55 chars when gdc.global.enabled is false
+    set:
+      gdc:
+        enabled: true
+        global:
+          enabled: false
+        zonal:
+          enabled: true
+      apps:
+        enabled: false
+      global:
+        namespace: custom-tenant-ns
+        projectId: very-long-enterprise-tenant-project-identifier-1234567890
+    template: templates/gdc/resources.yaml
+    asserts:
+      - hasDocuments:
+          count: 3
+      - isKind:
+          of: Secret
+        documentIndex: 0
+      - isKind:
+          of: DBCluster
+        documentIndex: 1
+      - isKind:
+          of: Bucket
+        documentIndex: 2
+      - equal:
+          path: metadata.name
+          value: gemini-gui-files-very-long-enterprise-tenant-project-id
+        documentIndex: 2
   - it: should keep Day-2 Failover disabled even when gdc.enabled is true unless explicitly triggered
     set:
       gdc:
