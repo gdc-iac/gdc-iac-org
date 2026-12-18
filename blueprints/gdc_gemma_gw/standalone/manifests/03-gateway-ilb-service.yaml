@@ -3,6 +3,9 @@
 # Pair with a ProjectNetworkPolicy on the zonal management API server to authorize caller projects.
 # For External Load Balancer (ELB) exposure, omit the internal annotation and allow client ipBlocks
 # in a ProjectNetworkPolicy (ELB uses Direct Server Return).
+# Note: GDC LoadBalancer Services perform Layer 4 TCP/UDP passthrough without terminating TLS.
+# When omitting an optional Gateway API controller, terminate TLS directly on gemma-gateway
+# or an in-namespace TLS proxy using a cert-manager certificate.
 apiVersion: v1
 kind: Service
 metadata:

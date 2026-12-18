@@ -3,6 +3,9 @@
 # Note: GDC network policies evaluate additively. NetworkPolicy Allow rules isolate
 # intra-cluster pods/namespaces only after removing or replacing
 # base-policy-allow-intra-project-traffic or adding explicit Deny ProjectNetworkPolicy rules.
+# Apply replacement Allow policies and verify they are ready before deleting
+# base-policy-allow-intra-project-traffic; deleting it first immediately blocks all
+# intra-project traffic across every zone.
 # Cross-project and org-external traffic (including ELB DSR clients) must be authorized
 # separately using a ProjectNetworkPolicy applied to the zonal management API server.
 apiVersion: networking.k8s.io/v1

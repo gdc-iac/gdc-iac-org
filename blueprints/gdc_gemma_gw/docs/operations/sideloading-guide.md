@@ -397,7 +397,7 @@ Depending on whether the client application runs in the **same standard cluster*
 Workloads running in different namespaces within the same standard cluster can directly address the Inference Gateway via internal Kubernetes DNS:
 `http://gemma-gateway.gemma-inference.svc.cluster.local/v1`
 
-Apply a standard Kubernetes `NetworkPolicy` inside the serving namespace (`gemma-inference`) to authorize incoming traffic from caller namespaces. Note that GDC network policies evaluate additively: `NetworkPolicy` `Allow` rules isolate intra-cluster pods and namespaces only after removing or replacing the default `base-policy-allow-intra-project-traffic` policy, or adding explicit `Deny` `ProjectNetworkPolicy` rules:
+Apply a standard Kubernetes `NetworkPolicy` inside the serving namespace (`gemma-inference`) to authorize incoming traffic from caller namespaces. Note that GDC network policies evaluate additively: `NetworkPolicy` `Allow` rules isolate intra-cluster pods and namespaces only after removing or replacing the default `base-policy-allow-intra-project-traffic` policy, or adding explicit `Deny` `ProjectNetworkPolicy` rules. Apply replacement `Allow` policies and verify they are ready before deleting `base-policy-allow-intra-project-traffic`, because deleting it first immediately blocks all intra-project traffic across every zone:
 
 **Example: Intra-Cluster NetworkPolicy (`gateway-allow-ingress.yaml`)**
 ```yaml
@@ -443,10 +443,10 @@ If the client application resides in a separate standard cluster or project, it 
      selector:
        app: gemma-gateway
    ```
-   Pair this with a `ProjectNetworkPolicy` on the zonal management API server authorizing caller projects (or client `ipBlocks` if exposing via ELB without the `internal` annotation, because ELB uses Direct Server Return).
+   Pair this with a `ProjectNetworkPolicy` on the zonal management API server authorizing caller projects (or client `ipBlocks` if exposing via ELB without the `internal` annotation, because ELB uses Direct Server Return). Because GDC `LoadBalancer` Services perform Layer 4 TCP/UDP passthrough without terminating TLS, omitting the optional Gateway API controller requires terminating TLS directly on `gemma-gateway` or an in-namespace TLS proxy using a `cert-manager` certificate so tokens, API keys, and OIDC flows are not sent in cleartext.
 
 2. **Optional Customer-Managed L7 Gateway API (`02-gateway-httproute.yaml`):**
-   If you have installed a customer-managed Gateway API controller (such as Envoy Gateway) backed by a standard-cluster `LoadBalancer` Service, bind an `HTTPRoute` to your `Gateway` (or enable `apps.httpRoute.enabled=true` in `standalone/chart`):
+   If you have installed a customer-managed Gateway API controller (such as Envoy Gateway) backed by a standard-cluster `LoadBalancer` Service (add `networking.gke.io/load-balancer-type: internal` when internal ILB exposure is intended; omitting it provisions an external load balancer from the external IP pool), bind an `HTTPRoute` to your `Gateway` (or enable `apps.httpRoute.enabled=true` in `standalone/chart`):
 
    ```yaml
    apiVersion: gateway.networking.k8s.io/v1

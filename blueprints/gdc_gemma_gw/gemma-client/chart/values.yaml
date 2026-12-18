@@ -69,7 +69,9 @@ apps:
   hostnames: []
   # Frontend Kubernetes Service exposure (standard clusters configure L4 ILB/ELB via Service type=LoadBalancer).
   # For zonal ILB, set type: "LoadBalancer" and internal: true
-  # (which emits networking.gke.io/load-balancer-type: internal).
+  # (which emits networking.gke.io/load-balancer-type: internal; leaving internal: false with
+  # type: "LoadBalancer" provisions an ELB from the external IP pool). Note: L4 LoadBalancer
+  # does not terminate TLS; terminate TLS on an in-namespace proxy or an L7 Gateway.
   frontendService:
     type: "ClusterIP"
     port: 80

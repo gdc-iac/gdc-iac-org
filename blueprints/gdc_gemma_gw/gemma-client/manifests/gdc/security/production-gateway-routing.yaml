@@ -2,6 +2,8 @@
 # Standard clusters do not ship a managed L7 Gateway controller. Apply this manifest only
 # after installing a customer-managed controller (for example, Envoy Gateway) and update
 # parentRefs and hostnames to match your Gateway and private DNS configuration.
+# Add `networking.gke.io/load-balancer-type: internal` on the controller's LoadBalancer Service
+# for internal ILB exposure (omitting it provisions an ELB from the external IP pool).
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:

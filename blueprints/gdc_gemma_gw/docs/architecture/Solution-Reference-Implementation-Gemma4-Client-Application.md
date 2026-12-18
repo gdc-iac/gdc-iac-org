@@ -529,7 +529,7 @@ kubectl apply -f client-deployments.yaml
 
 # Section 5: Unified Ingress Exposure (Gateway API)
 
-To satisfy strict web-browser OIDC and CORS constraints, the Keycloak auth server, FastAPI backend, and React frontend must share the same origin hostname (`app.gdc.local`). Expose them using standard Kubernetes Gateway API resources (`Gateway`, `HTTPRoute`) bound to the platform `GatewayClass` with rewrite routing:
+To satisfy strict web-browser OIDC and CORS constraints, the Keycloak auth server, FastAPI backend, and React frontend must share the same origin hostname (`app.gdc.local`). Expose them using standard Kubernetes Gateway API resources (`Gateway`, `HTTPRoute`) managed by a customer-managed Gateway API controller (such as Envoy Gateway or NGINX Gateway Fabric) with rewrite routing. Add the `networking.gke.io/load-balancer-type: internal` annotation to the controller or reverse-proxy `LoadBalancer` Service when internal ILB exposure is intended (omitting it provisions an external load balancer from the external IP pool):
 
 ```yaml
 # production-gateway-routing.yaml (targets a customer-managed Gateway on a standard cluster)
@@ -591,7 +591,7 @@ By default, GDC air-gapped environments enforce strict network isolation (deny-b
 If the client application (e.g. `backend` deployment) is running in a different namespace within the same standard cluster as the Inference Gateway (`gemma-inference`), it can address the gateway directly using KubeDNS:
 `http://gemma-gateway.gemma-inference.svc.cluster.local`
 
-To allow this traffic once intra-project traffic is restricted, apply a `NetworkPolicy` inside the serving namespace (`gemma-inference`) that permits ingress from the client namespace. Note that GDC network policies evaluate additively: `NetworkPolicy` `Allow` rules isolate intra-cluster pods and namespaces only after removing or replacing the default `base-policy-allow-intra-project-traffic` policy, or adding explicit `Deny` `ProjectNetworkPolicy` rules:
+To allow this traffic once intra-project traffic is restricted, apply a `NetworkPolicy` inside the serving namespace (`gemma-inference`) that permits ingress from the client namespace. Note that GDC network policies evaluate additively: `NetworkPolicy` `Allow` rules isolate intra-cluster pods and namespaces only after removing or replacing the default `base-policy-allow-intra-project-traffic` policy, or adding explicit `Deny` `ProjectNetworkPolicy` rules. Apply replacement `Allow` policies and verify they are ready before deleting `base-policy-allow-intra-project-traffic`, because deleting it first immediately blocks all intra-project traffic across every zone:
 
 ```yaml
 # gateway-network-policy.yaml

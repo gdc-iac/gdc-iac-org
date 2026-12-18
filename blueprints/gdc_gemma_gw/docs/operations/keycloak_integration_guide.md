@@ -29,7 +29,7 @@ This guide outlines how to transition the P6 Resilient RAG Agent and Gemma Clien
 ### GDC Standard Cluster Ingress & Gateway Configuration (Gateway API)
 > [!NOTE]
 > **Standard Cluster Requirement:**
-> GDC-ag standard clusters do not ship a pre-installed managed L7 Gateway API controller. Install a customer-managed Gateway API controller (such as Envoy Gateway or NGINX Gateway Fabric) backed by a standard-cluster `Service` (`type: LoadBalancer`), then expose Keycloak using an `HTTPRoute` pointing at your `Gateway`:
+> GDC-ag standard clusters do not ship a pre-installed managed L7 Gateway API controller. Install a customer-managed Gateway API controller (such as Envoy Gateway or NGINX Gateway Fabric) backed by a standard-cluster `Service` (`type: LoadBalancer`; add `networking.gke.io/load-balancer-type: internal` for internal ILB exposure, as omitting it provisions an external load balancer from the external IP pool), then expose Keycloak using an `HTTPRoute` pointing at your `Gateway`:
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -351,7 +351,7 @@ To maintain operational compliance, you must separate the emulated staging sandb
 When migrating your tested OIDC architecture into actual production deployment on physical GDC Air-Gapped rack hardware, you must harden four critical boundaries:
 
 ### 1. Transition to Customer-Managed Kubernetes Gateway API
-Do not deploy the staging Nginx sidecar proxy container inside GDC production. On a GDC-ag standard cluster, expose Keycloak, RAG backend services, and static UI bundles through a customer-managed Gateway API controller (such as Envoy Gateway) backed by a standard-cluster `Service` (`type: LoadBalancer`):
+Do not deploy the staging Nginx sidecar proxy container inside GDC production. On a GDC-ag standard cluster, expose Keycloak, RAG backend services, and static UI bundles through a customer-managed Gateway API controller (such as Envoy Gateway) backed by a standard-cluster `Service` (`type: LoadBalancer`; add `networking.gke.io/load-balancer-type: internal` for internal ILB exposure, as omitting it provisions an external load balancer from the external IP pool):
 
 ```yaml
 # production-gateway-routing.yaml

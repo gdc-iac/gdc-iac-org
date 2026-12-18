@@ -250,7 +250,7 @@ spec:
 
 ### **Phase 4: Expose Unified Services via Customer-Managed Kubernetes Gateway API**
 
-Standard clusters do not pre-install a managed L7 Gateway controller. In GDC production, install a customer-managed Gateway API controller (such as Envoy Gateway) backed by a standard-cluster `Service` (`type: LoadBalancer`), then bind an `HTTPRoute` to your `Gateway`:
+Standard clusters do not pre-install a managed L7 Gateway controller. In GDC production, install a customer-managed Gateway API controller (such as Envoy Gateway) backed by a standard-cluster `Service` (`type: LoadBalancer`; add `networking.gke.io/load-balancer-type: internal` for internal ILB exposure, as omitting it provisions an external load balancer from the external IP pool), then bind an `HTTPRoute` to your `Gateway`:
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
