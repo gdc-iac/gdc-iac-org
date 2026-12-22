@@ -1,0 +1,128 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Argo CD Application deploying Kyverno (HA air-gapped) from an internal Managed
+# Harbor OCI Helm chart repository combined with Git-managed values.
+#
+# Prerequisites:
+#   1. Render this manifest and kyverno-values-airgap.yaml with
+#      policy/kyverno/scripts/render-manifests.sh (mirroring
+#      foundations-argo/scripts/render-manifests.sh) and commit the rendered
+#      kyverno-values-airgap.yaml into your downstream GitOps repository before
+#      Argo CD syncs it. The script's explicit envsubst allowlist preserves the
+#      Argo CD '$values' multi-source reference below.
+#   2. Register the Harbor OCI repository in Argo CD with the internal root CA
+#      (and credentials if private) via an Argo CD repository Secret with
+#      'type: helm' and 'enableOCI: "true"'. Omit the 'oci://' scheme from
+#      repoURL to match Argo CD's standard OCI Helm chart convention (see
+#      foundations-argo/apps/ci/test-values.yaml for a scheme-less OCI example).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: kyverno
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gdc-supply-chain-security
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: ${ARGOCD_PROJECT}
+  sources:
+    - repoURL: ${OCI_CHARTS_REPO_URL}
+      chart: kyverno
+      # Pin the mirrored Helm chart version: 3.3.9 bundles Kyverno v1.13.6
+      # (final patch of v1.13.x; evaluate upstream v1.20.x / chart 3.10.x for
+      # ongoing community patch support and CEL-based policies).
+      targetRevision: 3.3.9
+      helm:
+        releaseName: kyverno
+        valueFiles:
+          - $values/${KYVERNO_VALUES_FILE}
+    - repoURL: ${GIT_REPO_URL}
+      targetRevision: ${GIT_TARGET_REVISION}
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kyverno
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      # Required for large Kyverno CRDs (avoids 262144-byte last-applied-configuration limit).
+      - ServerSideApply=true
+      # Ensures Argo CD does not overwrite ignored webhook fields during sync.
+      - RespectIgnoreDifferences=true
+  # Kyverno dynamically manages webhook configurations and injects CA bundles at runtime.
+  ignoreDifferences:
+    - group: admissionregistration.k8s.io
+      kind: ValidatingWebhookConfiguration
+      jqPathExpressions:
+        - .webhooks[]?.clientConfig.caBundle
+        - .webhooks[]?.rules
+    - group: admissionregistration.k8s.io
+      kind: MutatingWebhookConfiguration
+      jqPathExpressions:
+        - .webhooks[]?.clientConfig.caBundle
+        - .webhooks[]?.rules
+
+# -----------------------------------------------------------------------------
+# Workload Application Note: Handling verify-image-signature 'mutateDigest: true'
+# (relevant once promoted to Enforce in Phase 3; mutateDigest defaults to false
+# while in Audit mode).
+#
+# PREFERRED APPROACH:
+#   Pin immutable '@sha256:' digests directly in your GitOps Helm values or
+#   Kustomize overlays (e.g., repo/app:1.2.3@sha256:<64-hex>). When Git already
+#   contains the exact digest, Kyverno's mutateDigest makes no diff and Argo CD
+#   remains 100% deterministic with zero ignoreDifferences rules.
+#
+# TRANSITIONAL WORKAROUND (during rollout while manifests still use mutable tags):
+#   Add the following ignoreDifferences block (together with
+#   syncOptions: [RespectIgnoreDifferences=true]) to workload Argo CD Applications
+#   so Argo CD does not enter a sync loop when Kyverno appends '@sha256:...' at
+#   admission time. Always use optional '[]?' on initContainers so jq does not
+#   error on workloads without initContainers:
+#
+#   syncPolicy:
+#     syncOptions:
+#       - RespectIgnoreDifferences=true
+#   ignoreDifferences:
+#     - group: apps
+#       kind: Deployment
+#       jqPathExpressions:
+#         - .spec.template.spec.containers[].image
+#         - .spec.template.spec.initContainers[]?.image
+#     - group: apps
+#       kind: StatefulSet
+#       jqPathExpressions:
+#         - .spec.template.spec.containers[].image
+#         - .spec.template.spec.initContainers[]?.image
+#     - group: apps
+#       kind: DaemonSet
+#       jqPathExpressions:
+#         - .spec.template.spec.containers[].image
+#         - .spec.template.spec.initContainers[]?.image
+#     - group: batch
+#       kind: Job
+#       jqPathExpressions:
+#         - .spec.template.spec.containers[].image
+#         - .spec.template.spec.initContainers[]?.image
+#     - group: batch
+#       kind: CronJob
+#       jqPathExpressions:
+#         - .spec.jobTemplate.spec.template.spec.containers[].image
+#         - .spec.jobTemplate.spec.template.spec.initContainers[]?.image
+# -----------------------------------------------------------------------------

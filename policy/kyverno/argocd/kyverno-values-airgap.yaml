@@ -1,0 +1,414 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Production High-Availability (HA) Helm values for Kyverno (chart v3.3.9 /
+# Kyverno v1.13.6 — final patch of the v1.13.x line) on Google Distributed Cloud
+# air-gapped (GDCag v1.15+ / v1.16.2).
+#
+# Version lifecycle note:
+#   These values pin Kyverno v1.13.6 (chart 3.3.9) for compatibility with
+#   kyverno.io/v1 ClusterPolicy and kyverno.io/v2 PolicyException deployments.
+#   Upstream community patch support tracks only the latest minor line (v1.20.0 /
+#   chart 3.10.0 as of late 2026), and v1.14+ transitions toward CEL-based
+#   ValidatingPolicy / ImageValidatingPolicy CRDs. Plan upgrades accordingly.
+#
+# Prerequisites:
+#   0. Render this file with policy/kyverno/scripts/render-manifests.sh into your
+#      downstream GitOps repository before Argo CD syncs it.
+#   1. Mirror all Kyverno container images, the shell-bearing kubectl wrapper
+#      and busybox helper images, and the Kyverno Helm chart into Managed Harbor
+#      (${HARBOR_HOST}).
+#   2. Populate global.caCertificates.data below with the PEM-encoded GDCag
+#      organization / Harbor root CA certificate bundle before Argo CD syncs
+#      this file (chart v3.3.x creates a ConfigMap mounted with
+#      subPath: ca-certificates.crt onto /etc/ssl/certs/ca-certificates.crt
+#      across admissionController, backgroundController, and reportsController).
+#   3. If Harbor projects are private, create a kubernetes.io/dockerconfigjson
+#      Secret named 'harbor-pull-secret' in the 'kyverno' namespace, uncomment
+#      global.imagePullSecrets (for pulling Kyverno controller/hook/test images)
+#      and top-level existingImagePullSecrets (for verifyImages OCI lookups),
+#      and set features.registryClient.credentialHelpers to ["default"].
+
+global:
+  image:
+    registry: ${HARBOR_HOST}
+  # Optional pull secret inherited by all four Kyverno controllers, cleanup/CRD
+  # hook Jobs, and Helm test pods when Harbor projects are private:
+  # imagePullSecrets:
+  #   - name: harbor-pull-secret
+  # Chart v3.3.x native custom CA injection across admissionController,
+  # backgroundController, and reportsController.
+  # IMPORTANT: Use global.caCertificates.data (not global.caCertificates.volume
+  # with a ConfigMap). Chart v3.3.x mounts global.caCertificates.data via
+  # subPath: ca-certificates.crt onto /etc/ssl/certs/ca-certificates.crt; by
+  # contrast, global.caCertificates.volume omits subPath and causes ENOTDIR
+  # (CreateContainerError) when mounting a ConfigMap directory over the
+  # existing regular file /etc/ssl/certs/ca-certificates.crt in Kyverno's
+  # container rootfs.
+  # Replace the empty string below with your PEM-encoded GDCag internal / Harbor
+  # root CA bundle in your downstream GitOps repository before Argo CD sync:
+  caCertificates:
+    data: ""
+    # data: |-
+    #   -----BEGIN CERTIFICATE-----
+    #   ...paste GDCag organization / Managed Harbor root CA PEM here...
+    #   -----END CERTIFICATE-----
+
+# ---------------------------------------------------------------------------
+# Chart-native feature flags (avoids duplicate CLI args via extraArgs)
+# ---------------------------------------------------------------------------
+features:
+  policyExceptions:
+    enabled: true
+    # Restrict PolicyException evaluation strictly to the platform-managed
+    # 'kyverno' namespace (paired with GitOps-only RBAC).
+    namespace: kyverno
+  registryClient:
+    allowInsecure: false
+    # Empty list disables all cloud metadata credential helpers (google, amazon,
+    # azure, github) in air-gapped GDCag. Change to ["default"] if private Harbor
+    # projects authenticate via Kubernetes imagePullSecrets.
+    credentialHelpers: []
+    # defaultRegistry: ${HARBOR_HOST}
+
+# Optional existing pull secret(s) in the 'kyverno' namespace passed as
+# --imagePullSecrets to admissionController, backgroundController, and
+# reportsController for private Harbor verifyImages / attestation lookups
+# (pair with features.registryClient.credentialHelpers: ["default"] above):
+# existingImagePullSecrets:
+#   - harbor-pull-secret
+
+# ---------------------------------------------------------------------------
+# Global Kyverno ConfigMap settings (resource filters + webhook scoping)
+# ---------------------------------------------------------------------------
+config:
+  # Eliminate default upstream 'docker.io' registry fallback in air-gapped mode.
+  defaultRegistry: ${HARBOR_HOST}
+  enableDefaultRegistryMutation: false
+  # Disabled because 'kyverno' is explicitly listed in the 21-namespace lists
+  # below (avoids duplicating NotIn ["kyverno"] in rendered webhooks JSON).
+  excludeKyvernoNamespace: false
+  # MUST remain empty ([]). In Kyverno chart v3.3.x, resourceFiltersExcludeNamespaces
+  # has inverted semantics and REMOVES matching ',<ns>,' entries from resourceFilters.
+  resourceFiltersExcludeNamespaces: []
+  # Exclude Kubernetes control-plane/high-churn resources and all 21 canonical
+  # GDCag excluded namespaces (18 core platform + 3 bootstrap-safety namespaces:
+  # vault, argocd, gitlab). After post-bootstrap hardening once Vault, Argo CD,
+  # and GitLab images are pre-signed in Harbor, consider removing those 3 entries.
+  resourceFilters:
+    - "[Event,*,*]"
+    - "[*,kube-system,*]"
+    - "[*,kube-public,*]"
+    - "[*,kube-node-lease,*]"
+    - "[*,kyverno,*]"
+    - "[*,gke-system,*]"
+    - "[*,gke-connect,*]"
+    - "[*,gke-mcs,*]"
+    - "[*,gdc-system,*]"
+    - "[*,gpc-backup-system,*]"
+    - "[*,anthos-identity-service,*]"
+    - "[*,config-management-system,*]"
+    - "[*,config-management-monitoring,*]"
+    - "[*,resource-group-system,*]"
+    - "[*,istio-system,*]"
+    - "[*,istio-gateways,*]"
+    - "[*,gmp-system,*]"
+    - "[*,gmp-public,*]"
+    - "[*,cert-manager,*]"
+    - "[*,vault,*]"
+    - "[*,argocd,*]"
+    - "[*,gitlab,*]"
+    - "[Node,*,*]"
+    - "[Node/status,*,*]"
+    - "[APIService,*,*]"
+    - "[TokenReview,*,*]"
+    - "[SubjectAccessReview,*,*]"
+    - "[SelfSubjectAccessReview,*,*]"
+    - "[Binding,*,*]"
+    - "[Pod/binding,*,*]"
+    - "[ReplicaSet,*,*]"
+    - "[Endpoints,*,*]"
+    - "[EndpointSlice,*,*]"
+    - "[Lease,*,*]"
+    - "[PolicyReport,*,*]"
+    - "[ClusterPolicyReport,*,*]"
+    - "[EphemeralReport,*,*]"
+    - "[ClusterEphemeralReport,*,*]"
+    - "[UpdateRequest,*,*]"
+  # Webhook-level namespaceSelector ensures kube-apiserver never routes requests
+  # for core GDCag system or bootstrap-critical namespaces to Kyverno webhooks
+  # (protects cluster boot, cold restarts, and upgrades even under failurePolicy: Fail).
+  webhooks:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - kyverno
+            - gke-system
+            - gke-connect
+            - gke-mcs
+            - gdc-system
+            - gpc-backup-system
+            - anthos-identity-service
+            - config-management-system
+            - config-management-monitoring
+            - resource-group-system
+            - istio-system
+            - istio-gateways
+            - gmp-system
+            - gmp-public
+            - cert-manager
+            # Bootstrap-deadlock safety: remove post-bootstrap once pre-signed.
+            - vault
+            - argocd
+            - gitlab
+
+# ---------------------------------------------------------------------------
+# Admission Controller (HA: 3 replicas + PDB + PriorityClass + Anti-Affinity)
+# ---------------------------------------------------------------------------
+admissionController:
+  replicas: 3
+  priorityClassName: system-cluster-critical
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 2
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/component: admission-controller
+              app.kubernetes.io/part-of: kyverno
+          topologyKey: kubernetes.io/hostname
+  initContainer:
+    image:
+      registry: ${HARBOR_HOST}
+      repository: platform/kyverno/kyvernopre
+      tag: v1.13.6
+      pullPolicy: IfNotPresent
+  container:
+    image:
+      registry: ${HARBOR_HOST}
+      repository: platform/kyverno/kyverno
+      tag: v1.13.6
+      pullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+  # Disabled by default: vanilla GDCag Standard clusters use native
+  # monitoring.gdc.goog/v1 MonitoringTarget instead of Prometheus Operator
+  # ServiceMonitor CRDs (see note at bottom). Enable only if monitoring.coreos.com/v1
+  # ServiceMonitor CRDs are installed.
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 15s
+    additionalLabels:
+      release: prometheus
+
+# ---------------------------------------------------------------------------
+# Background Controller (HA: 2 replicas + PDB + Anti-Affinity)
+# ---------------------------------------------------------------------------
+backgroundController:
+  enabled: true
+  replicas: 2
+  priorityClassName: system-cluster-critical
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/component: background-controller
+              app.kubernetes.io/part-of: kyverno
+          topologyKey: kubernetes.io/hostname
+  image:
+    registry: ${HARBOR_HOST}
+    repository: platform/kyverno/background-controller
+    tag: v1.13.6
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 15s
+    additionalLabels:
+      release: prometheus
+
+# ---------------------------------------------------------------------------
+# Cleanup Controller (HA: 2 replicas + PDB + PolicyException TTL RBAC)
+# ---------------------------------------------------------------------------
+cleanupController:
+  enabled: true
+  replicas: 2
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/component: cleanup-controller
+              app.kubernetes.io/part-of: kyverno
+          topologyKey: kubernetes.io/hostname
+  image:
+    registry: ${HARBOR_HOST}
+    repository: platform/kyverno/cleanup-controller
+    tag: v1.13.6
+    pullPolicy: IfNotPresent
+  # Required so Kyverno's TTL label controller (cleanup.kyverno.io/ttl) and any
+  # companion ClusterCleanupPolicy can list/watch/delete expired PolicyExceptions.
+  # Without this grant, cleanup-controller silently skips PolicyException TTLs.
+  rbac:
+    clusterRole:
+      extraResources:
+        - apiGroups:
+            - kyverno.io
+          resources:
+            - policyexceptions
+          verbs:
+            - get
+            - list
+            - watch
+            - delete
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 15s
+    additionalLabels:
+      release: prometheus
+
+# ---------------------------------------------------------------------------
+# Reports Controller (HA: 2 replicas + PDB + CA Trust + Anti-Affinity)
+# ---------------------------------------------------------------------------
+reportsController:
+  enabled: true
+  replicas: 2
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/component: reports-controller
+              app.kubernetes.io/part-of: kyverno
+          topologyKey: kubernetes.io/hostname
+  image:
+    registry: ${HARBOR_HOST}
+    repository: platform/kyverno/reports-controller
+    tag: v1.13.6
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 15s
+    additionalLabels:
+      release: prometheus
+
+# ---------------------------------------------------------------------------
+# Hook, Cleanup Job & Helm Test Images (zero public registry references)
+# IMPORTANT: Kyverno chart v3.3.9 hook Jobs (pre-delete-scale-to-zero,
+# post-delete-configmap, post-upgrade-clean-reports) invoke '/bin/bash -c'
+# scripts using kubectl, awk, wc, xargs, and sleep. Do NOT mirror distroless
+# registry.k8s.io/kubectl here (it has no /bin/bash or coreutils and will fail
+# hooks). Build and mirror an internal shell-bearing kubectl wrapper image
+# bundling kubectl, bash, awk, coreutils, and findutils.
+# ---------------------------------------------------------------------------
+webhooksCleanup:
+  enabled: true
+  image:
+    registry: ${HARBOR_HOST}
+    repository: platform/kubernetes/kubectl-bash
+    tag: v1.31.6
+    pullPolicy: IfNotPresent
+
+# Disabled for Argo CD GitOps deployments: chart v3.3.9 marks
+# post-upgrade-clean-reports as 'helm.sh/hook: post-upgrade', which Argo CD
+# executes as a PostSync hook on every sync (wiping PolicyReport objects).
+# Enable temporarily only when upgrading from legacy Kyverno < 1.12 releases.
+policyReportsCleanup:
+  enabled: false
+  image:
+    registry: ${HARBOR_HOST}
+    repository: platform/kubernetes/kubectl-bash
+    tag: v1.31.6
+    pullPolicy: IfNotPresent
+
+crds:
+  install: true
+  migration:
+    image:
+      registry: ${HARBOR_HOST}
+      repository: platform/kyverno/kyverno-cli
+      tag: v1.13.6
+      pullPolicy: IfNotPresent
+  groups:
+    kyverno:
+      policyexceptions: true
+
+# Overrides Helm test pods (templates/tests/*.yaml) so they never reference
+# public Docker Hub 'busybox:1.35'.
+test:
+  image:
+    registry: ${HARBOR_HOST}
+    repository: platform/busybox
+    tag: "1.36.1"
+    pullPolicy: IfNotPresent
+
+# Note for GDCag native observability:
+# serviceMonitor.enabled defaults to false above because vanilla GDCag Standard
+# clusters use native GDCag observability CRDs rather than Prometheus Operator
+# ServiceMonitors. Apply a monitoring.gdc.goog/v1 MonitoringTarget scraping port
+# 'metrics-port' (8000), paired with monitoring.gdc.goog/v1 MonitoringRule
+# resources for alerting. Enable serviceMonitor.enabled: true above only on
+# clusters where monitoring.coreos.com/v1 ServiceMonitor CRDs are installed.
+# See schemas/crds/gdc/observability.yaml for the CRD schemas and
+# policy/observability.rego for the repository's Conftest validation rules.

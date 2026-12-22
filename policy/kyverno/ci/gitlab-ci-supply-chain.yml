@@ -1,0 +1,793 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Reusable Air-Gapped Container Supply-Chain GitLab CI/CD Template for GDCag.
+#
+# Usage in an application repository's .gitlab-ci.yml:
+#   include:
+#     - project: "platform/gdc-iac-org"
+#       ref: "main"
+#       file: "/policy/kyverno/ci/gitlab-ci-supply-chain.yml"
+#
+# Required GitLab CI/CD variables (no hardcoded lab defaults; see env.example):
+#   - HARBOR_HOST:        Project/tenant Managed Harbor FQDN
+#                         (e.g., harbor001-<project>.<org>.<zone>.<domain>).
+#                         Must be an UNPROTECTED variable so MR pipelines can
+#                         read it. If unset, the runner's 'image:' pull fails on
+#                         '/platform/...' before any script guard executes.
+#   - SYSTEM_HARBOR_HOST: Shared/org system Harbor FQDN
+#                         (e.g., harbor.<org>.<zone>.<domain>).
+#                         Must also be an UNPROTECTED variable for MR pipelines.
+#   - VAULT_OIDC_AUD:     OIDC audience matching Vault auth/jwt bound_audiences
+#                         (e.g., https://vault.<org>.<zone>.<domain>)
+#   - HARBOR_ROBOT_USER / HARBOR_ROBOT_TOKEN: Protected push/pull robot account
+#                         for protected-ref build, scan, and sign jobs.
+#   - HARBOR_PULL_USER / HARBOR_PULL_TOKEN (optional): Read-only robot account
+#                         for MR jobs when Harbor base-image or security/
+#                         projects are private (falls back to HARBOR_ROBOT_*
+#                         when present, or anonymous pull when unset).
+#   - SYSTEM_HARBOR_PULL_USER / SYSTEM_HARBOR_PULL_TOKEN (optional): Read-only
+#                         pull credentials for org-infra System Harbor
+#                         (SYSTEM_HARBOR_HOST) when distinct from HARBOR_HOST
+#                         and private. Never reuse tenant HARBOR_ROBOT_*
+#                         credentials across separate Harbor instances.
+#
+# Architecture & security notes:
+#   - GitLab instance:  https://gitlab.<org>.<zone>.<domain>
+#   - HashiCorp Vault:  https://vault.vault.svc.cluster.local:8200 (cluster-local
+#                       DNS; auto-unsealed by GDCag KMS AEADKey; Transit key:
+#                       cosign-signing-key).
+#     NOTE (Vault TLS prerequisite): Enable TLS (tls_disable = 0) or Istio mTLS
+#     on Vault before using https:// + VAULT_CACERT (the base quickstart in
+#     docs/operations/gitlab_vault_kms_installation_guide.md defaults to HTTP).
+#   - Auth model:       Zero static Vault tokens. Uses GitLab OIDC id_tokens
+#                       (aud: ${VAULT_OIDC_AUD}) exchanged against Vault's
+#                       auth/jwt role 'cosign-signer-role'. Configure Vault
+#                       bound_claims to require:
+#                         ref_protected: "true"
+#                         project_path / namespace_path: "<approved-scope>"
+#                       and a short token_ttl (e.g., 5m).
+#   - Offline Trivy DBs (dual-path model):
+#       * Path A (GDCag PLATFORM): IO weekly security-signature update bundle
+#         (prerequisite for Managed Harbor vulnerability scanning) uploads
+#         trivy-db:2 and trivy-java-db:1 to org-infra system Harbor weekly (or
+#         ad hoc for urgent updates). It does not include trivy-checks:1.
+#       * Path B (gdc-iac-org REC, consumed by this template): tenant ORAS
+#         mirror publishes ${HARBOR_HOST}/security/{trivy-db:2,trivy-java-db:1,
+#         trivy-checks:1} weekly or faster. trivy-checks:1 is required offline
+#         for 'trivy config' and 'trivy fs --scanners misconfig'.
+#   - Signing model:    Offline Cosign v2 signing (--tlog-upload=false) by
+#                       immutable @sha256: digest on protected refs only. (If
+#                       upgrading past Cosign v2.4.x to Cosign v3, review
+#                       --new-bundle-format / OCI bundle media types against
+#                       your Kyverno version.)
+#   - Tooling images:   Official upstream cosign and kyverno-cli images are
+#                       distroless and cannot run GitLab CI script blocks.
+#                       Build and mirror internal shell-bearing CI wrappers:
+#                         * cosign-ci: POSIX /bin/sh, curl, jq, cosign
+#                         * kyverno-cli-ci: POSIX /bin/sh, bash, envsubst
+#                           (gettext, required by scripts/render-manifests.sh),
+#                           kyverno (plus optional python3/PyYAML and conftest
+#                           for full checks in tests/test-policies.sh)
+#   - Gate thresholds:  CRITICAL == 0; CycloneDX JSON SBOM; Cosign vuln predicate
+#                       verified by Kyverno admission (default maxAge 168h / 7d;
+#                       on a weekly DB sync, raise maxAge to 8 to 9 days total,
+#                       e.g., 192h to 216h, for a transfer and rebuild buffer).
+#                       MRs build a no-push tarball and fail on CRITICAL > 0
+#                       before any push; set BUILDER_STAGE to also scan a
+#                       discarded intermediate Dockerfile stage.
+#   - Waivers / VEX:    Trivy auto-discovers .trivyignore.yaml in the project
+#                       root. When TRIVY_VEX_FILE exists, 'trivy image' and
+#                       'trivy fs --scanners vuln' pass '--vex' for
+#                       vulnerability gates and cosign-vuln output.
+#   - Scripts:          Strictly POSIX /bin/sh compatible (no bashisms like '<<<'
+#                       or 'set -o pipefail').
+
+stages:
+  - lint-and-policy
+  - build
+  - scan
+  - sign-and-attest
+  - shift-left-verify
+
+variables:
+  # Required endpoints: supply via GitLab CI/CD variables (see env.example).
+  HARBOR_HOST: ""
+  SYSTEM_HARBOR_HOST: ""
+  VAULT_OIDC_AUD: ""
+
+  # Target and quarantine Harbor projects, optional image override, and optional
+  # intermediate build stage.
+  # Protected builds push into HARBOR_STAGING_PROJECT first, run Trivy
+  # CRITICAL == 0 quarantine scanning, and promote into HARBOR_PROJECT via
+  # 'cosign copy' only after the scan passes.
+  # Leave IMAGE_NAME empty to derive a lowercase OCI-compliant name from
+  # CI_PROJECT_NAME inside the build scripts. Leave IMAGE_TAG empty to default
+  # to CI_COMMIT_TAG (or CI_COMMIT_SHORT_SHA) inside build_image_kaniko. Do not
+  # use shell '${VAR:-default}' syntax in GitLab 'variables:'; GitLab
+  # ExpandVariables and Runner os.Expand drop it.
+  HARBOR_STAGING_PROJECT: "staging"
+  HARBOR_PROJECT: "apps"
+  IMAGE_NAME: ""
+  IMAGE_TAG: ""
+  # Optional named intermediate Dockerfile stage to build (no-push) and scan
+  # on MRs and protected refs (for example "builder"). Leave empty to skip.
+  BUILDER_STAGE: ""
+
+  # Air-gapped tooling images mirrored/built inside Managed Harbor (pin @sha256:
+  # digests in production).
+  # Lifecycle note: GoogleContainerTools/kaniko was archived on 2025-06-03.
+  # For new deployments, prefer rootless Buildah (quay.io/buildah/stable mirrored
+  # into Harbor), rootless BuildKit, or an actively maintained Kaniko fork.
+  KANIKO_IMAGE: "${HARBOR_HOST}/platform/kaniko-executor:v1.23.2-debug"
+  # Keep Trivy version aligned with your mirrored offline DB schema version.
+  TRIVY_IMAGE: "${HARBOR_HOST}/platform/trivy:0.58.2"
+  # Custom internal shell-bearing CI tooling wrappers (see header notes;
+  # KYVERNO_CLI_CI_IMAGE requires bash and envsubst/gettext).
+  COSIGN_CI_IMAGE: "${HARBOR_HOST}/platform/cosign-ci:v2.4.1"
+  KYVERNO_CLI_CI_IMAGE: "${HARBOR_HOST}/platform/kyverno-cli-ci:v1.13.6"
+  HELM_IMAGE: "${HARBOR_HOST}/platform/helm:v3.16.3"
+
+  # HashiCorp Vault OIDC + Transit signing configuration (zero static secrets)
+  VAULT_ADDR: "https://vault.vault.svc.cluster.local:8200"
+  VAULT_AUTH_PATH: "jwt"
+  VAULT_ROLE: "cosign-signer-role"
+  VAULT_TRANSIT_KEY: "cosign-signing-key"
+  # Store ephemeral token outside CI_PROJECT_DIR so it cannot leak into job
+  # artifacts or workspace snapshots on timeout/SIGKILL.
+  VAULT_TOKEN_FILE: "/tmp/.vault-token.${CI_JOB_ID}"
+
+  # Path B (gdc-iac-org REC) offline Trivy OCI repositories in Managed Harbor.
+  # trivy-checks:1 is absent from the Path A IO weekly signature bundle and is
+  # required offline for 'trivy config' and 'trivy fs --scanners misconfig'.
+  TRIVY_DB_REPO: "${HARBOR_HOST}/security/trivy-db:2"
+  TRIVY_JAVA_DB_REPO: "${HARBOR_HOST}/security/trivy-java-db:1"
+  TRIVY_CHECKS_REPO: "${HARBOR_HOST}/security/trivy-checks:1"
+  TRIVY_CACHE_DIR: "${CI_PROJECT_DIR}/.trivy-cache"
+  TRIVY_SEVERITY_GATE: "CRITICAL"
+  # Severity gate for 'trivy fs --scanners secret,misconfig' (lockfile/dep
+  # 'trivy fs --scanners vuln' uses TRIVY_SEVERITY_GATE).
+  TRIVY_FS_SEVERITY: "HIGH,CRITICAL"
+  TRIVY_EXIT_CODE: "1"
+  # Optional VEX file (OpenVEX, CSAF, or CycloneDX VEX) passed to 'trivy image'
+  # and 'trivy fs --scanners vuln' when present. Trivy also auto-discovers
+  # .trivyignore.yaml if committed.
+  TRIVY_VEX_FILE: "openvex.json"
+
+  # Internal GDCag / Harbor / Vault CA bundle mounted by GitLab Runner
+  GDC_INTERNAL_CA_FILE: "/etc/ssl/certs/gdc-internal-ca.pem"
+  SSL_CERT_FILE: "${GDC_INTERNAL_CA_FILE}"
+  VAULT_CACERT: "${GDC_INTERNAL_CA_FILE}"
+  COSIGN_YES: "true"
+
+  # Optional paths for Helm chart rendering and shift-left Kyverno checks
+  CHART_PATH: "chart"
+  HELM_NAMESPACE: "apps"
+  DOCKERFILE_PATH: "Dockerfile"
+  KYVERNO_POLICY_DIR: "policy/kyverno"
+
+# ---------------------------------------------------------------------------
+# Reusable anchor: exchange GitLab OIDC id_token for a short-lived Vault token.
+# Persists the token to a mode-0600 temp file because GitLab CI runs after_script
+# in a separate shell context where variables exported in before_script are lost.
+# ---------------------------------------------------------------------------
+.vault_oidc_auth:
+  id_tokens:
+    VAULT_ID_TOKEN:
+      aud: "${VAULT_OIDC_AUD}"
+  before_script:
+    - |
+      set -eu
+      umask 077
+      : "${VAULT_OIDC_AUD:?VAULT_OIDC_AUD must be set}"
+      if [ ! -f "${SSL_CERT_FILE}" ]; then
+        echo "ERROR: Internal CA bundle not found at ${SSL_CERT_FILE}" >&2
+        exit 1
+      fi
+      rm -f "${VAULT_TOKEN_FILE}"
+      # Use curl with stdin payload (--data-binary @-) so VAULT_ID_TOKEN never
+      # appears in process arguments and Alpine BusyBox wget incompatibilities
+      # (unsupported --ca-certificate) are avoided.
+      VAULT_LOGIN_RESP="$(
+        printf '{"role":"%s","jwt":"%s"}' "${VAULT_ROLE}" "${VAULT_ID_TOKEN}" \
+          | curl -fsS --cacert "${VAULT_CACERT}" \
+              -H "Content-Type: application/json" \
+              --data-binary @- \
+              "${VAULT_ADDR}/v1/auth/${VAULT_AUTH_PATH}/login"
+      )"
+      if command -v jq >/dev/null 2>&1; then
+        VAULT_TOKEN="$(printf '%s' "${VAULT_LOGIN_RESP}" | jq -er '.auth.client_token')"
+      else
+        VAULT_TOKEN="$(printf '%s' "${VAULT_LOGIN_RESP}" | sed -n 's/.*"client_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+      fi
+      unset VAULT_LOGIN_RESP
+      if [ -z "${VAULT_TOKEN}" ]; then
+        echo "ERROR: Failed to obtain short-lived Vault token via OIDC JWT auth." >&2
+        exit 1
+      fi
+      export VAULT_TOKEN
+      : > "${VAULT_TOKEN_FILE}"
+      chmod 0600 "${VAULT_TOKEN_FILE}"
+      printf '%s' "${VAULT_TOKEN}" > "${VAULT_TOKEN_FILE}"
+      # Recommended: also fetch short-lived Harbor robot credentials from Vault KVv2
+      # or scoped CI variables restricted to protected branches/tags.
+  after_script:
+    - |
+      set -eu
+      if [ -f "${VAULT_TOKEN_FILE}" ]; then
+        TOKEN_TO_REVOKE="$(cat "${VAULT_TOKEN_FILE}")"
+        rm -f "${VAULT_TOKEN_FILE}"
+        if [ -n "${TOKEN_TO_REVOKE}" ] && [ -f "${VAULT_CACERT:-}" ]; then
+          if ! printf 'header = "X-Vault-Token: %s"\n' "${TOKEN_TO_REVOKE}" \
+            | curl -fsS --cacert "${VAULT_CACERT}" -X POST -K - \
+                "${VAULT_ADDR}/v1/auth/token/revoke-self" >/dev/null; then
+            echo "WARN: Failed to revoke ephemeral Vault token; it will expire at token_ttl." >&2
+          fi
+        fi
+        unset TOKEN_TO_REVOKE
+      fi
+
+# ---------------------------------------------------------------------------
+# Stage 1: Shift-left IaC, Dockerfile, deps/secrets, and Kyverno unit tests
+# ---------------------------------------------------------------------------
+trivy_config_and_fs:
+  stage: lint-and-policy
+  image:
+    name: "${TRIVY_IMAGE}"
+    entrypoint: [""]
+  script:
+    - set -eu
+    - ': "${HARBOR_HOST:?HARBOR_HOST must be set}"'
+    - |
+      PULL_USER="${HARBOR_PULL_USER:-${HARBOR_ROBOT_USER:-}}"
+      PULL_TOKEN="${HARBOR_PULL_TOKEN:-${HARBOR_ROBOT_TOKEN:-}}"
+      if [ -n "${PULL_USER}" ] && [ -n "${PULL_TOKEN}" ]; then
+        export TRIVY_USERNAME="${PULL_USER}"
+        export TRIVY_PASSWORD="${PULL_TOKEN}"
+      fi
+    - mkdir -p "${TRIVY_CACHE_DIR}"
+    - echo "Refreshing offline Trivy DB and Java DB from Managed Harbor..."
+    - trivy image --cache-dir "${TRIVY_CACHE_DIR}" --db-repository "${TRIVY_DB_REPO}" --download-db-only
+    - trivy image --cache-dir "${TRIVY_CACHE_DIR}" --java-db-repository "${TRIVY_JAVA_DB_REPO}" --download-java-db-only
+    - echo "Running offline Trivy IaC/Dockerfile misconfiguration scan (Harbor checks bundle)..."
+    - |
+      trivy config \
+        --cache-dir "${TRIVY_CACHE_DIR}" \
+        --checks-bundle-repository "${TRIVY_CHECKS_REPO}" \
+        --skip-dirs .trivy-cache \
+        --severity HIGH,CRITICAL \
+        --exit-code "${TRIVY_EXIT_CODE}" \
+        "${CI_PROJECT_DIR}"
+    - echo "Running offline Trivy filesystem vulnerability scan (${TRIVY_SEVERITY_GATE} == 0)..."
+    - |
+      set --
+      if [ -n "${TRIVY_VEX_FILE}" ] && [ -f "${TRIVY_VEX_FILE}" ]; then
+        echo "Applying VEX file: ${TRIVY_VEX_FILE}"
+        set -- --vex "${TRIVY_VEX_FILE}"
+      fi
+      trivy fs \
+        --cache-dir "${TRIVY_CACHE_DIR}" \
+        --scanners vuln \
+        --offline-scan \
+        --skip-db-update \
+        --skip-java-db-update \
+        --skip-dirs .trivy-cache \
+        "$@" \
+        --severity "${TRIVY_SEVERITY_GATE}" \
+        --exit-code "${TRIVY_EXIT_CODE}" \
+        "${CI_PROJECT_DIR}"
+    - echo "Running offline Trivy filesystem secret and misconfig scan (${TRIVY_FS_SEVERITY})..."
+    - |
+      trivy fs \
+        --cache-dir "${TRIVY_CACHE_DIR}" \
+        --scanners secret,misconfig \
+        --offline-scan \
+        --skip-check-update \
+        --skip-dirs .trivy-cache \
+        --severity "${TRIVY_FS_SEVERITY}" \
+        --exit-code "${TRIVY_EXIT_CODE}" \
+        "${CI_PROJECT_DIR}"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    - if: '$CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"'
+
+kyverno_policy_unit_tests:
+  stage: lint-and-policy
+  image:
+    name: "${KYVERNO_CLI_CI_IMAGE}"
+    entrypoint: [""]
+  script:
+    - set -eu
+    - |
+      # Policies are parameterized; test-policies.sh renders them with ci/test.env
+      # (requires bash and envsubst/gettext) before invoking 'kyverno test'.
+      if [ -x "${KYVERNO_POLICY_DIR}/tests/test-policies.sh" ]; then
+        "${KYVERNO_POLICY_DIR}/tests/test-policies.sh"
+      else
+        echo "Skipping policy unit tests: ${KYVERNO_POLICY_DIR}/tests/test-policies.sh not present in repo."
+      fi
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+
+# ---------------------------------------------------------------------------
+# Stage 2: Rootless container build (no privileged DinD daemon).
+# Note: GoogleContainerTools/kaniko is archived (2025-06-03); for new pipelines
+# prefer rootless Buildah (e.g., 'buildah bud --isolation=chroot --storage-driver=vfs'
+# + 'buildah push --digestfile=image.digest') or rootless BuildKit.
+# ---------------------------------------------------------------------------
+build_image_mr_kaniko:
+  stage: build
+  image:
+    name: "${KANIKO_IMAGE}"
+    entrypoint: [""]
+  script:
+    - set -eu
+    - ': "${HARBOR_HOST:?HARBOR_HOST must be set}"'
+    - mkdir -p /kaniko/.docker
+    - |
+      # Optional read-only pull credentials for private Harbor base-image projects.
+      # No push occurs on merge requests (--no-push). Never reuse HARBOR_HOST
+      # credentials for a separate SYSTEM_HARBOR_HOST instance.
+      PULL_USER="${HARBOR_PULL_USER:-${HARBOR_ROBOT_USER:-}}"
+      PULL_TOKEN="${HARBOR_PULL_TOKEN:-${HARBOR_ROBOT_TOKEN:-}}"
+      AUTH_ENTRIES=""
+      if [ -n "${PULL_USER}" ] && [ -n "${PULL_TOKEN}" ]; then
+        AUTH_B64="$(printf '%s:%s' "${PULL_USER}" "${PULL_TOKEN}" | base64 | tr -d '\n')"
+        AUTH_ENTRIES="$(printf '"%s":{"auth":"%s"}' "${HARBOR_HOST}" "${AUTH_B64}")"
+      fi
+      if [ -n "${SYSTEM_HARBOR_HOST:-}" ] && [ "${SYSTEM_HARBOR_HOST}" != "${HARBOR_HOST}" ] \
+        && [ -n "${SYSTEM_HARBOR_PULL_USER:-}" ] && [ -n "${SYSTEM_HARBOR_PULL_TOKEN:-}" ]; then
+        SYS_AUTH_B64="$(printf '%s:%s' "${SYSTEM_HARBOR_PULL_USER}" "${SYSTEM_HARBOR_PULL_TOKEN}" | base64 | tr -d '\n')"
+        SYS_ENTRY="$(printf '"%s":{"auth":"%s"}' "${SYSTEM_HARBOR_HOST}" "${SYS_AUTH_B64}")"
+        if [ -n "${AUTH_ENTRIES}" ]; then
+          AUTH_ENTRIES="${AUTH_ENTRIES},${SYS_ENTRY}"
+        else
+          AUTH_ENTRIES="${SYS_ENTRY}"
+        fi
+      fi
+      if [ -n "${AUTH_ENTRIES}" ]; then
+        printf '{"auths":{%s}}\n' "${AUTH_ENTRIES}" > /kaniko/.docker/config.json
+      fi
+    - |
+      PROJECT_SLUG="$(printf '%s' "${CI_PROJECT_NAME}" | tr '[:upper:]' '[:lower:]')"
+      TARGET_IMAGE_NAME="$(printf '%s' "${IMAGE_NAME:-${HARBOR_HOST}/${HARBOR_PROJECT}/${PROJECT_SLUG}}" | tr '[:upper:]' '[:lower:]')"
+      set -- --registry-certificate "${HARBOR_HOST}=${GDC_INTERNAL_CA_FILE}"
+      if [ -n "${SYSTEM_HARBOR_HOST:-}" ] && [ "${SYSTEM_HARBOR_HOST}" != "${HARBOR_HOST}" ]; then
+        set -- "$@" --registry-certificate "${SYSTEM_HARBOR_HOST}=${GDC_INTERNAL_CA_FILE}"
+      fi
+      /kaniko/executor \
+        --context "${CI_PROJECT_DIR}" \
+        --dockerfile "${CI_PROJECT_DIR}/${DOCKERFILE_PATH}" \
+        --destination "${TARGET_IMAGE_NAME}:mr-${CI_COMMIT_SHORT_SHA}" \
+        --no-push \
+        --tar-path "${CI_PROJECT_DIR}/image-mr.tar" \
+        "$@" \
+        --reproducible \
+        --cleanup
+  artifacts:
+    paths:
+      - image-mr.tar
+    expire_in: 1 day
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+build_builder_stage_kaniko:
+  stage: build
+  image:
+    name: "${KANIKO_IMAGE}"
+    entrypoint: [""]
+  script:
+    - set -eu
+    - ': "${HARBOR_HOST:?HARBOR_HOST must be set}"'
+    - ': "${BUILDER_STAGE:?BUILDER_STAGE must be set}"'
+    - mkdir -p /kaniko/.docker
+    - |
+      # Never reuse HARBOR_HOST credentials for a separate SYSTEM_HARBOR_HOST instance.
+      PULL_USER="${HARBOR_PULL_USER:-${HARBOR_ROBOT_USER:-}}"
+      PULL_TOKEN="${HARBOR_PULL_TOKEN:-${HARBOR_ROBOT_TOKEN:-}}"
+      AUTH_ENTRIES=""
+      if [ -n "${PULL_USER}" ] && [ -n "${PULL_TOKEN}" ]; then
+        AUTH_B64="$(printf '%s:%s' "${PULL_USER}" "${PULL_TOKEN}" | base64 | tr -d '\n')"
+        AUTH_ENTRIES="$(printf '"%s":{"auth":"%s"}' "${HARBOR_HOST}" "${AUTH_B64}")"
+      fi
+      if [ -n "${SYSTEM_HARBOR_HOST:-}" ] && [ "${SYSTEM_HARBOR_HOST}" != "${HARBOR_HOST}" ] \
+        && [ -n "${SYSTEM_HARBOR_PULL_USER:-}" ] && [ -n "${SYSTEM_HARBOR_PULL_TOKEN:-}" ]; then
+        SYS_AUTH_B64="$(printf '%s:%s' "${SYSTEM_HARBOR_PULL_USER}" "${SYSTEM_HARBOR_PULL_TOKEN}" | base64 | tr -d '\n')"
+        SYS_ENTRY="$(printf '"%s":{"auth":"%s"}' "${SYSTEM_HARBOR_HOST}" "${SYS_AUTH_B64}")"
+        if [ -n "${AUTH_ENTRIES}" ]; then
+          AUTH_ENTRIES="${AUTH_ENTRIES},${SYS_ENTRY}"
+        else
+          AUTH_ENTRIES="${SYS_ENTRY}"
+        fi
+      fi
+      if [ -n "${AUTH_ENTRIES}" ]; then
+        printf '{"auths":{%s}}\n' "${AUTH_ENTRIES}" > /kaniko/.docker/config.json
+      fi
+    - |
+      PROJECT_SLUG="$(printf '%s' "${CI_PROJECT_NAME}" | tr '[:upper:]' '[:lower:]')"
+      TARGET_IMAGE_NAME="$(printf '%s' "${IMAGE_NAME:-${HARBOR_HOST}/${HARBOR_PROJECT}/${PROJECT_SLUG}}" | tr '[:upper:]' '[:lower:]')"
+      set -- --registry-certificate "${HARBOR_HOST}=${GDC_INTERNAL_CA_FILE}"
+      if [ -n "${SYSTEM_HARBOR_HOST:-}" ] && [ "${SYSTEM_HARBOR_HOST}" != "${HARBOR_HOST}" ]; then
+        set -- "$@" --registry-certificate "${SYSTEM_HARBOR_HOST}=${GDC_INTERNAL_CA_FILE}"
+      fi
+      /kaniko/executor \
+        --context "${CI_PROJECT_DIR}" \
+        --dockerfile "${CI_PROJECT_DIR}/${DOCKERFILE_PATH}" \
+        --target "${BUILDER_STAGE}" \
+        --destination "${TARGET_IMAGE_NAME}:builder-${CI_COMMIT_SHORT_SHA}" \
+        --no-push \
+        --tar-path "${CI_PROJECT_DIR}/image-builder.tar" \
+        "$@" \
+        --reproducible \
+        --cleanup
+  artifacts:
+    paths:
+      - image-builder.tar
+    expire_in: 1 day
+  rules:
+    - if: '$BUILDER_STAGE != "" && $CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$BUILDER_STAGE != "" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    - if: '$BUILDER_STAGE != "" && $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"'
+
+build_image_kaniko:
+  stage: build
+  image:
+    name: "${KANIKO_IMAGE}"
+    entrypoint: [""]
+  script:
+    - set -eu
+    - ': "${HARBOR_HOST:?HARBOR_HOST must be set}"'
+    - ': "${HARBOR_ROBOT_USER:?HARBOR_ROBOT_USER must be set}"'
+    - ': "${HARBOR_ROBOT_TOKEN:?HARBOR_ROBOT_TOKEN must be set}"'
+    - mkdir -p /kaniko/.docker
+    - |
+      # Populate registry config using short-lived Harbor robot account credentials
+      # injected via protected GitLab CI variables or Vault secrets engine.
+      # Only add SYSTEM_HARBOR_HOST when distinct pull credentials are explicitly
+      # configured (never send tenant push credentials to a separate Harbor host).
+      AUTH_B64="$(printf '%s:%s' "${HARBOR_ROBOT_USER}" "${HARBOR_ROBOT_TOKEN}" | base64 | tr -d '\n')"
+      if [ -n "${SYSTEM_HARBOR_HOST:-}" ] && [ "${SYSTEM_HARBOR_HOST}" != "${HARBOR_HOST}" ] \
+        && [ -n "${SYSTEM_HARBOR_PULL_USER:-}" ] && [ -n "${SYSTEM_HARBOR_PULL_TOKEN:-}" ]; then
+        SYS_AUTH_B64="$(printf '%s:%s' "${SYSTEM_HARBOR_PULL_USER}" "${SYSTEM_HARBOR_PULL_TOKEN}" | base64 | tr -d '\n')"
+        printf '{"auths":{"%s":{"auth":"%s"},"%s":{"auth":"%s"}}}\n' \
+          "${HARBOR_HOST}" "${AUTH_B64}" "${SYSTEM_HARBOR_HOST}" "${SYS_AUTH_B64}" > /kaniko/.docker/config.json
+      else
+        printf '{"auths":{"%s":{"auth":"%s"}}}\n' "${HARBOR_HOST}" "${AUTH_B64}" > /kaniko/.docker/config.json
+      fi
+    - |
+      if [ "${HARBOR_STAGING_PROJECT}" = "${HARBOR_PROJECT}" ]; then
+        echo "ERROR: HARBOR_STAGING_PROJECT and HARBOR_PROJECT must be distinct so unscanned images stay quarantined." >&2
+        exit 1
+      fi
+      PROJECT_SLUG="$(printf '%s' "${CI_PROJECT_NAME}" | tr '[:upper:]' '[:lower:]')"
+      TARGET_IMAGE_NAME="$(printf '%s' "${IMAGE_NAME:-${HARBOR_HOST}/${HARBOR_PROJECT}/${PROJECT_SLUG}}" | tr '[:upper:]' '[:lower:]')"
+      STAGING_IMAGE_NAME="$(printf '%s' "${HARBOR_HOST}/${HARBOR_STAGING_PROJECT}/${PROJECT_SLUG}" | tr '[:upper:]' '[:lower:]')"
+      RESOLVED_TAG="${IMAGE_TAG:-${CI_COMMIT_TAG:-${CI_COMMIT_SHORT_SHA}}}"
+      set -- --registry-certificate "${HARBOR_HOST}=${GDC_INTERNAL_CA_FILE}"
+      if [ -n "${SYSTEM_HARBOR_HOST:-}" ] && [ "${SYSTEM_HARBOR_HOST}" != "${HARBOR_HOST}" ]; then
+        set -- "$@" --registry-certificate "${SYSTEM_HARBOR_HOST}=${GDC_INTERNAL_CA_FILE}"
+      fi
+      # Push unscanned build to quarantine HARBOR_STAGING_PROJECT first;
+      # cosign_sign_and_attest promotes to TARGET_IMAGE_NAME only after
+      # trivy_scan_and_sbom passes CRITICAL == 0.
+      /kaniko/executor \
+        --context "${CI_PROJECT_DIR}" \
+        --dockerfile "${CI_PROJECT_DIR}/${DOCKERFILE_PATH}" \
+        --destination "${STAGING_IMAGE_NAME}:${RESOLVED_TAG}" \
+        "$@" \
+        --digest-file "${CI_PROJECT_DIR}/image.digest" \
+        --reproducible \
+        --cleanup
+      IMAGE_DIGEST="$(tr -d '[:space:]' < "${CI_PROJECT_DIR}/image.digest")"
+      echo "Built and pushed quarantined image ${STAGING_IMAGE_NAME}@${IMAGE_DIGEST}"
+      printf 'IMAGE_DIGEST=%s\nSTAGING_IMAGE_REF_DIGEST=%s@%s\nTARGET_IMAGE_NAME=%s\nTARGET_IMAGE_TAG=%s\nIMAGE_REF_DIGEST=%s@%s\n' \
+        "${IMAGE_DIGEST}" "${STAGING_IMAGE_NAME}" "${IMAGE_DIGEST}" \
+        "${TARGET_IMAGE_NAME}" "${RESOLVED_TAG}" \
+        "${TARGET_IMAGE_NAME}" "${IMAGE_DIGEST}" > build.env
+  artifacts:
+    reports:
+      dotenv: build.env
+    paths:
+      - image.digest
+    expire_in: 7 days
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    - if: '$CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"'
+
+# ---------------------------------------------------------------------------
+# Stage 3: Offline Trivy vulnerability scan + CycloneDX SBOM & vuln predicate
+# ---------------------------------------------------------------------------
+trivy_scan_mr_image:
+  stage: scan
+  needs:
+    - job: build_image_mr_kaniko
+      artifacts: true
+  image:
+    name: "${TRIVY_IMAGE}"
+    entrypoint: [""]
+  script:
+    - set -eu
+    - ': "${HARBOR_HOST:?HARBOR_HOST must be set}"'
+    - |
+      PULL_USER="${HARBOR_PULL_USER:-${HARBOR_ROBOT_USER:-}}"
+      PULL_TOKEN="${HARBOR_PULL_TOKEN:-${HARBOR_ROBOT_TOKEN:-}}"
+      if [ -n "${PULL_USER}" ] && [ -n "${PULL_TOKEN}" ]; then
+        export TRIVY_USERNAME="${PULL_USER}"
+        export TRIVY_PASSWORD="${PULL_TOKEN}"
+      fi
+    - mkdir -p "${TRIVY_CACHE_DIR}"
+    - echo "Refreshing offline Trivy DB and Java DB from Managed Harbor..."
+    - trivy image --cache-dir "${TRIVY_CACHE_DIR}" --db-repository "${TRIVY_DB_REPO}" --download-db-only
+    - trivy image --cache-dir "${TRIVY_CACHE_DIR}" --java-db-repository "${TRIVY_JAVA_DB_REPO}" --download-java-db-only
+    - echo "Scanning unpushed MR image tarball (${TRIVY_SEVERITY_GATE} == 0)..."
+    - |
+      set --
+      if [ -n "${TRIVY_VEX_FILE}" ] && [ -f "${TRIVY_VEX_FILE}" ]; then
+        echo "Applying VEX file: ${TRIVY_VEX_FILE}"
+        set -- --vex "${TRIVY_VEX_FILE}"
+      fi
+      trivy image \
+        --cache-dir "${TRIVY_CACHE_DIR}" \
+        --skip-db-update \
+        --skip-java-db-update \
+        --offline-scan \
+        "$@" \
+        --severity "${TRIVY_SEVERITY_GATE}" \
+        --ignore-unfixed=false \
+        --exit-code "${TRIVY_EXIT_CODE}" \
+        --input "${CI_PROJECT_DIR}/image-mr.tar"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+trivy_scan_builder_stage:
+  stage: scan
+  needs:
+    - job: build_builder_stage_kaniko
+      artifacts: true
+  image:
+    name: "${TRIVY_IMAGE}"
+    entrypoint: [""]
+  script:
+    - set -eu
+    - ': "${HARBOR_HOST:?HARBOR_HOST must be set}"'
+    - |
+      PULL_USER="${HARBOR_PULL_USER:-${HARBOR_ROBOT_USER:-}}"
+      PULL_TOKEN="${HARBOR_PULL_TOKEN:-${HARBOR_ROBOT_TOKEN:-}}"
+      if [ -n "${PULL_USER}" ] && [ -n "${PULL_TOKEN}" ]; then
+        export TRIVY_USERNAME="${PULL_USER}"
+        export TRIVY_PASSWORD="${PULL_TOKEN}"
+      fi
+    - mkdir -p "${TRIVY_CACHE_DIR}"
+    - echo "Refreshing offline Trivy DB and Java DB from Managed Harbor..."
+    - trivy image --cache-dir "${TRIVY_CACHE_DIR}" --db-repository "${TRIVY_DB_REPO}" --download-db-only
+    - trivy image --cache-dir "${TRIVY_CACHE_DIR}" --java-db-repository "${TRIVY_JAVA_DB_REPO}" --download-java-db-only
+    - echo "Scanning intermediate builder stage '${BUILDER_STAGE}' tarball (${TRIVY_SEVERITY_GATE} == 0)..."
+    - |
+      set --
+      if [ -n "${TRIVY_VEX_FILE}" ] && [ -f "${TRIVY_VEX_FILE}" ]; then
+        echo "Applying VEX file: ${TRIVY_VEX_FILE}"
+        set -- --vex "${TRIVY_VEX_FILE}"
+      fi
+      trivy image \
+        --cache-dir "${TRIVY_CACHE_DIR}" \
+        --skip-db-update \
+        --skip-java-db-update \
+        --offline-scan \
+        "$@" \
+        --severity "${TRIVY_SEVERITY_GATE}" \
+        --ignore-unfixed=false \
+        --exit-code "${TRIVY_EXIT_CODE}" \
+        --input "${CI_PROJECT_DIR}/image-builder.tar"
+  rules:
+    - if: '$BUILDER_STAGE != "" && $CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$BUILDER_STAGE != "" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    - if: '$BUILDER_STAGE != "" && $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"'
+
+trivy_scan_and_sbom:
+  stage: scan
+  needs:
+    - job: build_image_kaniko
+      artifacts: true
+  image:
+    name: "${TRIVY_IMAGE}"
+    entrypoint: [""]
+  variables:
+    TRIVY_USERNAME: "${HARBOR_ROBOT_USER}"
+    TRIVY_PASSWORD: "${HARBOR_ROBOT_TOKEN}"
+  script:
+    - set -eu
+    - ': "${HARBOR_HOST:?HARBOR_HOST must be set}"'
+    - ': "${HARBOR_ROBOT_USER:?HARBOR_ROBOT_USER must be set}"'
+    - ': "${HARBOR_ROBOT_TOKEN:?HARBOR_ROBOT_TOKEN must be set}"'
+    - mkdir -p "${TRIVY_CACHE_DIR}"
+    - echo "Refreshing offline Trivy DB and Java DB from Managed Harbor..."
+    - trivy image --cache-dir "${TRIVY_CACHE_DIR}" --db-repository "${TRIVY_DB_REPO}" --download-db-only
+    - trivy image --cache-dir "${TRIVY_CACHE_DIR}" --java-db-repository "${TRIVY_JAVA_DB_REPO}" --download-java-db-only
+    - echo "Generating CycloneDX JSON SBOM for quarantined image ${STAGING_IMAGE_REF_DIGEST}..."
+    - |
+      trivy image \
+        --cache-dir "${TRIVY_CACHE_DIR}" \
+        --skip-db-update \
+        --skip-java-db-update \
+        --offline-scan \
+        --format cyclonedx \
+        --output sbom.cdx.json \
+        "${STAGING_IMAGE_REF_DIGEST}"
+    - echo "Generating Cosign in-toto vulnerability predicate for quarantined image ${STAGING_IMAGE_REF_DIGEST}..."
+    - |
+      # Apply optional VEX file so the attested predicate matches the CI gate.
+      # Trivy also auto-discovers .trivyignore.yaml when present.
+      set --
+      if [ -n "${TRIVY_VEX_FILE}" ] && [ -f "${TRIVY_VEX_FILE}" ]; then
+        echo "Applying VEX file: ${TRIVY_VEX_FILE}"
+        set -- --vex "${TRIVY_VEX_FILE}"
+      fi
+      trivy image \
+        --cache-dir "${TRIVY_CACHE_DIR}" \
+        --skip-db-update \
+        --skip-java-db-update \
+        --offline-scan \
+        "$@" \
+        --format cosign-vuln \
+        --output trivy-vuln.json \
+        "${STAGING_IMAGE_REF_DIGEST}"
+    - echo "Enforcing vulnerability gate (${TRIVY_SEVERITY_GATE} == 0) before promotion..."
+    - |
+      set --
+      if [ -n "${TRIVY_VEX_FILE}" ] && [ -f "${TRIVY_VEX_FILE}" ]; then
+        set -- --vex "${TRIVY_VEX_FILE}"
+      fi
+      trivy image \
+        --cache-dir "${TRIVY_CACHE_DIR}" \
+        --skip-db-update \
+        --skip-java-db-update \
+        --offline-scan \
+        "$@" \
+        --severity "${TRIVY_SEVERITY_GATE}" \
+        --ignore-unfixed=false \
+        --exit-code "${TRIVY_EXIT_CODE}" \
+        "${STAGING_IMAGE_REF_DIGEST}"
+  artifacts:
+    when: always
+    paths:
+      - sbom.cdx.json
+      - trivy-vuln.json
+    expire_in: 30 days
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    - if: '$CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"'
+
+# ---------------------------------------------------------------------------
+# Stage 4: Offline Cosign signing & attestations via Vault Transit (by digest)
+# ---------------------------------------------------------------------------
+cosign_sign_and_attest:
+  stage: sign-and-attest
+  extends: .vault_oidc_auth
+  needs:
+    - job: build_image_kaniko
+      artifacts: true
+    - job: trivy_scan_and_sbom
+      artifacts: true
+    - job: trivy_scan_builder_stage
+      artifacts: false
+      optional: true
+  image:
+    name: "${COSIGN_CI_IMAGE}"
+    entrypoint: [""]
+  script:
+    - set -eu
+    - ': "${HARBOR_HOST:?HARBOR_HOST must be set}"'
+    - ': "${HARBOR_ROBOT_USER:?HARBOR_ROBOT_USER must be set}"'
+    - ': "${HARBOR_ROBOT_TOKEN:?HARBOR_ROBOT_TOKEN must be set}"'
+    - printf '%s' "${HARBOR_ROBOT_TOKEN}" | cosign login "${HARBOR_HOST}" -u "${HARBOR_ROBOT_USER}" --password-stdin
+    - echo "Trivy gate passed. Promoting ${STAGING_IMAGE_REF_DIGEST} -> ${TARGET_IMAGE_NAME}:${TARGET_IMAGE_TAG}..."
+    - cosign copy "${STAGING_IMAGE_REF_DIGEST}" "${TARGET_IMAGE_NAME}:${TARGET_IMAGE_TAG}"
+    - echo "Signing promoted image by immutable digest with Vault Transit (${VAULT_TRANSIT_KEY})..."
+    - |
+      cosign sign --yes \
+        --tlog-upload=false \
+        --key "hashivault://${VAULT_TRANSIT_KEY}" \
+        "${IMAGE_REF_DIGEST}"
+    - echo "Attaching signed Trivy vulnerability attestation (cosign.sigstore.dev/attestation/vuln/v1)..."
+    - |
+      cosign attest --yes \
+        --replace=true \
+        --tlog-upload=false \
+        --type vuln \
+        --predicate trivy-vuln.json \
+        --key "hashivault://${VAULT_TRANSIT_KEY}" \
+        "${IMAGE_REF_DIGEST}"
+    - echo "Attaching signed CycloneDX JSON SBOM attestation (cyclonedx.org/bom)..."
+    - |
+      cosign attest --yes \
+        --replace=true \
+        --tlog-upload=false \
+        --type cyclonedx \
+        --predicate sbom.cdx.json \
+        --key "hashivault://${VAULT_TRANSIT_KEY}" \
+        "${IMAGE_REF_DIGEST}"
+    - echo "Performing offline post-sign verification..."
+    - cosign public-key --key "hashivault://${VAULT_TRANSIT_KEY}" > cosign.pub
+    - cosign verify --key cosign.pub --insecure-ignore-tlog --insecure-ignore-sct "${IMAGE_REF_DIGEST}"
+    - cosign verify-attestation --key cosign.pub --type vuln --insecure-ignore-tlog --insecure-ignore-sct "${IMAGE_REF_DIGEST}" >/dev/null
+    - cosign verify-attestation --key cosign.pub --type cyclonedx --insecure-ignore-tlog --insecure-ignore-sct "${IMAGE_REF_DIGEST}" >/dev/null
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+    - if: '$CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"'
+
+# ---------------------------------------------------------------------------
+# Stage 5: Shift-left Kyverno validation of rendered Helm manifests
+# ---------------------------------------------------------------------------
+kyverno_apply_rendered_manifests:
+  stage: shift-left-verify
+  # Keep stage ordering while skipping prior-stage tarball artifacts
+  # (image-mr.tar, image-builder.tar).
+  dependencies: []
+  image:
+    name: "${HELM_IMAGE}"
+    entrypoint: [""]
+  script:
+    - set -eu
+    - |
+      if [ -f "${CHART_PATH}/Chart.yaml" ]; then
+        helm template ci-release "${CHART_PATH}" --namespace "${HELM_NAMESPACE}" > rendered-manifests.yaml
+      else
+        echo "No Helm chart found at ${CHART_PATH}/Chart.yaml; skipping render."
+        : > rendered-manifests.yaml
+      fi
+  artifacts:
+    paths:
+      - rendered-manifests.yaml
+    expire_in: 1 day
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+
+kyverno_check_rendered_manifests:
+  stage: shift-left-verify
+  needs:
+    - job: kyverno_apply_rendered_manifests
+      artifacts: true
+  image:
+    name: "${KYVERNO_CLI_CI_IMAGE}"
+    entrypoint: [""]
+  script:
+    - set -eu
+    - |
+      if [ -s rendered-manifests.yaml ] && [ -d "${KYVERNO_POLICY_DIR}/base" ]; then
+        : "${HARBOR_HOST:?HARBOR_HOST must be set}"
+        : "${SYSTEM_HARBOR_HOST:?SYSTEM_HARBOR_HOST must be set}"
+        RENDER_DIR="$(mktemp -d)"
+        trap 'rm -rf "${RENDER_DIR}"' EXIT
+        # Render parameterized base/*.yaml (requires bash and envsubst/gettext
+        # in KYVERNO_CLI_CI_IMAGE) before evaluating rendered Helm manifests.
+        "${KYVERNO_POLICY_DIR}/scripts/render-manifests.sh" \
+          --out-dir "${RENDER_DIR}" \
+          "${KYVERNO_POLICY_DIR}"/base/*.yaml
+        # --audit-warn fails only on Enforce policy violations while surfacing
+        # Audit policies (e.g., audit-secret-envfrom) as warnings.
+        kyverno apply "${RENDER_DIR}/base" \
+          --resource rendered-manifests.yaml \
+          --audit-warn
+      else
+        echo "Skipping kyverno apply (empty rendered-manifests.yaml or missing ${KYVERNO_POLICY_DIR}/base)."
+      fi
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
