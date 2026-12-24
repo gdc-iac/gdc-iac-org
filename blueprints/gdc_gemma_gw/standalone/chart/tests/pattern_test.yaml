@@ -15,14 +15,21 @@ suite: gemma-standalone chart unit tests
 templates:
   - templates/apps/workloads.yaml
 tests:
-  - it: should render User Cluster workloads by default
+  - it: should render Standard Cluster Deployment and ClusterIP Service by default (HTTPRoute opt-in)
     template: templates/apps/workloads.yaml
     asserts:
       - hasDocuments:
-          count: 3
+          count: 2
       - isKind:
           of: Deployment
         documentIndex: 0
+      - isKind:
+          of: Service
+        documentIndex: 1
+      - equal:
+          path: spec.type
+          value: ClusterIP
+        documentIndex: 1
   - it: should switch MODEL_ROUTING_CONFIG to vLLM services when apps.activeFramework is vllm
     set:
       apps.activeFramework: vllm
@@ -47,3 +54,57 @@ tests:
           path: spec.template.spec.containers[0].env[16].value
           value: '{"gemma4:26b": "http://gemma-envoy-inference-pool:80", "gemma4:31b": "http://gemma-envoy-inference-pool:80", "*": "http://gemma-envoy-inference-pool:80"}'
         documentIndex: 0
+  - it: should support zonal ILB Service annotations for standard clusters
+    set:
+      apps:
+        service:
+          type: LoadBalancer
+          internal: true
+    template: templates/apps/workloads.yaml
+    asserts:
+      - equal:
+          path: spec.type
+          value: LoadBalancer
+        documentIndex: 1
+      - equal:
+          path: metadata.annotations["networking.gke.io/load-balancer-type"]
+          value: internal
+        documentIndex: 1
+  - it: should fail when apps.httpRoute.enabled is true without gatewayName
+    set:
+      apps:
+        httpRoute:
+          enabled: true
+    template: templates/apps/workloads.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "apps\\.httpRoute\\.gatewayName is required"
+  - it: should render HTTPRoute targeting a customer-managed Gateway when enabled
+    set:
+      global:
+        namespace: gemma-inference
+      apps:
+        httpRoute:
+          enabled: true
+          gatewayName: envoy-gateway
+          hostnames:
+            - ai-gateway.gdc.local
+    template: templates/apps/workloads.yaml
+    asserts:
+      - hasDocuments:
+          count: 3
+      - isKind:
+          of: HTTPRoute
+        documentIndex: 2
+      - equal:
+          path: spec.parentRefs[0].name
+          value: envoy-gateway
+        documentIndex: 2
+      - equal:
+          path: spec.parentRefs[0].namespace
+          value: gemma-inference
+        documentIndex: 2
+      - equal:
+          path: spec.hostnames[0]
+          value: ai-gateway.gdc.local
+        documentIndex: 2

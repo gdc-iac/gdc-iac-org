@@ -43,7 +43,7 @@ If you are an Infrastructure Operator (IO) or Application Operator (AO) packagin
                     [ User Browser / Client App User ]
                                    │
                                    ▼
-                     [ GDC PLATFORM HLB / GATEWAY ] (app.gdc.local)
+                     [ CUSTOMER-MANAGED L7 GATEWAY ] (app.gdc.local)
                                    │
              ┌─────────────────────┼─────────────────────┐
              │ (/auth)             │ (/api)              │ (/)
@@ -52,12 +52,12 @@ If you are an Infrastructure Operator (IO) or Application Operator (AO) packagin
                                    │
          ┌─────────────────────────┴─────────────────────────┐
          │                                                   │
-         │ (Option A: Same-Cluster)                          │ (Option B: Cross-Cluster)
-         │ Connects directly via KubeDNS                     │ Connects via external LB host:
-         │ http://gemma-gateway.gemma-inference              │ gemma-gateway.gdc.local
-         │                                                   │
+         │ (Option A: Same Standard Cluster)                 │ (Option B: Cross-Cluster / Project)
+         │ Connects directly via KubeDNS                     │ Connects via zonal L4 ILB or
+         │ http://gemma-gateway.gemma-inference              │ customer-managed L7 Gateway + PNP
+         │                                                   │ (gemma-gateway.gdc.local)
          ▼                                                   ▼
-  [gemma-gateway Service]                             [ GDC PLATFORM HLB / GATEWAY ]
+  [gemma-gateway Service]                             [ ZONAL ILB / L7 GATEWAY ]
          │                                                   │
          └─────────────────────────┬─────────────────────────┘
                                    │
@@ -121,15 +121,22 @@ A dedicated, highly detailed operational manual is available in the [FAQ & Opera
 * **Architectural Flexibility (Dual Serving Engines):**
   * **Ollama Engine (Rapid Model Testing & Sandboxing):** Ideal for rapid developers, quick application integration, and validation tests. It leverages quantized weights (e.g., GQUF) and features a significantly lighter resource footprint, making it simple to provision and hot-swap variants quickly on limited GPU setups without external gating issues.
   * **vLLM Engine (Production-Grade Inference Target):** The mandatory target for high-throughput, multi-tenant production environments on GDC-ag. It implements PagedAttention and continuous batching to maximize unquantized weight performance, drastically reduces VRAM fragmentation, and provides the enterprise scale required for production workloads.
-* **Dual-Path Deployment:** Supports **GitOps** (GitLab \+ ConfigSync) or **Direct-to-Cluster** (Manual `kubectl` \+ Helm fallback).
+* **Dual-Path Deployment:** Supports **GitOps** (Argo CD, Flux, or GitLab CI / Helmfile) or **Direct-to-Cluster** (manual `kubectl` + Helm).
 
-## 2\. Production Architecture: Shared GDC Clusters
+## 2\. Production Architecture: Standard GDC Clusters Only
 
-On GDC hardware, this Inference Gateway must be deployed to a **Shared Cluster** (System/Platform Cluster) rather than individual Standard User Clusters. 
+On GDC air-gapped hardware, this blueprint targets **project-scoped Standard Clusters only** (zonal `cluster.gdc.goog/v1` `Cluster` in the project namespace). **Shared clusters** (organization-scoped clusters in the `platform` namespace) are not supported.
 
-**Why?**
-1. **GPU Scarcity & Cost Efficiency**: H100/H200 GPUs are constrained resources on GDC. Deploying an LLM runtime inside every tenant's cluster requires significant amounts of VRAM. A shared cluster allows multi-tenant time-sharing on a central GPU pool.
-3. **Centralized Governance**: This gateway handles API-Key validation, tenant mapping, and Request/Vision-Token budgeting. Operating as a core Platform Service ensures uniform policy enforcement across the air-gapped perimeter.
+**Why standard clusters?**
+1. **Custom CRDs & Controllers:** Standard clusters allow Application Operators (`StandardClusterRoleBinding` to `cluster-admin`) to create custom namespaces, CRDs, `ClusterRole`s, and `GatewayClass` resources required by Envoy Gateway, Envoy Agent Router, the Gateway API Inference Extension (`InferencePool` / `epp`), and self-managed GitOps controllers (Argo CD or Flux).
+2. **Self-Service Exposure & Isolation:** Standard clusters provide L4 load balancing directly via Kubernetes `Service` (`type: LoadBalancer`, zonal TCP/UDP passthrough only; does not terminate TLS). For L7 routing (`Gateway` / `HTTPRoute`), install a customer-managed controller such as Envoy Gateway or NGINX Gateway Fabric backed by a standard-cluster `LoadBalancer` Service, and add the `networking.gke.io/load-balancer-type: internal` annotation when internal ILB exposure is intended (omitting it provisions an external load balancer from the external IP pool). When omitting an optional L7 Gateway controller, terminate TLS directly on `gemma-gateway` or an in-namespace TLS proxy using a `cert-manager` certificate so API keys, tokens, and OIDC flows are not sent in cleartext. (Standard clusters do not pre-install a managed L7 Gateway API controller.)
+3. **Sharing GPUs Across Projects Without a Shared Cluster:** Deploy `gdc_gemma_gw` inside a dedicated inference project's standard cluster, expose `gemma-gateway` via a zonal Internal Load Balancer (`Service` `type: LoadBalancer` with annotation `networking.gke.io/load-balancer-type: internal`) or a customer-managed L7 Gateway backed by an ILB, and authorize caller projects with a `ProjectNetworkPolicy` on the zonal management API server.
+
+**Minimum GDC-ag Version & Access:**
+* GPU node pools on standard clusters are officially supported starting in **GDC air-gapped 1.16.2 hotfix 1 (`1.16.2-hf1`)** (MIG partitioning schemes are not automatically reconciled on standard clusters, and full physical GPUs are allocated).
+* Fetch cluster credentials with `--standard` and `--project`:
+  `gdcloud clusters get-credentials <CLUSTER_NAME> --standard --project=<PROJECT_ID>`
+* References: [Cluster configurations](https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/gdcag/platform/pa-user/cluster-configs), [Create a standard cluster](https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/gdcag/platform/pa-user/create-standard-cluster), [Manage access to standard clusters](https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/gdcag/platform/pa-user/iam/standard-clusters), [Internal load balancing](https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/gdcag/platform/pa-user/ilb-service#create-ilb-zonal-standard), and [AI Gateway with Envoy Agent Router](https://docs.cloud.google.com/distributed-cloud/hosted/docs/latest/gdcag/solutions/ai-gateway/envoy/reference-implementation).
 
 ## 3. Resource Requirements (Production H100/H200 T-Shirt Sizes)
 
@@ -286,9 +293,9 @@ Refer to the [GDC Testing Methodology](docs/testing/testing-methodology.md) for 
 
 All Gemma Gateway and Gemma Client components include standardized Helm charts (`blueprints/ollama-gke`, `blueprints/vllm-gke`, `blueprints/envoy-inference-pool`, `standalone/chart`, and `gemma-client/chart`) compatible with the `gdc-iac-org` layered Helmfile orchestration (`foundations/releases/5-workload-factory`).
 - **Zonal Managed Databases (`Stage 2: 2-resources`)**: Provisioned via core `charts/gdc-dbs` (`gdc.enabled: false` by default in `gemma-client/chart`).
-- **Shared/User Cluster GPU Node Pools (`Stage 3: 3-clusters`)**: Provisioned via `charts/gdc-clusters` with `hgx-h200-1g` (NVIDIA H200 141GB) node pools (`pool: gpu-moe` and `pool: gpu-dense`).
+- **Standard Cluster GPU Node Pools (`Stage 3: 3-clusters`)**: Provisioned as a project-scoped standard cluster (`charts/gdc-standard-clusters` + `charts/gdc-standard-clusters-rbac`, or `Cluster` in the project namespace without `projectBindings`) with `hgx-h200-1g` (NVIDIA H200 141GB) node pools (`pool: gpu-moe` and `pool: gpu-dense`). Requires GDC-ag `1.16.2-hf1` or later for GPU node pools.
 - **Optional Envoy `InferencePool` + `epp` Endpoint Picker (`blueprints/envoy-inference-pool`)**: When scaling `vllm-26b` or `vllm-31b` across multiple GPU replicas (`replicaCount > 1`) or enforcing strict per-user hourly token budgets, enable [`blueprints/envoy-inference-pool`](blueprints/envoy-inference-pool/README.md). `gemma-gateway` acts as the L7 Gemma-aware Control Plane (verifying Keycloak OIDC JWTs, classifying prompt complexity, injecting `X-User-ID` and `x-ai-eg-model`) and forwards traffic to `gemma-envoy-inference-pool`, which enforces per-user token rate limits (`BackendTrafficPolicy` + `llmRequestCosts`) and delegates pod selection to the Gateway API Inference Extension `epp` Endpoint Picker (`prefix-cache-scorer`, `kv-cache-utilization-scorer`, and `queue-scorer`).
-- **Cluster Workloads (`Stage 5: 5-workload-factory`)**: Declared under `projects[].resources.patterns[]` in `foundations/bases/environments/<env>/zone1/tenant-1.yaml` using `values_files` to load `values-gdc.yaml`:
+- **Standard Cluster Workloads (`Stage 5: 5-workload-factory`)**: Declared under `projects[].resources.patterns[]` in `foundations/bases/environments/<env>/zone1/tenant-1.yaml` using `values_files` to load `values-gdc.yaml`. `HTTPRoute` rendering is opt-in (`apps.httpRoute.enabled: false` by default) because standard clusters require a customer-managed Gateway API controller:
 
 ```yaml
               patterns:

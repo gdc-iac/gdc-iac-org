@@ -47,6 +47,14 @@
 {{- if hasKey .Values.apps "enableOidc" -}}
   {{- $enableOidc = .Values.apps.enableOidc -}}
 {{- end -}}
+{{- $feSvc := .Values.apps.frontendService | default dict -}}
+{{- $fePort := $feSvc.port | default 80 -}}
+{{- $releaseNs := include "gemma-gemma-client.namespace" . -}}
+{{- $np := .Values.apps.networkPolicy | default dict -}}
+{{- $npEnabled := true -}}
+{{- if hasKey $np "enabled" -}}
+  {{- $npEnabled = $np.enabled -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -270,44 +278,32 @@ apiVersion: v1
 kind: Service
 metadata:
   name: frontend-svc
-  namespace: {{ include "gemma-gemma-client.namespace" . }}
+  namespace: {{ $releaseNs }}
   labels:
     {{- include "gemma-gemma-client.labels" . | nindent 4 }}
+  {{- if or $feSvc.internal $feSvc.annotations }}
+  annotations:
+    {{- if $feSvc.internal }}
+    networking.gke.io/load-balancer-type: internal
+    {{- end }}
+    {{- with $feSvc.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
 spec:
   selector:
     app: frontend
   ports:
-  - port: 80
+  - port: {{ $fePort }}
     targetPort: 8080
-  type: ClusterIP
----
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: cross-cluster-gateway-ingress
-  namespace: {{ include "gemma-gemma-client.namespace" . }}
-  annotations:
-    networking.gdc.goog/internal-loadbalancer: 'true'
-  labels:
-    {{- include "gemma-gemma-client.labels" . | nindent 4 }}
-spec:
-  rules:
-  - host: {{ .Values.apps.ingressHost | default "gemma-gateway.shared-services.gdc.local" | quote }}
-    http:
-      paths:
-      - path: /
-        pathType: Prefix
-        backend:
-          service:
-            name: gemma-gateway
-            port:
-              number: 80
+  type: {{ $feSvc.type | default "ClusterIP" }}
+{{- if $npEnabled }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: allow-tenant-ingress-to-gateway
-  namespace: {{ include "gemma-gemma-client.namespace" . }}
+  namespace: {{ $releaseNs }}
   labels:
     {{- include "gemma-gemma-client.labels" . | nindent 4 }}
 spec:
@@ -321,40 +317,45 @@ spec:
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: gemma-inference
+    {{- if ne $releaseNs "gemma-inference" }}
     - namespaceSelector:
         matchLabels:
-          kubernetes.io/metadata.name: {{ include "gemma-gemma-client.namespace" . }}
+          kubernetes.io/metadata.name: {{ $releaseNs }}
+    {{- end }}
+    {{- range ($np.allowedNamespaces | default list) }}
     - namespaceSelector:
         matchLabels:
-          kubernetes.io/metadata.name: test-project
+          kubernetes.io/metadata.name: {{ . | quote }}
+    {{- end }}
+    {{- range ($np.allowedCidrs | default list) }}
     - ipBlock:
-        cidr: 172.16.0.0/12
-    - ipBlock:
-        cidr: 10.0.0.0/8
-    - ipBlock:
-        cidr: 35.191.0.0/16
-    - ipBlock:
-        cidr: 130.211.0.0/22
+        cidr: {{ . | quote }}
+    {{- end }}
     ports:
     - protocol: TCP
       port: 8080
+{{- end }}
+{{- if and .Values.apps.httpRoute .Values.apps.httpRoute.enabled }}
+{{- $gwName := required "apps.httpRoute.gatewayName is required when apps.httpRoute.enabled is true" .Values.apps.httpRoute.gatewayName }}
+{{- $gwNamespace := .Values.apps.httpRoute.gatewayNamespace | default $releaseNs }}
+{{- $routeHosts := .Values.apps.httpRoute.hostnames | default .Values.apps.hostnames }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: gemma-unified-routes
-  namespace: {{ include "gemma-gemma-client.namespace" . }}
+  namespace: {{ $releaseNs }}
   labels:
     {{- include "gemma-gemma-client.labels" . | nindent 4 }}
 spec:
   parentRefs:
   - group: gateway.networking.k8s.io
     kind: Gateway
-    name: gdc-platform-gateway
-    namespace: gemma-inference
-  {{- if .Values.apps.hostnames }}
+    name: {{ $gwName | quote }}
+    namespace: {{ $gwNamespace | quote }}
+  {{- if $routeHosts }}
   hostnames:
-    {{- toYaml .Values.apps.hostnames | nindent 4 }}
+    {{- toYaml $routeHosts | nindent 4 }}
   {{- end }}
   rules:
   - matches:
@@ -400,5 +401,6 @@ spec:
           value: https
     backendRefs:
     - name: frontend-svc
-      port: 80
+      port: {{ $fePort }}
+{{- end }}
 {{- end }}

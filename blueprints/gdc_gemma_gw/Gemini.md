@@ -23,7 +23,8 @@ This project delivers a resilient, secure, and high-performance inference gatewa
 
 * **Security First:** Strictly follows DevSecOps principles and GDC-ag hardening guidelines.  
 * **Architectural Flexibility:** Supports both **Ollama** (default/testing) and **vLLM** (high-performance) inference backends.  
-* **Dual-Path Deployment:** Supports **GitOps** (GitLab \+ ConfigSync) or **Direct-to-Cluster** (Manual `kubectl` \+ Helm) for testing environments lacking a private GitLab.
+* **Target Cluster Type:** Targets **GDC-ag standard clusters only** (project-scoped, zonal `Cluster` resources; GDC-ag `1.16.2-hf1+` for GPU node pools). Shared clusters are not supported.
+* **Dual-Path Deployment:** Supports **GitOps** (Argo CD, Flux, or GitLab CI / Helmfile) or **Direct-to-Cluster** (manual `kubectl` + Helm) for testing environments lacking a private GitLab.
 * **Add additional unit tests and update the integration tests after new functionality or major code changes to ensure no regressions** 
 * **Ensure unit tests and integration tests using pytest as preference or shell or python scripts as required - create examples for testing purposes** 
 * **if using python locally on this laptop use virtualenv**
@@ -58,7 +59,7 @@ This project delivers a resilient, secure, and high-performance inference gatewa
 | Feature | Path A: Production (GitOps) | Path B: Testing (D2C) |
 | :---- | :---- | :---- |
 | **Source of Truth** | GitLab Enterprise | Local Filesystem / `kubectl` |
-| **Sync Mechanism** | ConfigSync | Manual `helm install` |
+| **Sync Mechanism** | Argo CD / Flux / Helmfile | Manual `helm install` |
 | **Configuration** | Git-based Manifests | `values-testing.yaml` |
 
 ---
